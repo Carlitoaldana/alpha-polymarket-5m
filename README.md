@@ -1,1 +1,1 @@
-# alpha-polymarket-5m
+# alpha-polymarket
