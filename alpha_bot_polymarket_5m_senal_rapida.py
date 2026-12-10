@@ -2,7 +2,7 @@
 # The chart uses PolyBolt via the websockets package and reads its credentials from
 # POLYMARKET_CLOB_API_KEY, POLYMARKET_CLOB_API_SECRET, POLYMARKET_CLOB_API_PASSPHRASE,
 # and CHAINLINK_API_KEY on the server.
-# Run with: streamlit run alpha_bot_polymarket_5m_grafica_corregida.py
+# Run with: streamlit run alpha_bot_polymarket_5m_grafica_actualizacion_1s.py
 from __future__ import annotations
 import types
 import json
@@ -2374,7 +2374,8 @@ function drawRoundPrice(state,now=Date.now()){
   const points=series?.points||[], latest=points.at(-1);
   const canvas=$('#roundPriceCanvas');
   if(!canvas.clientWidth||!canvas.clientHeight)return;
-  const fresh=Boolean(latest&&series.status==='Conectado'&&now-latest[0]*1000<=15000&&now<series.end*1000);
+  const age=latest?now-latest[0]*1000:Infinity;
+  const fresh=Boolean(age>=0&&age<=15000&&now<series?.end*1000);
   const nearClose=chartNearClose(series,latest,now);
   const key=JSON.stringify([canvas.clientWidth,canvas.clientHeight,window.devicePixelRatio,series,state?.target,fresh,nearClose]);
   if(key===chartKey)return;
@@ -2765,7 +2766,7 @@ def streamlit_main(*, db_path=None, access_allowed=None, session_allowed=None):
         index.write_text(_TERMINAL_HTML,encoding='utf-8')
     terminal=components.declare_component('alpha_poly_terminal',path=str(directory))
 
-    @st.fragment(run_every=2)
+    @st.fragment(run_every=1)
     def paper_terminal():
         if any(check is not None and not check() for check in (access_allowed,session_allowed)):
             st.stop()
