@@ -1020,14 +1020,20 @@ class PolymarketData:
 
     def winner(self, ticker):
         _, market = self._event(ticker)
-        status = str(market.get('umaResolutionStatus') or '').lower()
-        statuses = [str(value).lower() for value in _array(market.get('umaResolutionStatuses'))]
-        if market.get('closed') is not True or (status!='resolved' and 'resolved' not in statuses):
-            return None
-        labels = [str(x).upper() for x in _array(market.get('outcomes'))]
+        labels = [str(x).strip().upper() for x in _array(market.get('outcomes'))]
         prices = [_plan_number(x) for x in _array(market.get('outcomePrices'))]
-        if len(labels)==2 and set(labels)==set(SIDES) and prices in ([1,0],[0,1]):
+        if market.get('closed') is True and len(labels)==2 and set(labels)==set(SIDES) and prices in ([1,0],[0,1]):
             return labels[prices.index(1)]
+        # Independent official CLOB resolution: explicit winning token, never a live quote.
+        condition = market.get('conditionId')
+        if condition:
+            response = requests.get(f'https://clob.polymarket.com/markets/{condition}', timeout=4)
+            response.raise_for_status()
+            result = response.json()
+            tokens = result.get('tokens') or []
+            winners = [str(t.get('outcome','')).strip().upper() for t in tokens if t.get('winner') is True]
+            if result.get('condition_id') == condition and result.get('closed') is True and len(tokens)==2 and len(winners)==1 and winners[0] in SIDES:
+                return winners[0]
         return None
 
 
@@ -1431,24 +1437,34 @@ class PaperBot:
     def _settle_expired(self):
         with self.lock:
             positions = self.positions()
+        groups = {}
         for position in positions:
             ticker = position['ticker']
-            if time.time() < int(ticker.rsplit('-',1)[1])+ROUND_SECONDS:
-                continue
-            checks = getattr(self,'_resolution_checks',{})
-            self._resolution_checks = checks
+            if time.time() >= int(ticker.rsplit('-',1)[1])+ROUND_SECONDS:
+                groups.setdefault(ticker, []).append(position)
+        checks = getattr(self,'_resolution_checks',{})
+        self._resolution_checks = checks
+        for ticker in list(checks):
+            if ticker not in groups:
+                checks.pop(ticker,None)
+        for ticker, pending in groups.items():
             if time.monotonic()-checks.get(ticker,-30)<15:
                 continue
             checks[ticker] = time.monotonic()
             try:
                 winner = self.feed.winner(ticker)
-            except (OSError,ValueError,TypeError,KeyError):
-                continue
-            if winner in SIDES:
+            except (OSError,ValueError,TypeError,KeyError,AttributeError) as exc:
                 with self.lock:
-                    self._paper_close(position,position['quantity'] if winner==position['side'] else 0,
-                                      0,'LIQUIDACIÓN OFICIAL POLYMARKET')
+                    self.event('LIQUIDACIÓN PENDIENTE',f'{ticker} · Error de consulta: {str(exc)[:180]}')
+                continue
+            with self.lock:
+                if winner in SIDES:
+                    for position in pending:
+                        self._paper_close(position,position['quantity'] if winner==position['side'] else 0,
+                                          0,'LIQUIDACIÓN OFICIAL POLYMARKET')
                     checks.pop(ticker,None)
+                else:
+                    self.event('LIQUIDACIÓN PENDIENTE',f'{ticker} · Sin resultado final verificable todavía.')
 
     def step(self):
         self._settle_expired()
