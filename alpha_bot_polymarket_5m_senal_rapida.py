@@ -2,7 +2,7 @@
 # The chart uses PolyBolt via the websockets package and reads its credentials from
 # POLYMARKET_CLOB_API_KEY, POLYMARKET_CLOB_API_SECRET, POLYMARKET_CLOB_API_PASSPHRASE,
 # and CHAINLINK_API_KEY on the server.
-# Run with: streamlit run alpha_bot_polymarket_5m_grafica_actualizacion_1s.py
+# Run with: streamlit run alpha_bot_polymarket_5m_grafica_movimiento_suave.py
 from __future__ import annotations
 import types
 import json
@@ -2337,9 +2337,10 @@ function chartNearClose(series,latest,now){
   return !!latest&&secondsRemaining>0&&secondsRemaining<=chartFinalWindowSeconds
     &&now-latest[0]*1000<=10000;
 }
-let chartKey='';
-function chartBounds(series,latest){
-  const start=latest[0]-chartWindowSeconds;
+const reducedChartMotion=window.matchMedia('(prefers-reduced-motion: reduce)');
+let chartKey='', chartModel=null, chartFrame=0;
+function chartBounds(series,end){
+  const start=end-chartWindowSeconds;
   const prices=series.points.filter(point=>point[0]>=start).map(point=>point[1]);
   prices.push(chartTip(series.points,start)[1]);
   const min=Math.min(...prices),max=Math.max(...prices),pad=Math.max((max-min)*.12,.5);
@@ -2369,6 +2370,38 @@ function chartTip(points,stamp){
   }
   return points.at(-1);
 }
+function animateRoundPrice(frameTime,force=false){
+  chartFrame=0;
+  const model=chartModel;
+  if(!model)return;
+  const series=model.state?.price_chart;
+  const now=Date.now();
+  const live=model.fresh&&now<series.end*1000&&now-model.latest[0]*1000<=15000;
+  if(live!==model.fresh){
+    drawRoundPrice(model.state,now);
+    return;
+  }
+  const moving=live&&!reducedChartMotion.matches;
+  if(moving){
+    chartFrame=requestAnimationFrame(animateRoundPrice);
+    if(!force&&frameTime-model.lastFrame<1000/30)return;
+    model.end=Math.max(model.latest[0],now/1000);
+  }else if(live){
+    model.end=model.latest[0];
+  }
+  const bounds=model.latest?chartBounds(series,model.end):null;
+  if(moving&&model.bounds){
+    const fraction=1-Math.exp(-Math.max(0,frameTime-model.lastFrame)/280);
+    model.bounds={
+      low:Math.min(model.bounds.low+(bounds.low-model.bounds.low)*fraction,model.latest[1]-.25),
+      high:Math.max(model.bounds.high+(bounds.high-model.bounds.high)*fraction,model.latest[1]+.25)
+    };
+  }else{
+    model.bounds=bounds;
+  }
+  model.lastFrame=frameTime;
+  paintRoundPrice(model);
+}
 function drawRoundPrice(state,now=Date.now()){
   const series=state?.price_chart;
   const points=series?.points||[], latest=points.at(-1);
@@ -2389,9 +2422,15 @@ function drawRoundPrice(state,now=Date.now()){
   const distance=latest&&Number.isFinite(target)?latest[1]-target:null;
   setText($('#chartDistance'),distance===null?'':(distance>0?'+':'')+money(distance));
   $('#chartDistance').style.color=distance>0?'#34d399':distance<0?'#f87171':'#efc864';
-  paintRoundPrice(state,fresh,latest,nearClose);
+  const previous=series?.ticker===chartModel?.state?.price_chart?.ticker?chartModel:null;
+  const frameTime=performance.now();
+  if(chartFrame)cancelAnimationFrame(chartFrame);
+  chartModel={state,fresh,latest,nearClose,
+    end:fresh&&!reducedChartMotion.matches?now/1000:Math.max(latest?.[0]??0,previous?.end??0),
+    bounds:fresh?previous?.bounds:null,lastFrame:previous?.lastFrame??frameTime-1000};
+  animateRoundPrice(frameTime,true);
 }
-function paintRoundPrice(state,fresh,latest,nearClose){
+function paintRoundPrice({state,fresh,latest,nearClose,end,bounds}){
   const series=state?.price_chart,points=series?.points||[];
   const target=state?.target;
   const canvas=$('#roundPriceCanvas'),w=canvas.clientWidth,h=canvas.clientHeight;
@@ -2410,11 +2449,11 @@ function paintRoundPrice(state,fresh,latest,nearClose){
   }
   const left=20,right=w-82,top=25,bottom=h-24;
   if(right<=left)return;
-  const [end,price]=latest,start=end-chartWindowSeconds;
-  const {low,high}=chartBounds(series,latest);
+  const [observed,price]=latest,start=end-chartWindowSeconds;
+  const {low,high}=bounds;
   const x=t=>left+(t-start)/chartWindowSeconds*(right-left);
   const y=price=>top+(high-price)/(high-low)*(bottom-top);
-  const tipX=right,tipY=y(price);
+  const tipX=x(observed),tipY=y(price);
   const visibleTarget=Number.isFinite(target)&&target>=low&&target<=high;
   const railX=3,railWidth=6,railHeight=bottom-top;
   ctx.fillStyle='#253957';
@@ -2481,7 +2520,7 @@ function paintRoundPrice(state,fresh,latest,nearClose){
     lastX=bx;
   }
   area.lineTo(lastX,bottom);area.lineTo(firstX,bottom);area.closePath();
-  ctx.save();ctx.beginPath();ctx.rect(left,top,Math.max(0,tipX-left),bottom-top);ctx.clip();
+  ctx.save();ctx.beginPath();ctx.rect(left,top,right-left,bottom-top);ctx.clip();
   const fill=ctx.createLinearGradient(0,top,0,bottom);
   fill.addColorStop(0,directionColor(price)+'30');fill.addColorStop(1,'#0b132c00');
   ctx.fillStyle=fill;ctx.fill(area);
