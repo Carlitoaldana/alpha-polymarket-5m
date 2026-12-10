@@ -1124,7 +1124,7 @@ def paper_round_signal(ut, state, market, price, observed, now):
 
     state['last_confirmed_direction'] = ut.side
     state['first_direction'] = state.get('first_direction') or ut.side
-    signal.update(candidate=ut.side, entry_ready=(price - target) * sign > 0,
+    signal.update(candidate=ut.side, entry_ready=True,
                   quality=f'{ut.side} · UT y cierre de 30 s a favor.')
     return signal
 
@@ -1500,8 +1500,6 @@ class PaperBot:
                 message = 'Esperando datos vigentes · '+signal_error
             elif active and not 0 <= time.time() - observed <= PAPER_QUOTE_MAX_AGE:
                 message = 'Esperando cotizaciones recientes de BTC.'
-            elif active and not signal['entry_ready']:
-                message = f'{active} confirmado · Esperando que BTC vuelva al lado correcto del objetivo.'
             elif active:
                 message = self._paper_open(market, book, active)
             else:
