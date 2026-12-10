@@ -1114,13 +1114,18 @@ def paper_round_signal(ut, state, market, price, observed, now):
         return signal
 
     close = ut.closed['close']
+    margin = max(close * 0.00001, ut.atr * 0.15)
+    sign = 1 if ut.side == 'UP' else -1
     gap = close - target
-    signal.update(candle_close=close, target_gap=gap, margin=0)
+    signal.update(candle_close=close, target_gap=gap, margin=margin)
+    if gap * sign < margin:
+        signal['quality'] = 'Esperando que el cierre de BTC confirme el lado del UT con margen.'
+        return signal
 
     state['last_confirmed_direction'] = ut.side
     state['first_direction'] = state.get('first_direction') or ut.side
     signal.update(candidate=ut.side, entry_ready=True,
-                  quality=f'{ut.side} · UT confirmado en vela de 30 s.')
+                  quality=f'{ut.side} · UT y cierre de 30 s a favor.')
     return signal
 
 
