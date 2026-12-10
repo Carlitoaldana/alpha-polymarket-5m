@@ -745,8 +745,6 @@ def _confirmation_without_trace(state, candidate, market, seconds_left, now, sig
         state["pending_count"] = 0
         state["pending_since"] = None
         state["pending_last_at"] = None
-        state["active_direction"] = None
-        state["active_since"] = None
         return
     source = signal.get("price_source") if signal else None
     if source in ("KALSHI LIVE", "COINBASE", "COINBASE CANDLE"):
@@ -762,9 +760,9 @@ def _confirmation_without_trace(state, candidate, market, seconds_left, now, sig
         state["pending_count"] = 0
         state["pending_since"] = None
         state["pending_last_at"] = None
-        state["active_direction"] = None
-        state["active_since"] = None
         _reset_withdrawal(state)
+        if state.get("active_direction") in ("UP", "DOWN"):
+            state["opening_conflict"] = None
         return
 
     _reset_withdrawal(state)
@@ -1401,7 +1399,7 @@ class Bot:
             if not self.positions() and self.close_requested:
                 self.close_requested=False
             if buy_side is None and not had_position and not book_message:
-                message=state.get('opening_conflict') or 'Esperando señal vigente y UT a favor.'
+                message=(f'{active} mantenida · sin nueva confirmación de entrada.' if active in ('UP','DOWN') else (state.get('opening_conflict') or 'Esperando señal vigente y UT a favor.'))
             if not isinstance(self,ConnectedBot):
                 message=('Señal '+active+' confirmada.') if active in ('UP','DOWN') else message
             self.snapshot={'status':'ACTIVO' if self.running else 'PAUSADO','message':message,
