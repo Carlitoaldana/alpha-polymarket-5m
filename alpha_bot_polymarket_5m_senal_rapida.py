@@ -1,8 +1,5 @@
 # Alpha Edge · Polymarket BTC 5m · Paper trading only.
-# The chart uses PolyBolt via the websockets package and reads its credentials from
-# POLYMARKET_CLOB_API_KEY, POLYMARKET_CLOB_API_SECRET, POLYMARKET_CLOB_API_PASSPHRASE,
-# and CHAINLINK_API_KEY on the server.
-# Run with: streamlit run alpha_bot_polymarket_5m_grafica_con_estallidos.py
+# Run with: streamlit run alpha_bot_polymarket_5m_simulacion.py
 from __future__ import annotations
 import types
 import json
@@ -867,6 +864,30 @@ def valid_settings(raw):
         out[key] = raw[key]
     return out
 
+def round_price_chart(market, signal, previous):
+    """Build a display series from one validated price source at a time."""
+    ticker = market.get('ticker')
+    close = pd.to_datetime(market.get('close_time'), utc=True, errors='coerce')
+    if not ticker or pd.isna(close):
+        return None
+    end = close.timestamp()
+    start = end - ROUND_SECONDS
+    source = signal.get('price_source')
+    same_series = previous and previous['ticker'] == ticker and previous.get('source') == source
+    points = dict(previous['points']) if same_series else {}
+    price = _plan_number(signal.get('price'))
+    if price is not None and price > 0:
+        observed = signal.get('price_observed_at')
+        if observed is None:
+            observed = getattr(_PRICE_OBSERVATIONS, 'values', {}).get(source)
+        stamp_now = time.time()
+        point_time = observed if (observed is not None and start <= observed < end
+                                  and -5 <= stamp_now-observed <= 60) else stamp_now
+        if start <= point_time < end:
+            points[point_time] = price
+    return {'ticker':ticker, 'start':start, 'end':end, 'source':source, 'points':sorted(points.items())}
+
+
 def round_market_quotes(market, book, market_at, previous, *, streaming=False):
     """Prepare read-only prices and the implied UP midpoint for the current round."""
     ticker = market['ticker']
@@ -1016,105 +1037,6 @@ class PolymarketData:
         return None
 
 
-class PolymarketChartFeed:
-    """Read the market's BTC/USD reference series independently of the simulator."""
-
-    endpoint = 'wss://ws-live-v2.polymarket.com/ws'
-    channel = 'price.crypto.twap'
-
-    def __init__(self, stop_event):
-        self.stop_event = stop_event
-        self.lock = threading.Lock()
-        self.points = {}
-        self.status = 'Esperando datos de Polymarket'
-
-    def series(self, market):
-        end = (datetime.fromisoformat(market['close_time'].replace('Z', '+00:00')).timestamp()
-               if market else None)
-        start = end - ROUND_SECONDS if end is not None else None
-        now = time.time()
-        with self.lock:
-            points = sorted((observed, price) for observed, price in self.points.items()
-                            if end is not None and start <= observed < end and observed <= now)
-            return dict(ticker=market['ticker'] if market else None, start=start, end=end,
-                        points=points, status=self.status)
-
-    def _observe(self, payload, now):
-        if (not isinstance(payload, dict) or payload.get('symbol') != 'btcusd'
-                or payload.get('source') != 'chainlink' or payload.get('window_seconds') != 60):
-            return False
-        rows = payload.get('data', [payload])
-        if not isinstance(rows, list):
-            return False
-        earliest = now - 2 * ROUND_SECONDS
-        points = {}
-        for row in rows:
-            if not isinstance(row, dict):
-                continue
-            stamp_ms = _plan_number(row.get('timestamp'))
-            price = _plan_number(row.get('full_accuracy_value', row.get('value')))
-            if stamp_ms is not None and price is not None and price > 0 and earliest <= stamp_ms/1000 <= now + 5:
-                points[stamp_ms/1000] = price
-        if not points:
-            return False
-        with self.lock:
-            self.points.update(points)
-            self.points = {observed: price for observed, price in self.points.items() if observed >= earliest}
-            self.status = 'Conectado'
-        return max(points) >= now - 15
-
-    def run(self):
-        auth = dict(apiKey=os.getenv('POLYMARKET_CLOB_API_KEY'),
-                    secret=os.getenv('POLYMARKET_CLOB_API_SECRET'),
-                    passphrase=os.getenv('POLYMARKET_CLOB_API_PASSPHRASE'))
-        chainlink_key = os.getenv('CHAINLINK_API_KEY')
-        if not all((*auth.values(), chainlink_key)):
-            self.status = 'Faltan las claves de Polymarket y Chainlink'
-            return
-        try:
-            from websockets.exceptions import WebSocketException
-            from websockets.sync.client import connect
-        except ImportError:
-            self.status = 'Falta la dependencia websockets para la gráfica'
-            return
-
-        delay = 2
-        while not self.stop_event.is_set():
-            try:
-                with connect(self.endpoint, open_timeout=10, close_timeout=2, max_size=2**20) as socket:
-                    socket.send(json.dumps(dict(op='auth', rid='auth', auth=auth,
-                                                chainlink_api_key=chainlink_key)))
-                    last_price = time.monotonic()
-                    while not self.stop_event.is_set():
-                        remaining = 15 - (time.monotonic() - last_price)
-                        if remaining <= 0:
-                            raise TimeoutError
-                        try:
-                            message = json.loads(socket.recv(timeout=min(remaining, 2)))
-                        except TimeoutError:
-                            continue
-                        if not isinstance(message, dict):
-                            continue
-                        if message.get('op') == 'authed':
-                            socket.send(json.dumps(dict(op='subscribe', rid='chart', subscriptions=[
-                                dict(channel=self.channel, filter=dict(symbol='btcusd',
-                                                                       window_seconds=60, provider='chainlink'))
-                            ])))
-                        elif message.get('op') == 'error':
-                            with self.lock:
-                                self.status = 'Polymarket rechazó el acceso a Chainlink'
-                            break
-                        elif message.get('channel') == self.channel and self._observe(message.get('payload'), time.time()):
-                            last_price = time.monotonic()
-                            delay = 2
-            except (OSError, WebSocketException, ValueError):
-                with self.lock:
-                    self.status = 'Reconectando con Polymarket'
-            if self.stop_event.wait(delay):
-                return
-            delay = min(delay * 2, 30)
-
-
 class PaperUt:
     """Update the ATR trailing stop once per completed 30-second BTC candle."""
 
@@ -1245,7 +1167,6 @@ class PaperBot:
     def __init__(self, db_path=None, feed=None):
         self.lock = threading.RLock()
         self.stop_event = threading.Event()
-        self.chart_feed = PolymarketChartFeed(self.stop_event)
         self.feed = feed or PolymarketData()
         self.ut = PaperUt()
         self.db = sqlite3.connect(str(db_path or PAPER_DB), check_same_thread=False)
@@ -1374,12 +1295,10 @@ class PaperBot:
                 return
             self.thread=threading.Thread(target=self.loop,name='alpha-polymarket-paper',daemon=True)
             self.thread.start()
-            threading.Thread(target=self.chart_feed.run, name='alpha-polymarket-chart', daemon=True).start()
 
     def view(self):
         with self.lock:
             result=dict(self.snapshot)
-            result['price_chart'] = self.chart_feed.series(result.get('market'))
             result.update(running=self.running,pause_reason=self.pause_reason,close_requested=self.close_requested,settings=self.settings.copy(),
                           positions=self.positions(),totals=self.totals(),
                           trades=[dict(r) for r in self.db.execute('SELECT * FROM trades ORDER BY id DESC LIMIT 200')],
@@ -1593,6 +1512,7 @@ class PaperBot:
                 price=price,source='COINBASE',quality=(signal or {}).get('quality') or message,
                 metrics=clean_json(signal),
                 updated=stamp(),book=book,target=market['floor_strike'],
+                price_chart=round_price_chart(market,signal,self.snapshot.get('price_chart')),
                 kalshi_quotes=round_market_quotes(market,book,None,self.snapshot.get('kalshi_quotes')))
 
 
@@ -2338,43 +2258,24 @@ function chartNearClose(series,latest,now){
     &&now-latest[0]*1000<=10000;
 }
 const reducedChartMotion=window.matchMedia('(prefers-reduced-motion: reduce)');
-let chartKey='', chartModel=null, chartFrame=0;
-const chartBurstMoveDollars=5;
-const chartBurstDuration=650;
-
-function createChartBurst(point, startedAt){
-  const particles=Array.from({length:16},(_,index)=>{
-    const angle=(index+Math.random())*Math.PI*2/16;
-    const reach=10+Math.random()*20;
-    return {dx:Math.cos(angle)*reach,dy:Math.sin(angle)*reach,
-      radius:1+Math.random()*1.5,color:index%3===0?'#ffd185':'#ffa448'};
-  });
-  return {point,startedAt,particles};
-}
-
-function paintChartBurst(ctx,burst,frameTime,x,y){
-  const progress=Math.max(0,(frameTime-burst.startedAt)/chartBurstDuration);
-  if(progress>=1)return;
-  const [observed,price]=burst.point;
-  const originX=x(observed),originY=y(price);
-  const travel=1-(1-progress)**2;
-  ctx.save();
-  ctx.globalAlpha=(1-progress)**1.4;
-  for(const particle of burst.particles){
-    ctx.fillStyle=particle.color;
-    ctx.beginPath();
-    ctx.arc(originX+particle.dx*travel,originY+particle.dy*travel+7*progress**2,
-      particle.radius*(1-.4*progress),0,Math.PI*2);
-    ctx.fill();
-  }
-  ctx.restore();
-}
-function chartBounds(series,end){
-  const start=end-chartWindowSeconds;
+let chartModel=null, chartFrame=0, chartKey='';
+const mixChart=(a,b,f)=>a+(b-a)*f;
+function chartBounds(series,latest){
+  const start=latest[0]-chartWindowSeconds;
   const prices=series.points.filter(point=>point[0]>=start).map(point=>point[1]);
   prices.push(chartTip(series.points,start)[1]);
   const min=Math.min(...prices),max=Math.max(...prices),pad=Math.max((max-min)*.12,.5);
   return {low:min-pad,high:max+pad};
+}
+function chartFrameAt(model,now){
+  const p=model.duration?Math.min(1,Math.max(0,(now-model.began)/model.duration)):1;
+  const progress=1-(1-p)**2;
+  const position=mixChart(model.fromTime,model.latest[0],p);
+  const bounds={
+    low:mixChart(model.from.low,model.to.low,progress),
+    high:mixChart(model.from.high,model.to.high,progress)
+  };
+  return {position,bounds,done:p>=1};
 }
 function chartSlope(points,i){
   const [t,p]=points[i],before=points[i-1],after=points[i+1];
@@ -2400,74 +2301,49 @@ function chartTip(points,stamp){
   }
   return points.at(-1);
 }
-function animateRoundPrice(frameTime,force=false){
+function animatePriceChart(now){
   chartFrame=0;
   const model=chartModel;
   if(!model)return;
-  const series=model.state?.price_chart;
-  const now=Date.now();
-  const live=model.fresh&&now<series.end*1000&&now-model.latest[0]*1000<=15000;
-  if(live!==model.fresh){
-    drawRoundPrice(model.state,now);
-    return;
-  }
-  const moving=live&&!reducedChartMotion.matches;
-  if(moving){
-    chartFrame=requestAnimationFrame(animateRoundPrice);
-    if(!force&&frameTime-model.lastFrame<1000/30)return;
-    model.end=Math.max(model.latest[0],now/1000);
-  }else if(live){
-    model.end=model.latest[0];
-  }
-  const bounds=model.latest?chartBounds(series,model.end):null;
-  if(moving&&model.bounds){
-    const fraction=1-Math.exp(-Math.max(0,frameTime-model.lastFrame)/280);
-    model.bounds={
-      low:Math.min(model.bounds.low+(bounds.low-model.bounds.low)*fraction,model.latest[1]-.25),
-      high:Math.max(model.bounds.high+(bounds.high-model.bounds.high)*fraction,model.latest[1]+.25)
-    };
-  }else{
-    model.bounds=bounds;
-  }
-  model.lastFrame=frameTime;
-  paintRoundPrice(model,frameTime);
+  const frame=chartFrameAt(model,now);
+  paintRoundPrice(model.state,model.fresh,frame,model.nearClose);
+  if(!frame.done)chartFrame=requestAnimationFrame(animatePriceChart);
 }
 function drawRoundPrice(state,now=Date.now()){
   const series=state?.price_chart;
   const points=series?.points||[], latest=points.at(-1);
   const canvas=$('#roundPriceCanvas');
   if(!canvas.clientWidth||!canvas.clientHeight)return;
-  const age=latest?now-latest[0]*1000:Infinity;
-  const fresh=Boolean(age>=0&&age<=15000&&now<series?.end*1000);
+  const fresh=latest&&now-latest[0]*1000<=30000&&now<series.end*1000;
   const nearClose=chartNearClose(series,latest,now);
-  const key=JSON.stringify([canvas.clientWidth,canvas.clientHeight,window.devicePixelRatio,series,state?.target,fresh,nearClose]);
+  const key=JSON.stringify([canvas.clientWidth,canvas.clientHeight,window.devicePixelRatio,series,state?.target,!!fresh,nearClose]);
   if(key===chartKey)return;
   chartKey=key;
-  setText($('#chartStatus'),fresh?'Polymarket en vivo':latest?'Último dato de Polymarket':
-    series?.status&&series.status!=='Conectado'?series.status:'Esperando datos de la ronda');
-  setText($('#chartPriceSource'),'BTC · Chainlink 60 s');
+  const source=series?.source==='COINBASE'?'Coinbase':'Polymarket';
+  setText($('#chartStatus'),fresh?source+' en vivo':latest?'Último dato de '+source:'Esperando precio BTC');
+  setText($('#chartPriceSource'),latest?'BTC actual · '+source:'BTC actual');
   setText($('#chartTarget'),money(state?.target));
   setText($('#chartPrice'),money(latest?.[1]));
   const target=state?.target;
   const distance=latest&&Number.isFinite(target)?latest[1]-target:null;
   setText($('#chartDistance'),distance===null?'':(distance>0?'+':'')+money(distance));
   $('#chartDistance').style.color=distance>0?'#34d399':distance<0?'#f87171':'#efc864';
-  const previous=series?.ticker===chartModel?.state?.price_chart?.ticker?chartModel:null;
-  const frameTime=performance.now();
-  let burst=fresh?previous?.burst:null;
-  if(fresh&&previous?.fresh&&latest[0]>previous.latest[0]&&latest[0]-previous.latest[0]<=5
-      &&Math.round(Math.abs(latest[1]-previous.latest[1])*100)>=chartBurstMoveDollars*100
-      &&!reducedChartMotion.matches){
-    burst=createChartBurst(latest,frameTime);
-  }
-  if(chartFrame)cancelAnimationFrame(chartFrame);
-  chartModel={state,fresh,latest,nearClose,burst,
-    end:fresh&&!reducedChartMotion.matches?now/1000:Math.max(latest?.[0]??0,previous?.end??0),
-    bounds:fresh?previous?.bounds:null,lastFrame:previous?.lastFrame??frameTime-1000};
-  animateRoundPrice(frameTime,true);
+  if(chartFrame){cancelAnimationFrame(chartFrame);chartFrame=0;}
+  if(!latest){chartModel=null;paintRoundPrice(state,false,null);return;}
+  const began=performance.now();
+  const priorSeries=chartModel?.state.price_chart;
+  const previousModel=priorSeries?.ticker===series.ticker&&priorSeries?.source===series.source?chartModel:null;
+  const previous=previousModel?chartFrameAt(previousModel,began):null;
+  const to=chartBounds(series,latest);
+  const fromTime=previous?Math.max(points[0][0],previous.position):latest[0];
+  const gap=latest[0]-fromTime;
+  const animate=previous&&previousModel.fresh&&fresh&&!reducedChartMotion.matches&&gap>0&&gap<=5;
+  chartModel={state,fresh,nearClose,latest,to,from:animate?previous.bounds:to,
+    fromTime:animate?fromTime:latest[0],began,duration:animate?gap*1000:0};
+  animatePriceChart(began);
 }
-function paintRoundPrice({state,fresh,latest,nearClose,end,bounds,burst},frameTime){
-  const series=state?.price_chart,points=series?.points||[];
+function paintRoundPrice(state,fresh,frame,nearClose=false){
+  const series=state?.price_chart,points=series?.points||[],latest=points.at(-1);
   const target=state?.target;
   const canvas=$('#roundPriceCanvas'),w=canvas.clientWidth,h=canvas.clientHeight;
   if(!w||!h)return;
@@ -2485,23 +2361,26 @@ function paintRoundPrice({state,fresh,latest,nearClose,end,bounds,burst},frameTi
   }
   const left=20,right=w-82,top=25,bottom=h-24;
   if(right<=left)return;
-  const [observed,price]=latest,start=end-chartWindowSeconds;
-  const {low,high}=bounds;
+  const end=frame.position,start=end-chartWindowSeconds;
+  const tip=chartTip(points,end);
+  const low=Math.min(frame.bounds.low,tip[1]-.25);
+  const high=Math.max(frame.bounds.high,tip[1]+.25);
   const x=t=>left+(t-start)/chartWindowSeconds*(right-left);
   const y=price=>top+(high-price)/(high-low)*(bottom-top);
-  const tipX=x(observed),tipY=y(price);
+  const tipX=x(tip[0]),tipY=y(tip[1]);
   const visibleTarget=Number.isFinite(target)&&target>=low&&target<=high;
   const railX=3,railWidth=6,railHeight=bottom-top;
   ctx.fillStyle='#253957';
   ctx.beginPath();
   ctx.roundRect(railX,top,railWidth,railHeight,railWidth/2);
   ctx.fill();
-  if(Number.isFinite(target)&&price!==target){
-    const above=price>target;
+  if(Number.isFinite(target)&&tip[1]!==target){
+    const above=tip[1]>target;
     const range=above?high-target:target-low;
-    const distance=Math.abs(price-target);
+    const distance=Math.abs(tip[1]-target);
     const strongDistance=target*chartStrongDistanceFraction;
-    const fillRange=nearClose&&strongDistance>0&&distance>=strongDistance
+    const latestDistance=(latest[1]-target)*(above?1:-1);
+    const fillRange=nearClose&&strongDistance>0&&latestDistance>=strongDistance
       ?Math.min(range,strongDistance):range;
     const fillHeight=railHeight*Math.min(1,distance/fillRange);
     const fillTop=above?bottom-fillHeight:top;
@@ -2547,7 +2426,7 @@ function paintRoundPrice({state,fresh,latest,nearClose,end,bounds,burst},frameTi
   curve.moveTo(firstX,firstY);
   area.moveTo(firstX,firstY);
   let lastX=firstX;
-  for(let i=firstIndex+1;i<points.length;i++){
+  for(let i=firstIndex+1;i<points.length&&points[i-1][0]<end;i++){
     const [a,p]=points[i-1],[b,q]=points[i];
     const dt=b-a,ax=x(a),bx=x(b),drift=(bx-ax)/3;
     const p1=p+chartSlope(points,i-1)*dt/3;
@@ -2556,9 +2435,9 @@ function paintRoundPrice({state,fresh,latest,nearClose,end,bounds,burst},frameTi
     lastX=bx;
   }
   area.lineTo(lastX,bottom);area.lineTo(firstX,bottom);area.closePath();
-  ctx.save();ctx.beginPath();ctx.rect(left,top,right-left,bottom-top);ctx.clip();
+  ctx.save();ctx.beginPath();ctx.rect(left,top,Math.max(0,tipX-left),bottom-top);ctx.clip();
   const fill=ctx.createLinearGradient(0,top,0,bottom);
-  fill.addColorStop(0,directionColor(price)+'30');fill.addColorStop(1,'#0b132c00');
+  fill.addColorStop(0,directionColor(tip[1])+'30');fill.addColorStop(1,'#0b132c00');
   ctx.fillStyle=fill;ctx.fill(area);
   function stroke(color,from,to){
     if(to<=from)return;
@@ -2566,18 +2445,17 @@ function paintRoundPrice({state,fresh,latest,nearClose,end,bounds,burst},frameTi
     ctx.strokeStyle=color;ctx.lineWidth=2.4;ctx.lineCap='round';ctx.stroke(curve);ctx.restore();
   }
   if(visibleTarget){const split=y(target);stroke(green,top,split);stroke(red,split,bottom);}
-  else stroke(directionColor(price),top,bottom);
+  else stroke(directionColor(tip[1]),top,bottom);
   ctx.restore();
   if(fresh){
-    ctx.globalAlpha=.22;ctx.fillStyle=directionColor(price);
+    ctx.globalAlpha=.22;ctx.fillStyle=directionColor(tip[1]);
     ctx.beginPath();ctx.arc(tipX,tipY,8,0,Math.PI*2);ctx.fill();ctx.globalAlpha=1;
   }
-  if(fresh&&burst&&!reducedChartMotion.matches)paintChartBurst(ctx,burst,frameTime,x,y);
-  ctx.fillStyle=directionColor(price);
+  ctx.fillStyle=directionColor(tip[1]);
   ctx.beginPath();ctx.arc(tipX,tipY,4,0,Math.PI*2);ctx.fill();
   if(fresh){
     ctx.textAlign='left';ctx.font='600 11px system-ui,sans-serif';
-    ctx.fillText(money(price),right+10,tipY+4);
+    ctx.fillText(money(tip[1]),right+10,tipY+4);
   }
 }
 new ResizeObserver(()=>drawRoundPrice(current)).observe($('#roundPriceCanvas'));
@@ -2842,7 +2720,7 @@ def streamlit_main(*, db_path=None, access_allowed=None, session_allowed=None):
         index.write_text(_TERMINAL_HTML,encoding='utf-8')
     terminal=components.declare_component('alpha_poly_terminal',path=str(directory))
 
-    @st.fragment(run_every=1)
+    @st.fragment(run_every=2)
     def paper_terminal():
         if any(check is not None and not check() for check in (access_allowed,session_allowed)):
             st.stop()
