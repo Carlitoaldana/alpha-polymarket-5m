@@ -1542,7 +1542,6 @@ button:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid 
 .topbar{display:grid;grid-template-columns:repeat(4,1fr);border:1px solid var(--gold);background:linear-gradient(100deg,#234483,#131e3d);padding:13px 18px;gap:14px;border-radius:5px;box-shadow:0 4px 15px #020612}
 .topbar small,.label{font-size:9px;letter-spacing:1px;color:var(--muted);display:block;margin-bottom:6px}
 .topbar strong{font-size:12px}
-.feed-notice{margin:12px 0;color:#f9db8e;background:#45391f80;border:1px solid #8d7741;padding:9px 13px;border-radius:4px;font-size:11px}
 .section-title{background:linear-gradient(100deg,#254c9b,#131d3d);padding:12px 15px;border:1px solid #788bc0;margin:14px 0 12px;border-radius:5px;font-weight:bold;text-transform:uppercase;letter-spacing:1px}
 .section-title b{color:var(--gold);margin-right:15px}
 .panel{border:1px solid var(--line);border-left:3px solid var(--gold);background:linear-gradient(145deg,#1a3472aa,#0b132c 70%);border-radius:8px;box-shadow:inset 0 0 24px #112452,0 4px 12px #0005;overflow:hidden}
@@ -1755,8 +1754,8 @@ body{background:#101720}
 .app{max-width:1440px}
 .sidebar{background:linear-gradient(155deg,#253444,#141d28 64%);box-shadow:none}
 .topbar,.section-title{background:linear-gradient(105deg,#2c3c50,#192531)}
-.topbar,.section-title,.feed-notice{padding:8px 12px;margin-bottom:7px}
-.section-title,.feed-notice{margin-top:7px}
+.topbar,.section-title{padding:8px 12px;margin-bottom:7px}
+.section-title{margin-top:7px}
 .panel{background:linear-gradient(145deg,#2a394d,#192533 77%);box-shadow:0 4px 12px #0004}
 .radar{background:radial-gradient(circle,transparent 37%,#597890 37.3% 37.7%,transparent 38% 54%,
   #597890 54.3% 54.7%,transparent 55% 65%,#63839c 65.3% 65.7%,transparent 66%),
@@ -1783,8 +1782,8 @@ body{background:#101720}
   .nav button span{width:16px}
   .mini-radar{width:90px;margin-top:19px}
   .summary{grid-template-columns:minmax(0,1fr) minmax(124px,29%);gap:8px}
-  .topbar,.section-title,.feed-notice{padding:8px 10px;margin-bottom:7px}
-  .section-title,.feed-notice{margin-top:7px}
+  .topbar,.section-title{padding:8px 10px;margin-bottom:7px}
+  .section-title{margin-top:7px}
   #resumen .radar{width:min(240px,73%);margin:13px auto}
   #resumen .chip{padding:4px 7px}
   #resumen .position{min-height:0;padding:10px 7px}
@@ -1795,13 +1794,6 @@ body{background:#101720}
   .controls{margin:8px 0 0;gap:6px}
   .controls button{font-size:clamp(9px,1.4vw,12px);padding:11px 4px}
 }
-.app.tablet-portrait{min-height:var(--tablet-height)}
-.app.tablet-portrait main,.app.tablet-portrait #resumen{display:flex;flex-direction:column;min-width:0}
-.app.tablet-portrait #resumen,.app.tablet-portrait .summary{flex:1}
-.app.tablet-portrait .radar-panel{display:grid;grid-template-rows:auto auto 1fr auto}
-.app.tablet-portrait #resumen .radar{align-self:center;width:min(410px,79%,calc(var(--tablet-height) * .44))}
-.app.tablet-portrait #resumen .position .position-money .amount{font-size:clamp(22px,4vw,36px)}
-.app.tablet-portrait .controls button{padding-block:15px}
 @media(max-width:600px){
   #resumen .performance .metrics{grid-template-columns:repeat(2,minmax(0,1fr))}
   .radar-header{padding-inline:10px}
@@ -1856,6 +1848,75 @@ body{background:#101720}
   .radar-header .chip,.radar-meta .chip{min-width:0;font-size:8px}
   .radar-session{font-size:8px}
 }
+
+:root{--bg:#101430;--panel:#272e57;--gold:#f4d17f;--text:#f0f1fc;--muted:#b5bfdf;--green:#86f3c9}
+body{background:#101430}
+.sidebar,.summary>.panel,.performance,.topbar,.controls button{
+  --cut:polygon(12px 0,100% 0,100% calc(100% - 12px),calc(100% - 12px) 100%,0 100%,0 12px);
+  position:relative;isolation:isolate;clip-path:var(--cut);border:0;border-radius:0;
+  background:var(--frame,#7485b7);
+}
+.sidebar::before,.summary>.panel::before,.performance::before,.topbar::before,.controls button::before{
+  content:"";position:absolute;inset:1px;z-index:-1;pointer-events:none;clip-path:var(--cut);
+  background:var(--face,#293255);
+}
+.sidebar{--frame:linear-gradient(135deg,#f3d99a,#666b9a 36%,#6e7daa 83%,#d3ad68);
+  --face:linear-gradient(135deg,#303356,#282e58 52%,#181d3c)}
+.topbar{--frame:linear-gradient(105deg,#ffdf96,#515c8c 16%,#515c8c 68%,#8eb6e9 88%,#e5ca89);
+  --face:linear-gradient(110deg,#303756,#202742 68%,#293455)}
+.section-title{display:flex;align-items:center;gap:8px;margin:0 0 7px;flex:none;
+  background:linear-gradient(90deg,#283961,#1d2745);border-color:#4b5f92}
+.section-title b{margin-right:4px}
+.summary-notice{margin-left:auto;min-width:0;max-width:65%;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;
+  color:#bac2dd;font-weight:400;text-transform:none;letter-spacing:0;font-size:10px}
+.nav button{background:linear-gradient(100deg,#30365798,#1e244688);border-color:#555e8959}
+.nav button.active{color:#ffe4a7;border-color:#c2a773;background:linear-gradient(100deg,#605134,#2c304d)}
+.summary>.radar-panel{--frame:linear-gradient(110deg,#ffe6a0,#889ccf 20%,#455179 62%,#f0d39c);
+  --face:radial-gradient(ellipse at 45% 51%,#253776,#202456 66%,#192144)}
+.summary>.protection-panel{--frame:linear-gradient(132deg,#91f2d4,#5477a4 28%,#6d7ca3 80%,#92ccbe);
+  --face:linear-gradient(145deg,#32385f,#252a4e 70%,#272e53)}
+.protection-panel h2{color:#e4fbf6;border-color:#55658b}
+.protection-panel h2::before{content:"";display:inline-block;width:6px;height:6px;border-radius:50%;margin-right:7px;
+  background:#8affcb;box-shadow:0 0 9px #82f9c8}
+.radar-header .chip,.radar-meta .chip{--cut:polygon(8px 0,100% 0,100% calc(100% - 8px),calc(100% - 8px) 100%,0 100%,0 8px);
+  position:relative;isolation:isolate;clip-path:var(--cut);border:0;border-radius:0;
+  background:linear-gradient(115deg,#9fbff0,#43558a 62%,#8dbdd2)}
+.radar-header .chip::before,.radar-meta .chip::before{content:"";position:absolute;inset:1px;z-index:-1;
+  clip-path:var(--cut);background:linear-gradient(120deg,#2b4272,#19274a)}
+#resumen .radar{background:radial-gradient(circle,transparent 34%,#697ab265 34.4% 34.7%,transparent 35% 64%,#7586b575 64.5% 65%,transparent 65.5%),
+  radial-gradient(circle,#293c83 0%,#173061 51%,#111d40 77%);
+  border:1px solid #debd82;outline:1px solid #e3bd71;outline-offset:2px;
+  box-shadow:0 0 0 5px #6c88ba65,0 0 15px #507db64d}
+#resumen .radar-core{background:radial-gradient(circle,#202950,#121b3a);border-color:#a5beda}
+#resumen .radar.losing .radar-core{border-color:#ee7b97}
+#resumen .radar.gaining .radar-core{border-color:#65e7b7}
+#resumen .performance{--frame:linear-gradient(104deg,#f9d999,#5b6d9e 21%,#6784b3 84%,#d5b47c);
+  --face:linear-gradient(105deg,#1a2e65,#182255 57%,#273558)}
+.controls button{--frame:#7a93c9;--face:linear-gradient(#546597,#23376b 51%,#202c53)}
+.controls button.primary{--frame:#f4cf80;--face:linear-gradient(#ae8746,#806039 51%,#533715);color:#fff2cc}
+.controls button:nth-child(3){--frame:#83b4fb;--face:linear-gradient(#3b78bd,#23518f 54%,#203a70)}
+.controls button.danger{--frame:#ec9b99;--face:linear-gradient(#b95f65,#94343d 51%,#65222e)}
+.controls button:disabled{opacity:.75}
+.app.reference-view{width:1280px;max-width:none;height:820px;grid-template-columns:182px minmax(0,1fr);
+  padding:8px;gap:11px;margin-inline:auto;zoom:var(--dashboard-scale,1)}
+.reference-view main{min-width:0;display:grid;grid-template-rows:58px 40px minmax(0,1fr)}
+.reference-view .sidebar{padding:15px 10px}
+.reference-view .sidebar .brand{font-size:18px}
+.reference-view .sidebar .nav button{padding:10px 8px}
+.reference-view .sidebar .mini-radar{width:99px}
+.reference-view #resumen{display:grid;grid-template-rows:minmax(0,1fr) 104px 58px;gap:8px}
+.reference-view #resumen .summary{grid-template-columns:minmax(0,1fr) 230px;min-height:0;gap:9px}
+.reference-view #resumen .radar-panel{display:grid;grid-template-rows:31px 49px minmax(0,1fr) 59px}
+.reference-view #resumen .radar-header,.reference-view #resumen .radar-meta{padding-inline:61px}
+.reference-view #resumen .radar{align-self:center;width:365px;margin:0 auto;max-width:none}
+.reference-view #resumen .position{min-height:0;padding:10px 12px}
+.reference-view #resumen .position .amount{font-size:33px}
+.reference-view #resumen .performance{margin:0}
+.reference-view #resumen .performance .metrics{grid-template-columns:1fr 1fr .82fr 2fr}
+.reference-view .controls{grid-template-columns:repeat(4,minmax(0,1fr));margin:0;gap:9px}
+.reference-view .controls button{font-size:15px}
+.reference-view .topbar,.reference-view .section-title{margin:0 0 7px}
+@media(max-width:600px){.summary-notice{max-width:48%}}
 </style>
 </head>
 <body>
@@ -1919,10 +1980,9 @@ body{background:#101720}
 <strong class="green" id="executionModeLabel">● SIMULACIÓN</strong>
 </div>
 </header>
-<div class="feed-notice"><span id="liveMessage">Conectando el motor con Polymarket y Coinbase…</span></div>
 <div class="section-title">
-<b id="pageNum">01</b>
-<span id="pageTitle">Resumen</span>
+<b id="pageNum">01</b><span id="pageTitle">Resumen</span>
+<span class="summary-notice" id="liveMessage">Conectando con Polymarket y Coinbase…</span>
 </div>
 <section id="resumen" class="page">
 <div class="summary">
@@ -1959,7 +2019,7 @@ body{background:#101720}
 <strong id="activeSignal">ESPERANDO</strong><span id="roundClock">— / 15:00</span>
 <small>PRIMERA SEÑAL <b id="firstSignal">—</b></small>
 </div>
-<span class="chip">LÍMITE DE ENTRADA<b id="entryLimit">60 ¢</b></span>
+<span class="chip">ÚLTIMA OPERACIÓN<b id="lastTrade">—</b></span>
 </div>
 </article>
 <article class="panel protection-panel">
@@ -2212,30 +2272,28 @@ let dirty=false,loaded=false,current=null,pending=null,sequence=0,acknowledged=n
 function post(type,extra={}){window.parent.postMessage({isStreamlitMessage:true,type,...extra},'*')}
 const phoneLayout=window.matchMedia('(max-width:600px)');
 let lastHeight=0;
-function portraitTabletHeight(){
-  const width=document.documentElement.clientWidth;
-  if(width<601||width>1100||$('#resumen').classList.contains('hidden'))return 0;
-  let available=window===window.parent?window.innerHeight:0;
-  if(window!==window.parent){
-    try{
-      const parentViewport=window.parent.visualViewport?.height||window.parent.innerHeight;
-      const frameTop=window.frameElement?.getBoundingClientRect().top||0;
-      available=parentViewport-Math.max(0,frameTop)-10;
-    }catch{
-      if(window.screen.height>window.screen.width)available=window.screen.availHeight-72;
-    }
+function availableDashboardHeight(){
+  if(window===window.parent)return window.innerHeight;
+  try{
+    const viewport=window.parent.visualViewport?.height||window.parent.innerHeight;
+    return viewport-Math.max(0,window.frameElement?.getBoundingClientRect().top||0)-10;
+  }catch{
+    return window.screen.availHeight-72;
   }
-  return available>width*1.06?Math.floor(available):0;
 }
 function height(){
-  const tabletHeight=portraitTabletHeight();
   const app=$('.app');
-  app.classList.toggle('tablet-portrait',tabletHeight>0);
-  if(tabletHeight>0)app.style.setProperty('--tablet-height',tabletHeight+'px');
-  else app.style.removeProperty('--tablet-height');
-  const h=phoneLayout.matches
-    ? Math.max(650,document.documentElement.scrollHeight)
-    : Math.ceil($('.app').getBoundingClientRect().height);
+  const panoramic=!phoneLayout.matches&&!$('#resumen').classList.contains('hidden');
+  app.classList.toggle('reference-view',panoramic);
+  if(panoramic){
+    const width=document.documentElement.clientWidth;
+    const height=availableDashboardHeight();
+    const scale=height>0?Math.min(width/1280,height/820,1.15):Math.min(width/1280,1.15);
+    app.style.setProperty('--dashboard-scale',scale);
+  }else{
+    app.style.removeProperty('--dashboard-scale');
+  }
+  const h=Math.ceil(app.getBoundingClientRect().height);
   if(h!==lastHeight){
     lastHeight=h;
     post('streamlit:setFrameHeight',{height:h});
@@ -2422,8 +2480,9 @@ const entryStatus=s.execution_mode!=='paper'?'SIN CONEXIÓN':s.close_requested?'
 setText($('#status'),entryStatus);setText($('#sideStatus'),entryStatus);$('#radar').classList.toggle('paused',!fresh);setText($('#firstSignal'),s.first_signal||'—');setText($('#marketLabel'),fresh?'BTC · 15M':'SIN DATOS');setText($('#feedStatus'),fresh?'● Mercado conectado':'● Esperando datos');const linked=s.execution_mode==='paper';
 const pauseDetails=linked&&!s.running&&s.pause_reason?s.pause_reason+' · ':'';
 const positionDetails=linked&&!s.running&&s.positions.length?'Posición abierta registrada · ':'';
-setText($('#liveMessage'),(s.mode||'SIMULACIÓN')+' · '+pauseDetails+positionDetails+s.message);$('#start').disabled=!!pending||!linked;setText($('#executionModeLabel'),'● '+(s.mode||'SIMULACIÓN'));setText($('#executionFooter'),s.mode||'SALDO VIRTUAL');setText($('#accountTypeLabel'),linked?'Saldo virtual':'Simulador Polymarket');$('#positionNote').dataset.connected=String(linked);
-setText($('#entryLimit'),s.settings.max_entry_cents+' ¢');setText($('#goalDisplay'),money(s.settings.daily_goal_dollars));setText($('#sessionTime'),'MIAMI · '+localtime(new Date().toISOString()));
+const notice=pauseDetails+positionDetails+s.message;setText($('#liveMessage'),notice);$('#liveMessage').title=notice;$('#start').disabled=!!pending||!linked;setText($('#executionModeLabel'),'● '+(s.mode||'SIMULACIÓN'));setText($('#executionFooter'),s.mode||'SALDO VIRTUAL');setText($('#accountTypeLabel'),linked?'Saldo virtual':'Simulador Polymarket');$('#positionNote').dataset.connected=String(linked);
+const lastTrade=s.trades[0];
+setText($('#lastTrade'),lastTrade?lastTrade.side+' · '+cents(lastTrade.entry):'—');setText($('#goalDisplay'),money(s.settings.daily_goal_dollars));setText($('#sessionTime'),'MIAMI · '+localtime(new Date().toISOString()));
 let metrics=document.querySelectorAll('[data-metric]');[s.totals.accumulated,s.totals.daily].forEach((value,i)=>{setText(metrics[i],(value>0?'+':'')+money(value));metrics[i].style.color=value>0?'#34d399':value<0?'#f87171':'inherit'});let progress=s.settings.daily_goal_dollars?Math.max(0,Math.min(100,s.totals.accumulated/s.settings.daily_goal_dollars*100)):0;$('.performance .strength i').style.width=progress+'%';setText($('#progressText'),progress.toFixed(0)+'% · '+s.totals.completed+' cerradas');updateGoalRing(s.totals.accumulated,s.settings.daily_goal_dollars,s.totals);
 setText($('#radarGoalProgress'),Math.floor(progress)+'%');
 setText($('#sidebarDaily'),(s.totals.daily>0?'+':'')+money(s.totals.daily));
