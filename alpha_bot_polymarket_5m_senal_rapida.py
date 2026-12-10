@@ -2491,6 +2491,11 @@ th{color:var(--muted);font-size:9px;text-transform:uppercase}
   .sweep,.radar-orbit,.goal-orbit,.mini-radar.goal-reached,.radar.closed-win .radar-close-spark,.radar.closed-win .radar-close-wave{animation:none}
   .ring-progress,.radar-orbit,.radar-lead,.goal-end,.radar-core,.radar-signal,.radar-waiting,.radar-outcome{transition:none}
 }
+ .kalshi-probs{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;margin-top:12px}
+.kalshi-probs>div{border:1px solid #40577e;border-radius:13px;background:rgba(15,26,55,.65);text-align:center;padding:10px 6px}
+.kalshi-probs small{display:block;color:var(--muted);font-size:12px;margin-bottom:5px}
+.kalshi-probs strong{font-size:19px;font-variant-numeric:tabular-nums}
+#kalshiUp{color:#34d399}#kalshiDown{color:#f87171}
 .price-chart{margin-top:12px}
 .price-chart h2{display:flex;justify-content:space-between;gap:10px;align-items:center}
 .price-chart h2 span{color:var(--muted);text-transform:none;letter-spacing:0;font-weight:500}
@@ -2730,6 +2735,10 @@ window.addEventListener('DOMContentLoaded',function(){var a=document.querySelect
 <button class="danger" id="close">□ CERRAR TODO</button>
 </div>
 <div class="notice"><span id="radarNotice">El radar sigue las señales confirmadas. Pausar entradas conserva la gestión de salidas.</span></div>
+<div class="kalshi-probs" aria-label="Precios de compra de Kalshi">
+<div><small>UP · Sube</small><strong id="kalshiUp">—</strong></div>
+<div><small>Baja · DOWN</small><strong id="kalshiDown">—</strong></div>
+</div>
 <article class="panel price-chart">
 <h2>BTC · Ronda actual <span id="chartStatus">Esperando precios de Kalshi</span></h2>
 <div class="body">
@@ -3341,6 +3350,12 @@ endAt=s.market?.close_time?Date.parse(s.market.close_time):null;setText($('#conn
 function tick(){
   const now=Date.now();
   drawRoundPrice(current,now);
+  const m=current?.market;
+  const quoteFresh=!!m&&current.status!=='SIN DATOS'&&now-Date.parse(current.updated)<15000&&now<Date.parse(m.close_time);
+  const quote=(side)=>{if(!quoteFresh)return '—';const d=m[side+'_ask_dollars'],c=m[side+'_ask'];const n=d!=null&&d!==''?Number(d)*100:c!=null&&c!==''?Number(c):NaN;return Number.isFinite(n)&&n>=0&&n<=100?Number(n.toFixed(2))+'%':'—';};
+  setText($('#kalshiUp'),quote('yes'));
+  setText($('#kalshiDown'),quote('no'));
+
   const sec=Number.isFinite(endAt)?Math.max(0,Math.floor((endAt-now)/1000)):null;
   const remaining=sec===null?'—':String(Math.floor(sec/60)).padStart(2,'0')+':'+String(sec%60).padStart(2,'0');
   setText($('#roundClock'),remaining+' / 15:00');
