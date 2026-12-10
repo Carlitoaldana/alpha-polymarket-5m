@@ -1082,7 +1082,8 @@ def fast_round_signal(state, market, price, observed, now):
                   fast_momentum=100*momentum/first,fast_span=span)
     sign = 1 if momentum>0 else -1
     noise = max(price*0.00001,1.5*statistics.median(abs(move) for move in moves))
-    if (abs(momentum)<noise or change*sign<=0 or moves[-1]*sign<0
+    recent_momentum = sum(moves[-2:])
+    if (abs(momentum)<noise or change*sign<=0 or recent_momentum*sign<=0
             or sum(move*sign>0 for move in moves)<2):
         signal['quality'] = 'EMA rápida y momentum todavía no coinciden.'
         return signal
@@ -1470,7 +1471,9 @@ class PaperBot:
                 message = signal['quality']
             self.snapshot = dict(status='ACTIVO' if self.running else 'PAUSADO',mode='SIMULACIÓN',
                 message=message,signal=active,candidate=(signal or {}).get('candidate'),
-                first_signal=state.get('first_direction'),market=market,seconds_left=remaining,
+                first_signal=state.get('first_direction'),
+                last_confirmed_signal=state.get('last_confirmed_direction') or state.get('first_direction'),
+                market=market,seconds_left=remaining,
                 price=price,source='COINBASE',quality=(signal or {}).get('quality') or message,
                 rsi=(signal or {}).get('rsi'),ema=(signal or {}).get('ema'),metrics=clean_json(signal or {}),
                 updated=stamp(),book=book,target=market['floor_strike'],
@@ -1864,7 +1867,7 @@ th{color:var(--muted);font-size:9px;text-transform:uppercase}
 <span class="rnum w">45</span>
 <div class="radar-core">
 <span class="radar-waiting" aria-hidden="true"><img class="radar-emblem" alt=""><small>ESPERANDO</small></span>
-<span class="radar-signal"><b id="radarSignal"></b><small>CONFIRMADA</small></span>
+<span class="radar-signal"><b id="radarSignal"></b><small id="radarSignalStatus">CONFIRMADA</small></span>
 <span class="radar-outcome" role="status"><span class="radar-outcome-title">CERRADA</span><small>CON GANANCIA</small></span>
 </div>
 </div>
@@ -2432,9 +2435,18 @@ function updateGoalRing(realized,goal){
   setText($('#goalAmount'),goal>0?money(realized)+' de '+money(goal):'');
   setText($('#goalStatus'),progress>=100?'META ALCANZADA':'OBJETIVO ACUMULADO');
 }
-function showRadarSignal(signal){
-  $('#radar').classList.toggle('waiting',!signal);
-  setText($('#radarSignal'),signal||'');
+function showRadarSignal(snapshot, now, roundOpen){
+  const observed = snapshot?.metrics?.price_observed_at;
+  const fresh = snapshot?.status !== 'SIN DATOS' && snapshot?.updated &&
+    now-Date.parse(snapshot.updated)<15000 && Number.isFinite(observed) &&
+    now-observed*1000<=5000;
+  const active = roundOpen && fresh ? snapshot.signal : null;
+  const direction = roundOpen ? active || snapshot?.last_confirmed_signal : null;
+  const label = active ? 'CONFIRMADA' : fresh ? 'SIN CONFIRMACIÓN' : 'SIN DATOS';
+  $('#radar').classList.toggle('waiting',!direction);
+  setText($('#radarSignal'),direction||'');
+  setText($('#radarSignalStatus'),direction ? label : '');
+  setText($('#activeSignal'),direction ? (active ? direction : direction+' · '+label) : 'ESPERANDO');
 }
 function showRadarProgress(progress){
   const radar=$('#radar');
@@ -2502,7 +2514,7 @@ function updateRadarPosition(snapshot,net,netAtTarget){
 let settingsSignature='';
 function update(s){current=s;const fresh=s.updated&&Date.now()-Date.parse(s.updated)<15000&&s.status!=='SIN DATOS',active=fresh?s.signal:null;
 const entryStatus=s.execution_mode!=='paper'?'SIN CONEXIÓN A POLYMARKET':s.running?'ACTIVO':'ENTRADAS PAUSADAS';
-setText($('#status'),entryStatus);setText($('#sideStatus'),entryStatus);$('#radar').classList.toggle('paused',!fresh);showRadarSignal(active);setText($('#activeSignal'),active||'ESPERANDO');setText($('#firstSignal'),s.first_signal||'—');setText($('#marketLabel'),fresh?(s.book?.source==='websocket'?' · WEBSOCKET ACTIVO':' · DATOS ACTIVOS'):' · SIN DATOS');setText($('#feedStatus'),fresh?'● Mercado conectado':'● Esperando datos');const linked=s.execution_mode==='paper';
+setText($('#status'),entryStatus);setText($('#sideStatus'),entryStatus);$('#radar').classList.toggle('paused',!fresh);setText($('#firstSignal'),s.first_signal||'—');setText($('#marketLabel'),fresh?(s.book?.source==='websocket'?' · WEBSOCKET ACTIVO':' · DATOS ACTIVOS'):' · SIN DATOS');setText($('#feedStatus'),fresh?'● Mercado conectado':'● Esperando datos');const linked=s.execution_mode==='paper';
 const pauseDetails=linked&&!s.running&&s.pause_reason?s.pause_reason+' · ':'';
 const positionDetails=linked&&!s.running&&s.positions.length?'Posición abierta registrada · ':'';
 setText($('#liveMessage'),(s.mode||'SIMULACIÓN')+' · '+pauseDetails+positionDetails+s.message);$('#start').disabled=!!pending||!linked;setText($('#executionModeLabel'),'● '+(s.mode||'SIMULACIÓN'));setText($('#executionFooter'),s.mode||'SALDO VIRTUAL');setText($('#accountTypeLabel'),linked?'Saldo virtual':'Simulador Polymarket');$('#positionNote').dataset.connected=String(linked);
@@ -2563,11 +2575,10 @@ function tick(){
   const remaining=sec===null?'—':String(Math.floor(sec/60)).padStart(2,'0')+':'+String(sec%60).padStart(2,'0');
   setText($('#roundClock'),remaining+' / 05:00');
   setText($('#chartRoundClock'),remaining);
+  showRadarSignal(current,now,Number.isFinite(endAt)&&now<endAt);
   if(current?.updated&&now-Date.parse(current.updated)>15000){
     setText($('#marketLabel'),' · DATOS ATRASADOS');
-    setText($('#activeSignal'),'ESPERANDO');
     $('#radar').classList.add('paused');
-    showRadarSignal(null);
     showRadarProgress(0);
   }
 }
