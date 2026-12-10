@@ -933,6 +933,7 @@ REFERENCE = 'https://polymarket.com/api/crypto/crypto-price'
 ROUND_SECONDS = 300
 FAST_WINDOW_SECONDS = 12
 FAST_QUOTE_MAX_AGE = 5
+FAST_REVERSAL_SECONDS = 8
 SIDES = ('UP', 'DOWN')
 PAPER_DB = ROOT / 'data' / 'polymarket_btc_5m_paper.sqlite3'
 
@@ -1086,13 +1087,37 @@ def fast_round_signal(state, market, price, observed, now):
         signal['quality'] = 'EMA rápida y momentum todavía no coinciden.'
         return signal
 
-    distance = (price-target)*sign
-    if distance<0 and -distance*span > abs(momentum)*min(remaining,FAST_WINDOW_SECONDS):
-        signal['quality'] = 'El impulso actual no alcanza para cruzar el objetivo.'
-        return signal
     side = 'UP' if sign>0 else 'DOWN'
+    if (price-target)*sign <= 0:
+        target_relation = 'por encima' if side == 'UP' else 'por debajo'
+        signal['quality'] = f'Esperando BTC {target_relation} del objetivo para confirmar {side}.'
+        return signal
     signal.update(candidate=side,quality=f'{side} · EMA rápida y momentum a favor.')
     return signal
+
+
+def confirm_fast_direction(state, signal):
+    candidate = signal['candidate']
+    last_direction = state.get('last_confirmed_direction') or state.get('first_direction')
+    if not candidate or not last_direction or candidate == last_direction:
+        state.pop('pending_reversal', None)
+    else:
+        observed = signal['price_observed_at']
+        pending = state.get('pending_reversal')
+        if (not pending or pending['side'] != candidate
+                or observed - pending['latest'] > FAST_QUOTE_MAX_AGE):
+            pending = dict(side=candidate, started=observed, latest=observed)
+            state['pending_reversal'] = pending
+        pending['latest'] = max(pending['latest'], observed)
+        if pending['latest'] - pending['started'] < FAST_REVERSAL_SECONDS:
+            signal['quality'] = f'Esperando que {candidate} se sostenga durante {FAST_REVERSAL_SECONDS} segundos.'
+            return None
+        state.pop('pending_reversal', None)
+
+    if candidate:
+        state['last_confirmed_direction'] = candidate
+        state['first_direction'] = state.get('first_direction') or candidate
+    return candidate
 
 
 def paper_fill(levels, quantity, rate):
@@ -1423,9 +1448,7 @@ class PaperBot:
             state = json.loads(record[0]) if record else new_round_state(ticker,remaining)
             observed = getattr(_PRICE_OBSERVATIONS,'values',{}).get('COINBASE') if price is not None else None
             signal = fast_round_signal(state,market,price,observed,utcnow())
-            active = signal['candidate']
-            if active:
-                state['first_direction'] = state.get('first_direction') or active
+            active = confirm_fast_direction(state, signal)
             self.db.execute('INSERT OR REPLACE INTO rounds VALUES (?,?)',(ticker,dumps(state)))
             self.db.commit()
             positions = self.positions()
