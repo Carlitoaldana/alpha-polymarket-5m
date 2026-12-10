@@ -2568,9 +2568,9 @@ body{background:radial-gradient(ellipse at 30% 5%,#203b76,#101b3c 48%,#090f24 10
 
 /* Radar: expanding cyan scan rings, independent of trading state. */
 .radar-scan-waves{position:absolute;inset:2px;border-radius:50%;overflow:hidden;pointer-events:none;z-index:1}
-.radar-scan-waves i{position:absolute;inset:2%;border-radius:50%;border:1.5px solid #65e8e4;box-shadow:0 0 5px #42e8e499,inset 0 0 4px #42e8e466;opacity:0;animation:jc-scan-wave 2.8s linear infinite;transform-origin:center}
-.radar-scan-waves i:nth-child(2){animation-delay:-1.4s}
-@keyframes jc-scan-wave{0%{transform:scale(.32);opacity:0} 12%{opacity:.85} 65%{opacity:.55} 100%{transform:scale(1);opacity:0}}
+.radar-scan-waves i{position:absolute;inset:2%;border-radius:50%;border:2.5px solid #75f4ed;box-shadow:0 0 5px #65f4edaa,inset 0 0 3px #65f4ed88;opacity:0;animation:jc-scan-wave 2.4s linear infinite;transform-origin:center}
+.radar-scan-waves i:nth-child(2){display:none}
+@keyframes jc-scan-wave{0%{transform:scale(.32);opacity:0} 8%{opacity:1} 78%{opacity:.95} 100%{transform:scale(1);opacity:0}}
 .radar.paused .radar-scan-waves i{animation-play-state:paused}
 .radar.closed-win .radar-scan-waves{opacity:0}
 @media(prefers-reduced-motion:reduce){.radar-scan-waves i{animation:none;opacity:0}}
