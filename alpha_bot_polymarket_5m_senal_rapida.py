@@ -1,8 +1,5 @@
 # Alpha Edge · Polymarket BTC 15m · Paper trading only.
-# The chart uses PolyBolt via the websockets package and reads its credentials from
-# POLYMARKET_CLOB_API_KEY, POLYMARKET_CLOB_API_SECRET, POLYMARKET_CLOB_API_PASSPHRASE,
-# and CHAINLINK_API_KEY on the server.
-# Dependencies: streamlit>=1.37, pandas, numpy, websockets.
+# Dependencies: streamlit>=1.37, pandas, numpy.
 # Run with: streamlit run alpha_bot_polymarket_15m.py
 from __future__ import annotations
 import types
@@ -868,44 +865,6 @@ def valid_settings(raw):
         out[key] = raw[key]
     return out
 
-def round_market_quotes(market, book, market_at, previous, *, streaming=False):
-    """Prepare read-only prices and the implied UP midpoint for the current round."""
-    ticker = market['ticker']
-    reference = previous.get('reference') if previous and previous.get('ticker') == ticker else None
-    now = time.monotonic()
-    if book is not None:
-        observed = book['at']
-        if book.get('ticker') != ticker or (not streaming and not 0 <= now - observed < 10):
-            book, market_at = None, None
-    if book is None and (market_at is None or not 0 <= now - market_at < 10):
-        return {'ticker': ticker, 'reference': reference}
-
-    if book is not None:
-        def best_price(side, key):
-            levels = book.get(side, {}).get(key, ())
-            return levels[0][0] / 100 if levels else None
-        up = best_price('UP', 'asks')
-        down = best_price('DOWN', 'asks')
-        bid = best_price('UP', 'bids')
-    else:
-        observed = market_at
-        up = get_yes_ask(market)
-        down = get_no_ask(market)
-        bid = numeric_kalshi_price(market.get('yes_bid_dollars'), market.get('yes_bid'))
-
-    def price_cents(price):
-        return round(price * 100, 4) if price is not None and 0 < price < 1 else None
-
-    up, down, bid = map(price_cents, (up, down, bid))
-    chance = round((bid + up) / 2, 4) if bid is not None and up is not None and bid <= up else None
-    if reference is None:
-        reference = chance
-    return {'ticker': ticker, 'up': up, 'down': down, 'chance': chance, 'reference': reference,
-            'expires_at': time.time() + (5 if streaming else 10 - (now - observed)),
-            'streaming': streaming}
-
-
-
 GAMMA = 'https://gamma-api.polymarket.com'
 BOOKS = 'https://clob.polymarket.com/books'
 REFERENCE = 'https://polymarket.com/api/crypto/crypto-price'
@@ -1023,105 +982,6 @@ class PolymarketData:
             if result.get('condition_id') == condition and result.get('closed') is True and len(tokens)==2 and len(winners)==1 and winners[0] in SIDES:
                 return winners[0]
         return None
-
-
-class PolymarketChartFeed:
-    """Read the market's BTC/USD reference series independently of the simulator."""
-
-    endpoint = 'wss://ws-live-v2.polymarket.com/ws'
-    channel = 'price.crypto.twap'
-
-    def __init__(self, stop_event):
-        self.stop_event = stop_event
-        self.lock = threading.Lock()
-        self.points = {}
-        self.status = 'Esperando datos de Polymarket'
-
-    def series(self, market):
-        end = (datetime.fromisoformat(market['close_time'].replace('Z', '+00:00')).timestamp()
-               if market else None)
-        start = end - ROUND_SECONDS if end is not None else None
-        now = time.time()
-        with self.lock:
-            points = sorted((observed, price) for observed, price in self.points.items()
-                            if end is not None and start <= observed < end and observed <= now)
-            return dict(ticker=market['ticker'] if market else None, start=start, end=end,
-                        points=points, status=self.status)
-
-    def _observe(self, payload, now):
-        if (not isinstance(payload, dict) or payload.get('symbol') != 'btcusd'
-                or payload.get('source') != 'chainlink' or payload.get('window_seconds') != 60):
-            return False
-        rows = payload.get('data', [payload])
-        if not isinstance(rows, list):
-            return False
-        earliest = now - 2 * ROUND_SECONDS
-        points = {}
-        for row in rows:
-            if not isinstance(row, dict):
-                continue
-            stamp_ms = _plan_number(row.get('timestamp'))
-            price = _plan_number(row.get('full_accuracy_value', row.get('value')))
-            if stamp_ms is not None and price is not None and price > 0 and earliest <= stamp_ms/1000 <= now + 5:
-                points[stamp_ms/1000] = price
-        if not points:
-            return False
-        with self.lock:
-            self.points.update(points)
-            self.points = {observed: price for observed, price in self.points.items() if observed >= earliest}
-            self.status = 'Conectado'
-        return max(points) >= now - 15
-
-    def run(self):
-        auth = dict(apiKey=os.getenv('POLYMARKET_CLOB_API_KEY'),
-                    secret=os.getenv('POLYMARKET_CLOB_API_SECRET'),
-                    passphrase=os.getenv('POLYMARKET_CLOB_API_PASSPHRASE'))
-        chainlink_key = os.getenv('CHAINLINK_API_KEY')
-        if not all((*auth.values(), chainlink_key)):
-            self.status = 'Faltan las claves de Polymarket y Chainlink'
-            return
-        try:
-            from websockets.exceptions import WebSocketException
-            from websockets.sync.client import connect
-        except ImportError:
-            self.status = 'Falta la dependencia websockets para la gráfica'
-            return
-
-        delay = 2
-        while not self.stop_event.is_set():
-            try:
-                with connect(self.endpoint, open_timeout=10, close_timeout=2, max_size=2**20) as socket:
-                    socket.send(json.dumps(dict(op='auth', rid='auth', auth=auth,
-                                                chainlink_api_key=chainlink_key)))
-                    last_price = time.monotonic()
-                    while not self.stop_event.is_set():
-                        remaining = 15 - (time.monotonic() - last_price)
-                        if remaining <= 0:
-                            raise TimeoutError
-                        try:
-                            message = json.loads(socket.recv(timeout=min(remaining, 2)))
-                        except TimeoutError:
-                            continue
-                        if not isinstance(message, dict):
-                            continue
-                        if message.get('op') == 'authed':
-                            socket.send(json.dumps(dict(op='subscribe', rid='chart', subscriptions=[
-                                dict(channel=self.channel, filter=dict(symbol='btcusd',
-                                                                       window_seconds=60, provider='chainlink'))
-                            ])))
-                        elif message.get('op') == 'error':
-                            with self.lock:
-                                self.status = 'Polymarket rechazó el acceso a Chainlink'
-                            break
-                        elif message.get('channel') == self.channel and self._observe(message.get('payload'), time.time()):
-                            last_price = time.monotonic()
-                            delay = 2
-            except (OSError, WebSocketException, ValueError):
-                with self.lock:
-                    self.status = 'Reconectando con Polymarket'
-            if self.stop_event.wait(delay):
-                return
-            delay = min(delay * 2, 30)
 
 
 class PaperUt:
@@ -1254,7 +1114,6 @@ class PaperBot:
     def __init__(self, db_path=None, feed=None):
         self.lock = threading.RLock()
         self.stop_event = threading.Event()
-        self.chart_feed = PolymarketChartFeed(self.stop_event)
         self.feed = feed or PolymarketData()
         self.ut = PaperUt()
         self.db = sqlite3.connect(str(db_path or PAPER_DB), check_same_thread=False)
@@ -1383,12 +1242,10 @@ class PaperBot:
                 return
             self.thread=threading.Thread(target=self.loop,name='alpha-polymarket-paper',daemon=True)
             self.thread.start()
-            threading.Thread(target=self.chart_feed.run, name='alpha-polymarket-chart', daemon=True).start()
 
     def view(self):
         with self.lock:
             result=dict(self.snapshot)
-            result['price_chart'] = self.chart_feed.series(result.get('market'))
             result.update(running=self.running,pause_reason=self.pause_reason,close_requested=self.close_requested,settings=self.settings.copy(),
                           positions=self.positions(),totals=self.totals(),
                           trades=[dict(r) for r in self.db.execute('SELECT * FROM trades ORDER BY id DESC LIMIT 200')],
@@ -1601,8 +1458,7 @@ class PaperBot:
                 market=market,seconds_left=remaining,
                 price=price,source='COINBASE',quality=(signal or {}).get('quality') or message,
                 metrics=clean_json(signal),
-                updated=stamp(),book=book,target=market['floor_strike'],
-                kalshi_quotes=round_market_quotes(market,book,None,self.snapshot.get('kalshi_quotes')))
+                updated=stamp(),book=book,target=market['floor_strike'])
 
 
 _TERMINAL_HTML = r"""
@@ -1690,7 +1546,6 @@ button:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid 
 .body{padding:17px}
 .summary{display:grid;grid-template-columns:minmax(0,1fr) 240px;gap:12px}
 .radar-panel{text-align:center;position:relative}
-.radar-sub{font-size:10px;color:var(--muted);margin:10px}
 /* Session radar: the outer track follows the open position; the inner sweep shows market activity. */
 .radar{
   position:relative;isolation:isolate;container-type:inline-size;width:min(340px,76%);aspect-ratio:1;
@@ -1889,29 +1744,59 @@ th{color:var(--muted);font-size:9px;text-transform:uppercase}
   .sweep,.radar-orbit,.goal-orbit,.mini-radar.goal-reached,.radar.closed-win .radar-close-spark,.radar.closed-win .radar-close-wave{animation:none}
   .ring-progress,.radar-orbit,.radar-lead,.goal-end,.radar-core,.radar-signal,.radar-waiting,.radar-outcome{transition:none}
 }
-.price-chart{margin-top:12px}
-.price-chart h2{display:flex;justify-content:space-between;gap:10px;align-items:center}
-.price-chart h2 span{color:var(--muted);text-transform:none;letter-spacing:0;font-weight:500}
-.chart-quotes{display:flex;gap:10px 16px;margin:0 0 10px;flex-wrap:wrap}
-.chart-quotes small{display:block;color:var(--muted);font-size:11px;margin-bottom:4px}
-.chart-quotes strong{font-size:clamp(16px,3vw,25px);font-variant-numeric:tabular-nums}
-.chart-round-clock{margin-left:auto;text-align:right;flex:none}
-.chart-round-clock strong{color:var(--gold)}
-#chartTarget{color:var(--gold)}
-#chartDistance{font-size:11px;margin-left:7px;white-space:nowrap;font-weight:700}
-#roundPriceCanvas{display:block;width:100%;height:clamp(290px,48vw,450px)}
-.chart-market-quotes{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px 12px;
-  margin:12px 0 0;align-items:center}
-.chart-market-quotes dt{color:var(--muted);font-size:11px;margin-bottom:5px}
-.chart-market-quotes dd{margin:0;min-width:0;font-size:clamp(14px,3.8vw,22px);font-weight:800;
-  font-variant-numeric:tabular-nums}
-.chart-market-price{text-align:center;border:1px solid #314369;border-radius:12px;padding:7px 3px}
-.chart-market-change{font-size:11px;display:inline-block;margin-left:3px;white-space:nowrap;color:var(--muted)}
-.chart-market-up,.chart-market-change[data-direction="up"]{color:#34d399}
-.chart-market-down,.chart-market-change[data-direction="down"]{color:#f87171}
 .martingale-levels{display:grid;gap:4px;padding:8px 0 12px;border-bottom:1px solid #314369}
 .martingale-row{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:5px 0;color:#e2eaff;font-size:11px}
 .martingale-row strong{color:var(--gold);font-variant-numeric:tabular-nums}
+
+body{background:#101720}
+.app{max-width:1440px}
+.sidebar{background:linear-gradient(155deg,#253444,#141d28 64%);box-shadow:none}
+.topbar,.section-title{background:linear-gradient(105deg,#2c3c50,#192531)}
+.topbar,.section-title,.feed-notice{padding:8px 12px;margin-bottom:7px}
+.section-title,.feed-notice{margin-top:7px}
+.panel{background:linear-gradient(145deg,#2a394d,#192533 77%);box-shadow:0 4px 12px #0004}
+.radar{background:radial-gradient(circle,transparent 37%,#597890 37.3% 37.7%,transparent 38% 54%,
+  #597890 54.3% 54.7%,transparent 55% 65%,#63839c 65.3% 65.7%,transparent 66%),
+  radial-gradient(circle,#182936,#14202e 76%)}
+.sweep{background:conic-gradient(transparent 0deg 282deg,#4fb8ab12 299deg,#4dbbb969 350deg,#9cfbd6b3 359deg,transparent 360deg);
+  animation-duration:8s}
+.radar-header{padding:7px 16px 0;gap:8px}
+#resumen .panel h2{padding-block:8px}
+#resumen .performance .strength{margin:5px 0}
+#resumen .radar-meta{padding-bottom:9px}
+#resumen .radar{width:min(280px,76%);margin-block:17px}
+#resumen .performance .metrics{grid-template-columns:repeat(3,minmax(0,1fr)) minmax(110px,2fr);gap:10px}
+#resumen .performance .body{padding:12px}
+#resumen .performance .metrics strong{font-size:clamp(16px,2.25vw,24px)}
+.summary > article:nth-child(2){display:grid;grid-template-rows:auto 1fr}
+#resumen .position .position-money .label{min-height:24px}
+@media(max-width:1100px) and (min-width:601px){
+  .app{grid-template-columns:124px minmax(0,1fr);gap:8px;padding:8px}
+  .sidebar{padding:12px 8px}
+  .jc-brand-logo{width:100px}
+  .side-state{margin:8px 0 3px}
+  .nav{gap:5px}
+  .nav button{padding:8px 5px;font-size:10px}
+  .nav button span{width:16px}
+  .mini-radar{width:90px;margin-top:19px}
+  .summary{grid-template-columns:minmax(0,1fr) minmax(124px,29%);gap:8px}
+  .topbar,.section-title,.feed-notice{padding:8px 10px;margin-bottom:7px}
+  .section-title,.feed-notice{margin-top:7px}
+  #resumen .radar{width:min(252px,73%);margin:13px auto}
+  #resumen .chip{padding:4px 7px}
+  #resumen .position{min-height:0;padding:10px 7px}
+  #resumen .position-money{grid-template-columns:1fr;gap:8px}
+  #resumen .position .position-money .label{min-height:0}
+  #resumen .position .amount{font-size:25px}
+  #resumen .position hr{margin:12px auto}
+  .controls{margin:8px 0 0;gap:6px}
+  .controls button{font-size:clamp(9px,1.4vw,12px);padding:11px 4px}
+}
+@media(max-width:600px){
+  #resumen .performance .metrics{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .radar-header{padding-inline:10px}
+  #resumen .radar{width:min(240px,78%)}
+}
 </style>
 </head>
 <body>
@@ -1981,8 +1866,7 @@ th{color:var(--muted);font-size:9px;text-transform:uppercase}
 <div class="summary">
 <article class="panel radar-panel">
 <h2>Radar de sesión</h2>
-<p class="radar-sub">Lectura de mercado · Confirmación · Ejecución</p>
-<div class="top-controls body" style="padding-top:0;padding-bottom:0">
+<div class="radar-header top-controls">
 <span class="chip">MERCADO<span class="gold" id="marketLabel"> · ESPERANDO</span>
 </span>
 <span class="chip">LÍMITE DE ENTRADA <b id="entryLimit">60 ¢</b>
@@ -2022,7 +1906,7 @@ th{color:var(--muted);font-size:9px;text-transform:uppercase}
 <h2>Posición</h2>
 <div class="position">
 <div class="position-money">
-<div><span class="label">PAGÓ</span><div class="amount" id="positionPaid">$0.00</div></div>
+<div><span class="label">PAGÓ</span><div class="amount" id="positionPaid">—</div></div>
 <div><span class="label" id="positionResultLabel">GANANCIA / PÉRDIDA ACTUAL</span><div class="amount" id="unrealized">—</div></div>
 </div>
 <span class="muted" id="positionNote">Sin operaciones</span>
@@ -2036,7 +1920,7 @@ th{color:var(--muted);font-size:9px;text-transform:uppercase}
 </article>
 </div>
 <article class="panel performance">
-<h2>Performance</h2>
+<h2>Rendimiento</h2>
 <div class="body metrics">
 <div>
 <span class="label">RESULTADO ACUMULADO</span>
@@ -2061,29 +1945,11 @@ th{color:var(--muted);font-size:9px;text-transform:uppercase}
 </div>
 </article>
 <div class="controls">
-<button class="primary" id="start" disabled>▶ ARMAR SIMULACIÓN</button>
+<button class="primary" id="start" aria-label="Armar simulación" disabled>▶ ARMAR</button>
 <button id="pause">Ⅱ PAUSAR</button>
-<button id="cashOut" disabled>→ CERRAR OPERACIÓN</button>
-<button class="danger" id="close">□ CERRAR TODO</button>
+<button id="cashOut" disabled>→ CERRAR TRADE</button>
+<button class="danger" id="close">□ FLAT / DETENER</button>
 </div>
-<dl class="chart-market-quotes" aria-label="Probabilidades implícitas del mercado de Polymarket">
-<div class="chart-market-price">
-<dt id="chartUpChanceLabel" title="Punto medio del libro de órdenes de UP">UP · Sube</dt>
-<dd class="chart-market-up"><span id="chartUpChance">—</span> <span class="chart-market-change" id="chartUpChange" title="Variación desde la primera cotización de la ronda"></span></dd>
-</div>
-<div class="chart-market-price"><dt>Baja · DOWN</dt><dd class="chart-market-down" id="chartDownChance">—</dd></div>
-</dl>
-<article class="panel price-chart">
-<h2>BTC · POLYMARKET <span id="chartStatus">Esperando precios de Polymarket</span></h2>
-<div class="body">
-<div class="chart-quotes">
-<div><small>Target Polymarket</small><strong id="chartTarget">—</strong></div>
-<div><small id="chartPriceSource">BTC actual</small><strong id="chartPrice">—</strong><span id="chartDistance"></span></div>
-<div class="chart-round-clock"><small>Tiempo restante</small><strong id="chartRoundClock" role="timer">—</strong></div>
-</div>
-<canvas id="roundPriceCanvas" role="img" aria-label="Precio de BTC durante la ronda frente al target de Polymarket"></canvas>
-</div>
-</article>
 </section>
 <section id="operacion" class="page hidden">
 <article class="panel" style="margin-bottom:12px">
@@ -2306,7 +2172,7 @@ function refreshCashOut(){
   const requested = position && (position.cash_out_requested || position.id === cashOutConfirmedId);
   const closing=position&&(requested||current.close_requested);
   button.disabled = !position || !!pending || !!closing;
-  setText(button, closing ? 'CERRANDO…' : '→ CERRAR OPERACIÓN');
+  setText(button, closing ? 'CERRANDO…' : '→ CERRAR TRADE');
 }
 function busy(on){
   for(const s of ['#start','#pause','#close','#exportCSV','#settings button[type=submit]'])$(s).disabled=on;
@@ -2364,260 +2230,6 @@ function setRows(el,html){
   el.innerHTML=html;
   el.lastRenderedRows=html;
 }
-const chartClock=new Intl.DateTimeFormat('en-US',{timeZone:'America/New_York',hour:'2-digit',minute:'2-digit',second:'2-digit',hourCycle:'h23'});
-// In the reference plot, an existing feature moves about 1/30 of the width per second.
-const chartWindowSeconds=30;
-const chartFinalWindowSeconds=30;
-const chartStrongDistanceFraction=.0005;
-function chartNearClose(series,latest,now){
-  const secondsRemaining=series?.end-now/1000;
-  return !!latest&&secondsRemaining>0&&secondsRemaining<=chartFinalWindowSeconds
-    &&now-latest[0]*1000<=10000;
-}
-const reducedChartMotion=window.matchMedia('(prefers-reduced-motion: reduce)');
-let chartKey='', chartModel=null, chartFrame=0;
-const chartBurstMoveDollars=5;
-const chartBurstDuration=650;
-
-function createChartBurst(point, startedAt){
-  const particles=Array.from({length:16},(_,index)=>{
-    const angle=(index+Math.random())*Math.PI*2/16;
-    const reach=10+Math.random()*20;
-    return {dx:Math.cos(angle)*reach,dy:Math.sin(angle)*reach,
-      radius:1+Math.random()*1.5,color:index%3===0?'#ffd185':'#ffa448'};
-  });
-  return {point,startedAt,particles};
-}
-
-function paintChartBurst(ctx,burst,frameTime,x,y){
-  const progress=Math.max(0,(frameTime-burst.startedAt)/chartBurstDuration);
-  if(progress>=1)return;
-  const [observed,price]=burst.point;
-  const originX=x(observed),originY=y(price);
-  const travel=1-(1-progress)**2;
-  ctx.save();
-  ctx.globalAlpha=(1-progress)**1.4;
-  for(const particle of burst.particles){
-    ctx.fillStyle=particle.color;
-    ctx.beginPath();
-    ctx.arc(originX+particle.dx*travel,originY+particle.dy*travel+7*progress**2,
-      particle.radius*(1-.4*progress),0,Math.PI*2);
-    ctx.fill();
-  }
-  ctx.restore();
-}
-function chartBounds(series,end){
-  const start=end-chartWindowSeconds;
-  const prices=series.points.filter(point=>point[0]>=start).map(point=>point[1]);
-  prices.push(chartTip(series.points,start)[1]);
-  const min=Math.min(...prices),max=Math.max(...prices),pad=Math.max((max-min)*.12,.5);
-  return {low:min-pad,high:max+pad};
-}
-function chartSlope(points,i){
-  const [t,p]=points[i],before=points[i-1],after=points[i+1];
-  const left=before?(p-before[1])/(t-before[0]):null;
-  const right=after?(after[1]-p)/(after[0]-t):null;
-  if(left===null||right===null)return left??right??0;
-  if(left*right<=0)return 0;
-  const dtLeft=t-before[0],dtRight=after[0]-t;
-  const a=2*dtRight+dtLeft,b=dtRight+2*dtLeft;
-  return (a+b)/(a/left+b/right);
-}
-function chartTip(points,stamp){
-  if(stamp<=points[0][0])return points[0];
-  for(let i=1;i<points.length;i++){
-    const [a,p]=points[i-1],[b,q]=points[i];
-    if(stamp<=b){
-      const dt=b-a,t=(stamp-a)/dt,u=1-t;
-      const p1=p+chartSlope(points,i-1)*dt/3;
-      const q1=q-chartSlope(points,i)*dt/3;
-      const price=u*u*u*p+3*u*u*t*p1+3*u*t*t*q1+t*t*t*q;
-      return [stamp,price];
-    }
-  }
-  return points.at(-1);
-}
-function animateRoundPrice(frameTime,force=false){
-  chartFrame=0;
-  const model=chartModel;
-  if(!model)return;
-  const series=model.state?.price_chart;
-  const now=Date.now();
-  const live=model.fresh&&now<series.end*1000&&now-model.latest[0]*1000<=15000;
-  if(live!==model.fresh){
-    drawRoundPrice(model.state,now);
-    return;
-  }
-  const moving=live&&!reducedChartMotion.matches;
-  if(moving){
-    chartFrame=requestAnimationFrame(animateRoundPrice);
-    if(!force&&frameTime-model.lastFrame<1000/30)return;
-    model.end=Math.max(model.latest[0],now/1000);
-  }else if(live){
-    model.end=model.latest[0];
-  }
-  const bounds=model.latest?chartBounds(series,model.end):null;
-  if(moving&&model.bounds){
-    const fraction=1-Math.exp(-Math.max(0,frameTime-model.lastFrame)/280);
-    model.bounds={
-      low:Math.min(model.bounds.low+(bounds.low-model.bounds.low)*fraction,model.latest[1]-.25),
-      high:Math.max(model.bounds.high+(bounds.high-model.bounds.high)*fraction,model.latest[1]+.25)
-    };
-  }else{
-    model.bounds=bounds;
-  }
-  model.lastFrame=frameTime;
-  paintRoundPrice(model,frameTime);
-}
-function drawRoundPrice(state,now=Date.now()){
-  const series=state?.price_chart;
-  const points=series?.points||[], latest=points.at(-1);
-  const canvas=$('#roundPriceCanvas');
-  if(!canvas.clientWidth||!canvas.clientHeight)return;
-  const age=latest?now-latest[0]*1000:Infinity;
-  const fresh=Boolean(age>=0&&age<=15000&&now<series?.end*1000);
-  const nearClose=chartNearClose(series,latest,now);
-  const key=JSON.stringify([canvas.clientWidth,canvas.clientHeight,window.devicePixelRatio,series,state?.target,fresh,nearClose]);
-  if(key===chartKey)return;
-  chartKey=key;
-  setText($('#chartStatus'),fresh?'Polymarket en vivo':latest?'Último dato de Polymarket':
-    series?.status&&series.status!=='Conectado'?series.status:'Esperando datos de la ronda');
-  setText($('#chartPriceSource'),'BTC · Chainlink 60 s');
-  setText($('#chartTarget'),money(state?.target));
-  setText($('#chartPrice'),money(latest?.[1]));
-  const target=state?.target;
-  const distance=latest&&Number.isFinite(target)?latest[1]-target:null;
-  setText($('#chartDistance'),distance===null?'':(distance>0?'+':'')+money(distance));
-  $('#chartDistance').style.color=distance>0?'#34d399':distance<0?'#f87171':'#efc864';
-  const previous=series?.ticker===chartModel?.state?.price_chart?.ticker?chartModel:null;
-  const frameTime=performance.now();
-  let burst=fresh?previous?.burst:null;
-  if(fresh&&previous?.fresh&&latest[0]>previous.latest[0]&&latest[0]-previous.latest[0]<=5
-      &&Math.round(Math.abs(latest[1]-previous.latest[1])*100)>=chartBurstMoveDollars*100
-      &&!reducedChartMotion.matches){
-    burst=createChartBurst(latest,frameTime);
-  }
-  if(chartFrame)cancelAnimationFrame(chartFrame);
-  chartModel={state,fresh,latest,nearClose,burst,
-    end:fresh&&!reducedChartMotion.matches?now/1000:Math.max(latest?.[0]??0,previous?.end??0),
-    bounds:fresh?previous?.bounds:null,lastFrame:previous?.lastFrame??frameTime-1000};
-  animateRoundPrice(frameTime,true);
-}
-function paintRoundPrice({state,fresh,latest,nearClose,end,bounds,burst},frameTime){
-  const series=state?.price_chart,points=series?.points||[];
-  const target=state?.target;
-  const canvas=$('#roundPriceCanvas'),w=canvas.clientWidth,h=canvas.clientHeight;
-  if(!w||!h)return;
-  const ratio=Math.min(2,window.devicePixelRatio||1);
-  if(canvas.width!==Math.round(w*ratio))canvas.width=Math.round(w*ratio);
-  if(canvas.height!==Math.round(h*ratio))canvas.height=Math.round(h*ratio);
-  const ctx=canvas.getContext('2d');
-  ctx.setTransform(ratio,0,0,ratio,0,0);ctx.clearRect(0,0,w,h);
-  ctx.font='11px system-ui,sans-serif';
-  const green='#34d399',red='#f87171',gold='#efc864',muted='#a6b8df';
-  const directionColor=price=>!Number.isFinite(target)||price===target?gold:price>target?green:red;
-  if(!latest){
-    ctx.fillStyle=muted;ctx.textAlign='center';ctx.fillText('Esperando datos de la ronda',w/2,h/2);
-    return;
-  }
-  const left=20,right=w-82,top=25,bottom=h-24;
-  if(right<=left)return;
-  const [observed,price]=latest,start=end-chartWindowSeconds;
-  const {low,high}=bounds;
-  const x=t=>left+(t-start)/chartWindowSeconds*(right-left);
-  const y=price=>top+(high-price)/(high-low)*(bottom-top);
-  const tipX=x(observed),tipY=y(price);
-  const visibleTarget=Number.isFinite(target)&&target>=low&&target<=high;
-  const railX=3,railWidth=6,railHeight=bottom-top;
-  ctx.fillStyle='#253957';
-  ctx.beginPath();
-  ctx.roundRect(railX,top,railWidth,railHeight,railWidth/2);
-  ctx.fill();
-  if(Number.isFinite(target)&&price!==target){
-    const above=price>target;
-    const range=above?high-target:target-low;
-    const distance=Math.abs(price-target);
-    const strongDistance=target*chartStrongDistanceFraction;
-    const fillRange=nearClose&&strongDistance>0&&distance>=strongDistance
-      ?Math.min(range,strongDistance):range;
-    const fillHeight=railHeight*Math.min(1,distance/fillRange);
-    const fillTop=above?bottom-fillHeight:top;
-    const barColor=ctx.createLinearGradient(0,above?bottom:top,0,above?fillTop:fillTop+fillHeight);
-    barColor.addColorStop(0,above?'#08735a':'#8a243b');
-    barColor.addColorStop(1,above?'#37ffb6':'#ff4869');
-    ctx.save();
-    ctx.shadowColor=above?'#37ffb6':'#ff4869';
-    ctx.shadowBlur=7;
-    ctx.fillStyle=barColor;
-    ctx.beginPath();
-    ctx.roundRect(railX,fillTop,railWidth,fillHeight,railWidth/2);
-    ctx.fill();
-    ctx.restore();
-  }
-  ctx.strokeStyle='#253957';ctx.fillStyle=muted;ctx.textAlign='left';ctx.lineWidth=1;
-  for(let i=0;i<4;i++){
-    const rate=i/3, py=top+(bottom-top)*rate;
-    ctx.beginPath();ctx.moveTo(left,py);ctx.lineTo(right,py);ctx.stroke();
-    if(!fresh||Math.abs(py-tipY)>14)ctx.fillText(money(high-(high-low)*rate),right+10,py+4);
-  }
-  ctx.textAlign='center';
-  const tickSeconds=w<480?10:5;
-  for(let t=Math.ceil(start/tickSeconds)*tickSeconds;t<=end;t+=tickSeconds){
-    const tx=x(t);
-    if(tx>=left+23&&tx<=right-23)ctx.fillText(chartClock.format(new Date(t*1000)),tx,h-5);
-  }
-  if(Number.isFinite(target)){
-    const ty=visibleTarget?y(target):target>high?top-9:bottom+5;
-    ctx.strokeStyle=gold;ctx.setLineDash(visibleTarget?[5,5]:[]);
-    ctx.beginPath();ctx.moveTo(left,ty);ctx.lineTo(right,ty);ctx.stroke();ctx.setLineDash([]);
-    const label=visibleTarget?'Target Polymarket':target>high?'Target Polymarket ↑':'Target Polymarket ↓';
-    ctx.textAlign=visibleTarget?'left':'center';
-    const width=ctx.measureText(label).width+10;
-    const labelX=visibleTarget?left+5:(left+right)/2;
-    ctx.fillStyle='#0b132c';
-    ctx.fillRect(visibleTarget?left:labelX-width/2,ty-8,width,16);
-    ctx.fillStyle=gold;ctx.fillText(label,labelX,ty+4);
-  }
-  const firstIndex=Math.max(0,points.findIndex(point=>point[0]>=start)-1);
-  const [firstTime,firstPrice]=points[firstIndex],firstX=x(firstTime),firstY=y(firstPrice);
-  const curve=new Path2D(),area=new Path2D();
-  curve.moveTo(firstX,firstY);
-  area.moveTo(firstX,firstY);
-  let lastX=firstX;
-  for(let i=firstIndex+1;i<points.length;i++){
-    const [a,p]=points[i-1],[b,q]=points[i];
-    const dt=b-a,ax=x(a),bx=x(b),drift=(bx-ax)/3;
-    const p1=p+chartSlope(points,i-1)*dt/3;
-    const q1=q-chartSlope(points,i)*dt/3;
-    for(const path of [curve,area])path.bezierCurveTo(ax+drift,y(p1),bx-drift,y(q1),bx,y(q));
-    lastX=bx;
-  }
-  area.lineTo(lastX,bottom);area.lineTo(firstX,bottom);area.closePath();
-  ctx.save();ctx.beginPath();ctx.rect(left,top,right-left,bottom-top);ctx.clip();
-  const fill=ctx.createLinearGradient(0,top,0,bottom);
-  fill.addColorStop(0,directionColor(price)+'30');fill.addColorStop(1,'#0b132c00');
-  ctx.fillStyle=fill;ctx.fill(area);
-  function stroke(color,from,to){
-    if(to<=from)return;
-    ctx.save();ctx.beginPath();ctx.rect(left-4,from,right-left+8,to-from);ctx.clip();
-    ctx.strokeStyle=color;ctx.lineWidth=2.4;ctx.lineCap='round';ctx.stroke(curve);ctx.restore();
-  }
-  if(visibleTarget){const split=y(target);stroke(green,top,split);stroke(red,split,bottom);}
-  else stroke(directionColor(price),top,bottom);
-  ctx.restore();
-  if(fresh){
-    ctx.globalAlpha=.22;ctx.fillStyle=directionColor(price);
-    ctx.beginPath();ctx.arc(tipX,tipY,8,0,Math.PI*2);ctx.fill();ctx.globalAlpha=1;
-  }
-  if(fresh&&burst&&!reducedChartMotion.matches)paintChartBurst(ctx,burst,frameTime,x,y);
-  ctx.fillStyle=directionColor(price);
-  ctx.beginPath();ctx.arc(tipX,tipY,4,0,Math.PI*2);ctx.fill();
-  if(fresh){
-    ctx.textAlign='left';ctx.font='600 11px system-ui,sans-serif';
-    ctx.fillText(money(price),right+10,tipY+4);
-  }
-}
-new ResizeObserver(()=>drawRoundPrice(current)).observe($('#roundPriceCanvas'));
 let goalPreviouslyReached=null;
 function updateGoalRing(realized,goal,totals){
   const indicator=$('.mini-radar');
@@ -2724,7 +2336,7 @@ function updateRadarPosition(snapshot,net,netAtTarget){
 let settingsSignature='';
 function update(s){current=s;const fresh=s.updated&&Date.now()-Date.parse(s.updated)<15000&&s.status!=='SIN DATOS',active=fresh?s.signal:null;
 const entryStatus=s.execution_mode!=='paper'?'SIN CONEXIÓN A POLYMARKET':s.running?'ACTIVO':'ENTRADAS PAUSADAS';
-setText($('#status'),entryStatus);setText($('#sideStatus'),entryStatus);$('#radar').classList.toggle('paused',!fresh);setText($('#firstSignal'),s.first_signal||'—');setText($('#marketLabel'),fresh?(s.book?.source==='websocket'?' · WEBSOCKET ACTIVO':' · DATOS ACTIVOS'):' · SIN DATOS');setText($('#feedStatus'),fresh?'● Mercado conectado':'● Esperando datos');const linked=s.execution_mode==='paper';
+setText($('#status'),entryStatus);setText($('#sideStatus'),entryStatus);$('#radar').classList.toggle('paused',!fresh);setText($('#firstSignal'),s.first_signal||'—');setText($('#marketLabel'),fresh?' · DATOS ACTIVOS':' · SIN DATOS');setText($('#feedStatus'),fresh?'● Mercado conectado':'● Esperando datos');const linked=s.execution_mode==='paper';
 const pauseDetails=linked&&!s.running&&s.pause_reason?s.pause_reason+' · ':'';
 const positionDetails=linked&&!s.running&&s.positions.length?'Posición abierta registrada · ':'';
 setText($('#liveMessage'),(s.mode||'SIMULACIÓN')+' · '+pauseDetails+positionDetails+s.message);$('#start').disabled=!!pending||!linked;setText($('#executionModeLabel'),'● '+(s.mode||'SIMULACIÓN'));setText($('#executionFooter'),s.mode||'SALDO VIRTUAL');setText($('#accountTypeLabel'),linked?'Saldo virtual':'Simulador Polymarket');$('#positionNote').dataset.connected=String(linked);
@@ -2747,8 +2359,8 @@ const target=openPosition?.tp_pct??s.settings.take_profit_pct;
 setText($('#positionTarget'),target>0?target+' %':'DESACTIVADO');
 setText($('#positionSide'),openPosition?.side||(closedPosition?'CERRADA CON GANANCIA':'SIN POSICIÓN'));
 setText($('#positionResultLabel'),closedPosition?'GANANCIA REALIZADA':'GANANCIA / PÉRDIDA ACTUAL');
-setText($('#positionPaid'),money(displayedPositions.reduce((total,p)=>total+p.entry*p.quantity/100+p.entry_fee,0)));
-setText($('#unrealized'),closedPosition?'+'+money(closedPosition.pnl):marked?((net>0?'+':'')+money(net)):'—');
+setText($('#positionPaid'),openPosition?money(displayedPositions.reduce((total,p)=>total+p.entry*p.quantity/100+p.entry_fee,0)):'—');
+setText($('#unrealized'),closedPosition?'+'+money(closedPosition.pnl):marked&&openPosition?((net>0?'+':'')+money(net)):'—');
 $('#unrealized').style.color=closedPosition||(marked&&openPosition&&net>0)?'#34d399':marked&&openPosition&&net<0?'#f87171':'inherit';
 const positionNote=closedPosition?'Cierre simulado registrado':openPosition?(marked?'Neto estimado · comisiones de salida estimadas':roundPositions.length?'Esperando liquidez':'Ronda anterior · esperando liquidación oficial'):'Sin operaciones';
 setText($('#positionNote'),positionNote+(pendingSettlements&&(roundPositions.length||pendingSettlements>1)?' · '+pendingSettlements+' pendientes de liquidación':''));
@@ -2760,35 +2372,11 @@ setRows($('#entriesRows'),s.trades.map(t=>'<tr><td>'+localtime(t.opened)+'</td><
 setRows($('#logs'),s.events.map(e=>'<tr><td>'+localtime(e.at)+'</td><td>'+esc(e.kind)+'</td><td>'+esc(e.message)+'</td></tr>').join(''));
 setText($('#signalTitle'),active||(!fresh?'ESPERANDO DATOS':'ANALIZANDO'));setText($('#signalDetail'),s.quality||s.message);setText($('#signalDirection'),active||'—');setText($('#signalFirst'),s.first_signal||'—');setText($('#btcPrice'),money(s.price));setText($('#targetPrice'),money(s.target));setText($('#emaValue'),s.metrics?.ut_side||'—');setText($('#rsiValue'),money(s.metrics?.candle_close));setText($('#momentumValue'),money(s.metrics?.target_gap));setText($('#volumeValue'),money(s.metrics?.margin));setText($('#indicatorNote'),(s.source||'Sin fuente')+' · Lectura: '+localtime(s.updated)+' · '+(s.quality||'Esperando'));
 endAt=s.market?.close_time?Date.parse(s.market.close_time):null;setText($('#connectionNotice'),(s.connection?.message||'Datos públicos de Polymarket.')+(s.pending_orders?' · ÓRDENES PENDIENTES: '+s.pending_orders:''));height();tick()}
-let lastChartQuotes = null;
-function updateChartMarketQuotes(snapshot, now){
-  const quotes = snapshot?.kalshi_quotes;
-  const ticker = snapshot?.market?.ticker;
-  const open = now < Date.parse(snapshot?.market?.close_time);
-  if(!open || lastChartQuotes?.ticker !== ticker)lastChartQuotes = null;
-  const fresh = Boolean(open && quotes?.ticker === ticker && now < quotes?.expires_at * 1000 &&
-    (quotes.streaming || snapshot.status !== 'SIN DATOS') && Number.isFinite(quotes.chance));
-  if(fresh)lastChartQuotes = quotes;
-  const showingLast = !fresh && lastChartQuotes;
-  const displayed = fresh ? quotes : showingLast ? lastChartQuotes : null;
-  const up = displayed ? Math.round(displayed.chance) : null;
-  setText($('#chartUpChanceLabel'), showingLast ? 'UP · último dato' : 'UP · Sube');
-  setText($('#chartUpChance'), up === null ? '—' : up+'%');
-  setText($('#chartDownChance'), up === null ? '—' : (100-up)+'%');
-  const change = displayed && Number.isFinite(displayed.reference)
-    ? up - Math.round(displayed.reference) : 0;
-  const badge = $('#chartUpChange');
-  badge.dataset.direction = change > 0 ? 'up' : change < 0 ? 'down' : '';
-  setText(badge, change ? (change > 0 ? '+' : '')+change+' pp' : '');
-}
 function tick(){
   const now=Date.now();
-  drawRoundPrice(current,now);
-  updateChartMarketQuotes(current,now);
   const sec=Number.isFinite(endAt)?Math.max(0,Math.floor((endAt-now)/1000)):null;
   const remaining=sec===null?'—':String(Math.floor(sec/60)).padStart(2,'0')+':'+String(sec%60).padStart(2,'0');
   setText($('#roundClock'),remaining+' / 15:00');
-  setText($('#chartRoundClock'),remaining);
   showRadarSignal(current,now,Number.isFinite(endAt)&&now<endAt);
   if(current?.updated&&now-Date.parse(current.updated)>15000){
     setText($('#marketLabel'),' · DATOS ATRASADOS');
