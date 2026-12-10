@@ -2470,6 +2470,15 @@ body{background:radial-gradient(ellipse at 35% 0%,#293f79,#0a1024 75%)}
 .sidebar .goal-ticks{inset:-10px}.sidebar .goal-orbit{inset:-10px}.sidebar .pulse-line{margin:8px 0 0}
 @media(min-width:601px) and (max-width:850px){.sidebar{padding:10px 7px}.sidebar .nav button{font-size:10px;min-height:35px;padding:8px 4px}.sidebar .nav button span{width:14px}.sidebar .mini-radar strong{font-size:21px}.sidebar .goal-amount{font-size:9px}}
 @media(max-width:600px) and (orientation:portrait){.sidebar .nav button{width:auto;flex-shrink:0}.sidebar .jc-brand-logo{width:90px}}
+/* Unified dark navy palette, matching the session radar. */
+body{background:radial-gradient(ellipse at 30% 5%,#203b76,#101b3c 48%,#090f24 100%)}
+.sidebar,.panel,.topbar,.summary>article:nth-child(2){background:radial-gradient(ellipse at 30% 5%,#294985,#18274f 45%,#10162d 85%) padding-box,linear-gradient(135deg,#f5d18b,#657ba5 13%,#354c79 65%,#e4bd78) border-box;box-shadow:inset 0 0 22px #080d2266,0 2px 5px #0008}
+.summary>article:nth-child(2){background:radial-gradient(ellipse at 30% 5%,#294985,#18274f 45%,#10162d 85%) padding-box,linear-gradient(145deg,#79e6cb,#536e8b 40%,#79e6cb) border-box}
+.sidebar .nav button,button:not(.primary):not(.danger){background:linear-gradient(145deg,#294985,#18274f 55%,#10162d);box-shadow:inset 0 0 8px #7398dc22}
+.sidebar .nav button.active,.nav button.active{background:linear-gradient(115deg,#74613b,#25375b);border-color:#ffe19b;color:#ffe6a5}
+.section-title,.chip{background:linear-gradient(145deg,#294985,#18274f 55%,#10162d)}
+.sidebar .mini-radar{background:radial-gradient(circle,#294985,#18274f 55%,#10162d);box-shadow:0 0 0 3px #354f80,0 0 16px #315b9b66}
+.sidebar .mini-radar .ring-progress{background:conic-gradient(var(--ring-color) var(--ring-progress),#416399 var(--ring-progress))}
 </style>
 </head>
 <body>
