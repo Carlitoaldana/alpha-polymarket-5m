@@ -1,5 +1,9 @@
-# Alpha Edge · Polymarket BTC 5m · Paper trading only.
-# Run with: streamlit run alpha_bot_polymarket_5m_simulacion.py
+# Alpha Edge · Polymarket BTC 15m · Paper trading only.
+# The chart uses PolyBolt via the websockets package and reads its credentials from
+# POLYMARKET_CLOB_API_KEY, POLYMARKET_CLOB_API_SECRET, POLYMARKET_CLOB_API_PASSPHRASE,
+# and CHAINLINK_API_KEY on the server.
+# Dependencies: streamlit>=1.37, pandas, numpy, websockets.
+# Run with: streamlit run alpha_bot_polymarket_15m.py
 from __future__ import annotations
 import types
 import json
@@ -486,7 +490,7 @@ def _round_ut_direction(df, live_price, market):
     opened = pd.to_datetime(market.get("open_time"), utc=True, errors="coerce")
     closed = pd.to_datetime(market.get("close_time"), utc=True, errors="coerce")
     if not market.get("open_time") and not pd.isna(closed):
-        opened = closed - pd.Timedelta(minutes=5)
+        opened = closed - pd.Timedelta(seconds=ROUND_SECONDS)
     now = pd.Timestamp.now(tz="UTC")
     if pd.isna(opened) or pd.isna(closed) or not opened <= now < closed:
         return None
@@ -652,7 +656,7 @@ def _round_opening_crosscheck(state, candidate, signal, market, now):
     end = pd.to_datetime(market.get("close_time"), utc=True, errors="coerce")
     opened = pd.to_datetime(market.get("open_time"), utc=True, errors="coerce")
     if not market.get("open_time") and not pd.isna(end):
-        opened = end - pd.Timedelta(minutes=5)
+        opened = end - pd.Timedelta(seconds=ROUND_SECONDS)
 
     if (signal.get("data_valid") is False or source not in ("COINBASE", "KALSHI LIVE")
             or price is None or price <= 0 or distance is None or observed is None or pd.isna(opened) or pd.isna(end)
@@ -814,7 +818,7 @@ ROOT = Path(__file__).resolve().parent
 DEFAULTS = dict(contracts=1, max_entry_cents=60,
                 take_profit_pct=90, stop_loss_pct=10,
                 max_entries_round=1, daily_goal_dollars=50,
-                max_trade_dollars=10, starting_balance=100,
+                max_trade_dollars=3, starting_balance=200,
                 fee_cents_per_contract=0, close_on_reverse=True, risk_pct=10,
                 martingale_enabled=False, martingale_levels=4, martingale_initial=0.50)
 MARTINGALE_SETTINGS = ('martingale_enabled', 'martingale_levels', 'martingale_initial')
@@ -864,30 +868,6 @@ def valid_settings(raw):
         out[key] = raw[key]
     return out
 
-def round_price_chart(market, signal, previous):
-    """Build a display series from one validated price source at a time."""
-    ticker = market.get('ticker')
-    close = pd.to_datetime(market.get('close_time'), utc=True, errors='coerce')
-    if not ticker or pd.isna(close):
-        return None
-    end = close.timestamp()
-    start = end - ROUND_SECONDS
-    source = signal.get('price_source')
-    same_series = previous and previous['ticker'] == ticker and previous.get('source') == source
-    points = dict(previous['points']) if same_series else {}
-    price = _plan_number(signal.get('price'))
-    if price is not None and price > 0:
-        observed = signal.get('price_observed_at')
-        if observed is None:
-            observed = getattr(_PRICE_OBSERVATIONS, 'values', {}).get(source)
-        stamp_now = time.time()
-        point_time = observed if (observed is not None and start <= observed < end
-                                  and -5 <= stamp_now-observed <= 60) else stamp_now
-        if start <= point_time < end:
-            points[point_time] = price
-    return {'ticker':ticker, 'start':start, 'end':end, 'source':source, 'points':sorted(points.items())}
-
-
 def round_market_quotes(market, book, market_at, previous, *, streaming=False):
     """Prepare read-only prices and the implied UP midpoint for the current round."""
     ticker = market['ticker']
@@ -929,12 +909,12 @@ def round_market_quotes(market, book, market_at, previous, *, streaming=False):
 GAMMA = 'https://gamma-api.polymarket.com'
 BOOKS = 'https://clob.polymarket.com/books'
 REFERENCE = 'https://polymarket.com/api/crypto/crypto-price'
-ROUND_SECONDS = 300
+ROUND_SECONDS = 15 * 60
 UT_CANDLE_SECONDS = 30
 UT_ATR_PERIOD = 10
 PAPER_QUOTE_MAX_AGE = 5
 SIDES = ('UP', 'DOWN')
-PAPER_DB = ROOT / 'data' / 'polymarket_btc_5m_paper.sqlite3'
+PAPER_DB = ROOT / 'data' / 'polymarket_btc_15m_paper.sqlite3'
 
 
 def _array(value):
@@ -960,12 +940,20 @@ class PolymarketData:
     def current(self):
         start = int(time.time()) // ROUND_SECONDS * ROUND_SECONDS
         end = start + ROUND_SECONDS
-        ticker = f'btc-updown-5m-{start}'
+        ticker = f'btc-updown-15m-{start}'
         if self.market and self.market['ticker'] == ticker and time.monotonic()-self.checked_at < 8:
             return self.market
         event, data = self._event(ticker)
-        if abs(pd.Timestamp(data['endDate']).timestamp()-end) > 1:
-            raise ValueError('Horario de Polymarket incompatible con la ronda de 5 minutos.')
+        market_start = data.get('eventStartTime') or event.get('startTime')
+        if (pd.Timestamp(market_start).timestamp() != start
+                or pd.Timestamp(data['endDate']).timestamp() != end):
+            raise ValueError('Horario de Polymarket incompatible con la ronda de 15 minutos.')
+        fee_rate = 0
+        if data.get('feesEnabled') is not False:
+            schedule = data.get('feeSchedule') or {}
+            fee_rate = _plan_number(schedule.get('rate'))
+            if fee_rate is None or not 0 <= fee_rate <= 1 or _plan_number(schedule.get('exponent')) != 1:
+                raise ValueError('Esperando la comisión verificable de esta ronda de Polymarket.')
         labels = [str(x).upper() for x in _array(data.get('outcomes'))]
         ids = _array(data.get('clobTokenIds') or data.get('clobTokenIDs'))
         if set(labels) != set(SIDES) or len(labels) != 2 or len(ids) != 2 or ids[0] == ids[1]:
@@ -976,14 +964,14 @@ class PolymarketData:
         if not target:
             try:
                 ref = requests.get(REFERENCE, {
-                    'symbol':'BTC','variant':'fiveminute',
+                    'symbol':'BTC','variant':'fifteen',
                     'eventStartTime':_iso(start),'endDate':_iso(end)}, timeout=3).json()
                 target = _plan_number(ref.get('openPrice'))
             except (OSError, ValueError, AttributeError):
                 target = None
         self.market = dict(ticker=ticker,open_time=_iso(start),close_time=_iso(end),
             floor_strike=target if target and target>0 else None,
-            tokens=dict(zip(labels,map(str,ids))),fee_rate=.07 if data.get('feesEnabled') is not False else 0,
+            tokens=dict(zip(labels,map(str,ids))),fee_rate=fee_rate,
             accepting=data.get('acceptingOrders') is True and not data.get('closed'))
         self.checked_at = time.monotonic()
         return self.market
@@ -1035,6 +1023,105 @@ class PolymarketData:
             if result.get('condition_id') == condition and result.get('closed') is True and len(tokens)==2 and len(winners)==1 and winners[0] in SIDES:
                 return winners[0]
         return None
+
+
+class PolymarketChartFeed:
+    """Read the market's BTC/USD reference series independently of the simulator."""
+
+    endpoint = 'wss://ws-live-v2.polymarket.com/ws'
+    channel = 'price.crypto.twap'
+
+    def __init__(self, stop_event):
+        self.stop_event = stop_event
+        self.lock = threading.Lock()
+        self.points = {}
+        self.status = 'Esperando datos de Polymarket'
+
+    def series(self, market):
+        end = (datetime.fromisoformat(market['close_time'].replace('Z', '+00:00')).timestamp()
+               if market else None)
+        start = end - ROUND_SECONDS if end is not None else None
+        now = time.time()
+        with self.lock:
+            points = sorted((observed, price) for observed, price in self.points.items()
+                            if end is not None and start <= observed < end and observed <= now)
+            return dict(ticker=market['ticker'] if market else None, start=start, end=end,
+                        points=points, status=self.status)
+
+    def _observe(self, payload, now):
+        if (not isinstance(payload, dict) or payload.get('symbol') != 'btcusd'
+                or payload.get('source') != 'chainlink' or payload.get('window_seconds') != 60):
+            return False
+        rows = payload.get('data', [payload])
+        if not isinstance(rows, list):
+            return False
+        earliest = now - 2 * ROUND_SECONDS
+        points = {}
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            stamp_ms = _plan_number(row.get('timestamp'))
+            price = _plan_number(row.get('full_accuracy_value', row.get('value')))
+            if stamp_ms is not None and price is not None and price > 0 and earliest <= stamp_ms/1000 <= now + 5:
+                points[stamp_ms/1000] = price
+        if not points:
+            return False
+        with self.lock:
+            self.points.update(points)
+            self.points = {observed: price for observed, price in self.points.items() if observed >= earliest}
+            self.status = 'Conectado'
+        return max(points) >= now - 15
+
+    def run(self):
+        auth = dict(apiKey=os.getenv('POLYMARKET_CLOB_API_KEY'),
+                    secret=os.getenv('POLYMARKET_CLOB_API_SECRET'),
+                    passphrase=os.getenv('POLYMARKET_CLOB_API_PASSPHRASE'))
+        chainlink_key = os.getenv('CHAINLINK_API_KEY')
+        if not all((*auth.values(), chainlink_key)):
+            self.status = 'Faltan las claves de Polymarket y Chainlink'
+            return
+        try:
+            from websockets.exceptions import WebSocketException
+            from websockets.sync.client import connect
+        except ImportError:
+            self.status = 'Falta la dependencia websockets para la gráfica'
+            return
+
+        delay = 2
+        while not self.stop_event.is_set():
+            try:
+                with connect(self.endpoint, open_timeout=10, close_timeout=2, max_size=2**20) as socket:
+                    socket.send(json.dumps(dict(op='auth', rid='auth', auth=auth,
+                                                chainlink_api_key=chainlink_key)))
+                    last_price = time.monotonic()
+                    while not self.stop_event.is_set():
+                        remaining = 15 - (time.monotonic() - last_price)
+                        if remaining <= 0:
+                            raise TimeoutError
+                        try:
+                            message = json.loads(socket.recv(timeout=min(remaining, 2)))
+                        except TimeoutError:
+                            continue
+                        if not isinstance(message, dict):
+                            continue
+                        if message.get('op') == 'authed':
+                            socket.send(json.dumps(dict(op='subscribe', rid='chart', subscriptions=[
+                                dict(channel=self.channel, filter=dict(symbol='btcusd',
+                                                                       window_seconds=60, provider='chainlink'))
+                            ])))
+                        elif message.get('op') == 'error':
+                            with self.lock:
+                                self.status = 'Polymarket rechazó el acceso a Chainlink'
+                            break
+                        elif message.get('channel') == self.channel and self._observe(message.get('payload'), time.time()):
+                            last_price = time.monotonic()
+                            delay = 2
+            except (OSError, WebSocketException, ValueError):
+                with self.lock:
+                    self.status = 'Reconectando con Polymarket'
+            if self.stop_event.wait(delay):
+                return
+            delay = min(delay * 2, 30)
 
 
 class PaperUt:
@@ -1167,6 +1254,7 @@ class PaperBot:
     def __init__(self, db_path=None, feed=None):
         self.lock = threading.RLock()
         self.stop_event = threading.Event()
+        self.chart_feed = PolymarketChartFeed(self.stop_event)
         self.feed = feed or PolymarketData()
         self.ut = PaperUt()
         self.db = sqlite3.connect(str(db_path or PAPER_DB), check_same_thread=False)
@@ -1295,10 +1383,12 @@ class PaperBot:
                 return
             self.thread=threading.Thread(target=self.loop,name='alpha-polymarket-paper',daemon=True)
             self.thread.start()
+            threading.Thread(target=self.chart_feed.run, name='alpha-polymarket-chart', daemon=True).start()
 
     def view(self):
         with self.lock:
             result=dict(self.snapshot)
+            result['price_chart'] = self.chart_feed.series(result.get('market'))
             result.update(running=self.running,pause_reason=self.pause_reason,close_requested=self.close_requested,settings=self.settings.copy(),
                           positions=self.positions(),totals=self.totals(),
                           trades=[dict(r) for r in self.db.execute('SELECT * FROM trades ORDER BY id DESC LIMIT 200')],
@@ -1512,7 +1602,6 @@ class PaperBot:
                 price=price,source='COINBASE',quality=(signal or {}).get('quality') or message,
                 metrics=clean_json(signal),
                 updated=stamp(),book=book,target=market['floor_strike'],
-                price_chart=round_price_chart(market,signal,self.snapshot.get('price_chart')),
                 kalshi_quotes=round_market_quotes(market,book,None,self.snapshot.get('kalshi_quotes')))
 
 
@@ -1680,13 +1769,13 @@ button:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid 
 .radar.closed-win .radar-close-wave{animation:radar-close-wave .82s ease-out both}
 @keyframes radar-close-spark{
   0%{opacity:0;transform:translate(-50%,-50%) scale(.25)}
-  25%{opacity:1;transform:translate(-50%,-50%) scale(1)}
+  25%{opacity:1;transform:translate(-50%,-50%) scale(1.35)}
   100%{opacity:0;transform:translate(-50%,-50%) scale(.45)}
 }
 @keyframes radar-close-wave{
   0%{opacity:0;transform:scale(1)}
   21%{opacity:.82}
-  100%{opacity:0;transform:scale(1.17)}
+  100%{opacity:0;transform:scale(1.28)}
 }
 @keyframes sweep{to{transform:rotate(360deg)}}
 .radar-core{
@@ -1756,6 +1845,13 @@ th{color:var(--muted);font-size:9px;text-transform:uppercase}
 .hidden{display:none!important}
 .notice{padding:16px;border:1px solid #4a638d;margin-top:12px;line-height:1.6;color:var(--muted);font-size:11px;border-radius:5px}
 .toast{position:fixed;right:20px;bottom:20px;background:#163f3b;color:#b9ffe6;border:1px solid #4ce4b6;padding:15px 25px;border-radius:6px;z-index:10;box-shadow:0 6px 30px #0008}
+.goal-dialog{width:min(330px,calc(100% - 32px));padding:24px;color:#e8fff8;
+  background:#0e242c;border:1px solid #58e3b4;border-radius:14px;text-align:center;box-shadow:0 0 40px #63ffbc44}
+.goal-dialog::backdrop{background:#030a16ba}
+.goal-dialog h2{margin:0;font-size:18px}
+.goal-dialog p{margin:12px 0 5px;color:#80f4d6;font-size:32px;font-weight:700}
+.goal-dialog small{display:block;color:#c0d7dc;margin-bottom:18px}
+.goal-dialog button{padding:9px 16px;border-radius:6px;border:1px solid #58e3b4;background:#163f3b;color:#e8fff8;cursor:pointer}
 .strength{height:8px;border-radius:5px;background:#0b1630;margin:15px 0;overflow:hidden}
 .strength i{display:block;height:100%;width:0;background:var(--gold)}
 .top-controls{display:flex;align-items:center;justify-content:space-between}
@@ -1768,7 +1864,8 @@ th{color:var(--muted);font-size:9px;text-transform:uppercase}
 @media(max-width:600px){.app{display:block;min-height:100vh;padding:8px}
 .sidebar{padding:10px;margin-bottom:10px}
 .brand{font-size:19px}
-.side-state,.mini-radar,.sidebar footer{display:none}
+.side-state,.sidebar footer{display:none}
+.mini-radar{margin:18px auto 9px}
 .nav{flex-direction:row;overflow-x:auto;margin-top:12px;gap:6px}
 .nav button{flex-shrink:0;padding:10px;font-size:10px}
 .nav button span{width:18px}
@@ -1847,7 +1944,7 @@ th{color:var(--muted);font-size:9px;text-transform:uppercase}
 </div>
 <footer>
 <span class="gold" id="executionFooter">SALDO VIRTUAL</span>
-<br>BTC · Rondas de 5 minutos<br><span id="accountTypeLabel">Simulador Polymarket</span><br>
+<br>BTC · Rondas de 15 minutos<br><span id="accountTypeLabel">Simulador Polymarket</span><br>
 <span class="green"><span id="feedStatus">● Esperando datos</span></span>
 </footer>
 </aside>
@@ -1859,7 +1956,7 @@ th{color:var(--muted);font-size:9px;text-transform:uppercase}
 </div>
 <div>
 <small>MERCADO</small>
-<strong>BTC · 5 MINUTOS</strong>
+<strong>BTC · 15 MINUTOS</strong>
 </div>
 <div>
 <small>SESIÓN</small>
@@ -1911,7 +2008,7 @@ th{color:var(--muted);font-size:9px;text-transform:uppercase}
 </span>
 <span class="chip">PRIMERA SEÑAL<b id="firstSignal">—</b>
 </span>
-<span class="chip">RONDA<b id="roundClock">— / 05:00</b>
+<span class="chip">RONDA<b id="roundClock">— / 15:00</b>
 </span>
 </div>
 </article>
@@ -1986,7 +2083,7 @@ th{color:var(--muted);font-size:9px;text-transform:uppercase}
 <h2>Plan de operación</h2>
 <div class="body">
 <div class="top-controls">
-<span>BTC · 5 minutos</span>
+<span>BTC · 15 minutos</span>
 <span class="gold"><span id="savedState">AJUSTES DEL SERVIDOR</span></span>
 </div>
 <div class="strength">
@@ -2009,14 +2106,17 @@ th{color:var(--muted);font-size:9px;text-transform:uppercase}
 <div class="field">
 <label>Capital asignado al bot ($)<small><span id="cashLabel">Capital asignado</span></small>
 </label>
-<input type="number" name="balance" value="50" min="1" max="1000000" required>
+<input type="number" name="balance" value="200" min="1" max="1000000" required>
 </div>
 <div class="field">
 <label>Meta de ganancia acumulada ($)</label>
 <input type="number" name="goal" value="50" min="0" required><small>No se reinicia cada día. Ejemplo: capital $20 + meta $10 = saldo objetivo $30. Al alcanzarla se detienen las entradas.</small>
 </div>
 <input type="hidden" name="contracts" value="1">
-<input type="hidden" name="maxTrade" value="10">
+<div class="field">
+<label for="maxTrade">Máximo por entrada ($)</label>
+<input id="maxTrade" type="number" name="maxTrade" value="3" min="1" max="100000" step="0.01" required>
+</div>
 
 <div class="field">
 <label>Porcentaje del saldo por apuesta (%)</label>
@@ -2152,13 +2252,19 @@ th{color:var(--muted);font-size:9px;text-transform:uppercase}
 </section>
 <section id="conexion" class="page hidden">
 <article class="panel"><h2>Datos de Polymarket</h2><div class="body">
-<p>BTC Up/Down · 5 minutos · Solo simulación</p>
+<p>BTC Up/Down · 15 minutos · Solo simulación</p>
 <div class="notice"><span id="connectionNotice">Esperando datos públicos.</span></div>
 </div></article></section>
 </main>
 </div>
 <div class="toast hidden" id="toast" role="status">
 </div>
+<dialog class="goal-dialog" id="goalDialog" aria-labelledby="goalDialogTitle">
+<h2 id="goalDialogTitle">Meta alcanzada</h2>
+<p id="goalDialogAmount"></p>
+<small>Ganancia acumulada simulada</small>
+<form method="dialog"><button autofocus>Volver al radar</button></form>
+</dialog>
 <script>
 const $=s=>document.querySelector(s),esc=v=>String(v??'—').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 $('.radar-emblem').src=$('.jc-brand-logo').src;
@@ -2197,7 +2303,7 @@ function busy(on){
 }
 function action(action,payload={}){if(pending){toast('Esperando confirmación del servidor.');return}let id=Date.now()+'-'+(++sequence)+'-'+Math.random().toString(36).slice(2);pending=id;busy(true);post('streamlit:setComponentValue',{value:{id,action,payload},dataType:'json'});setTimeout(()=>{if(pending===id){pending=null;busy(false);toast('Sin confirmación del servidor. Revisa Registro antes de repetir.')}},25000)}
 document.querySelectorAll('[data-page]').forEach((b,i)=>b.onclick=()=>{document.querySelectorAll('.page').forEach(p=>p.classList.add('hidden'));$('#'+b.dataset.page).classList.remove('hidden');document.querySelectorAll('[data-page]').forEach(n=>n.classList.remove('active'));b.classList.add('active');$('#pageTitle').textContent=titles[b.dataset.page];$('#pageNum').textContent=String(i+1).padStart(2,'0');height()});
-$('#start').onclick=()=>{if(current?.execution_mode!=='paper'||!confirm('¿Iniciar compras simuladas con saldo virtual?'))return;action('command',{command:'start',confirm_paper:true})};$('#pause').onclick=()=>action('command',{command:'pause'});$('#close').onclick=()=>{if(confirm('¿Pausar compras y cerrar las posiciones del bot en Polymarket?'))action('command',{command:'close'})};
+$('#start').onclick=()=>{if(current?.execution_mode!=='paper'||!confirm('¿Iniciar compras simuladas con saldo virtual?'))return;action('command',{command:'start',confirm_paper:true})};$('#pause').onclick=()=>action('command',{command:'pause'});$('#close').onclick=()=>{if(confirm('¿Pausar compras y cerrar las posiciones simuladas?'))action('command',{command:'close'})};
 $('#cashOut').onclick=()=>{
   const position = current?.positions?.[0];
   if($('#cashOut').disabled || !position)return;
@@ -2230,7 +2336,7 @@ function martingalePreview(){
 form.oninput=()=>{dirty=true;$('#savedState').textContent='CAMBIOS SIN GUARDAR';martingalePreview()};
 form.onsubmit=e=>{
   e.preventDefault();const cfg={};
-  for(const name of ['goal','riskPct','entries','maxEntry','tp','sl','reverse','martingale','martingaleLevels','martingaleInitial']){
+  for(const name of ['goal','riskPct','entries','maxEntry','maxTrade','tp','sl','reverse','martingale','martingaleLevels','martingaleInitial']){
     const el=form.elements[name];
     if(!el.disabled)cfg[names[name]]=el.type==='checkbox'?el.checked:Number(el.value);
   }
@@ -2258,24 +2364,43 @@ function chartNearClose(series,latest,now){
     &&now-latest[0]*1000<=10000;
 }
 const reducedChartMotion=window.matchMedia('(prefers-reduced-motion: reduce)');
-let chartModel=null, chartFrame=0, chartKey='';
-const mixChart=(a,b,f)=>a+(b-a)*f;
-function chartBounds(series,latest){
-  const start=latest[0]-chartWindowSeconds;
+let chartKey='', chartModel=null, chartFrame=0;
+const chartBurstMoveDollars=5;
+const chartBurstDuration=650;
+
+function createChartBurst(point, startedAt){
+  const particles=Array.from({length:16},(_,index)=>{
+    const angle=(index+Math.random())*Math.PI*2/16;
+    const reach=10+Math.random()*20;
+    return {dx:Math.cos(angle)*reach,dy:Math.sin(angle)*reach,
+      radius:1+Math.random()*1.5,color:index%3===0?'#ffd185':'#ffa448'};
+  });
+  return {point,startedAt,particles};
+}
+
+function paintChartBurst(ctx,burst,frameTime,x,y){
+  const progress=Math.max(0,(frameTime-burst.startedAt)/chartBurstDuration);
+  if(progress>=1)return;
+  const [observed,price]=burst.point;
+  const originX=x(observed),originY=y(price);
+  const travel=1-(1-progress)**2;
+  ctx.save();
+  ctx.globalAlpha=(1-progress)**1.4;
+  for(const particle of burst.particles){
+    ctx.fillStyle=particle.color;
+    ctx.beginPath();
+    ctx.arc(originX+particle.dx*travel,originY+particle.dy*travel+7*progress**2,
+      particle.radius*(1-.4*progress),0,Math.PI*2);
+    ctx.fill();
+  }
+  ctx.restore();
+}
+function chartBounds(series,end){
+  const start=end-chartWindowSeconds;
   const prices=series.points.filter(point=>point[0]>=start).map(point=>point[1]);
   prices.push(chartTip(series.points,start)[1]);
   const min=Math.min(...prices),max=Math.max(...prices),pad=Math.max((max-min)*.12,.5);
   return {low:min-pad,high:max+pad};
-}
-function chartFrameAt(model,now){
-  const p=model.duration?Math.min(1,Math.max(0,(now-model.began)/model.duration)):1;
-  const progress=1-(1-p)**2;
-  const position=mixChart(model.fromTime,model.latest[0],p);
-  const bounds={
-    low:mixChart(model.from.low,model.to.low,progress),
-    high:mixChart(model.from.high,model.to.high,progress)
-  };
-  return {position,bounds,done:p>=1};
 }
 function chartSlope(points,i){
   const [t,p]=points[i],before=points[i-1],after=points[i+1];
@@ -2301,49 +2426,74 @@ function chartTip(points,stamp){
   }
   return points.at(-1);
 }
-function animatePriceChart(now){
+function animateRoundPrice(frameTime,force=false){
   chartFrame=0;
   const model=chartModel;
   if(!model)return;
-  const frame=chartFrameAt(model,now);
-  paintRoundPrice(model.state,model.fresh,frame,model.nearClose);
-  if(!frame.done)chartFrame=requestAnimationFrame(animatePriceChart);
+  const series=model.state?.price_chart;
+  const now=Date.now();
+  const live=model.fresh&&now<series.end*1000&&now-model.latest[0]*1000<=15000;
+  if(live!==model.fresh){
+    drawRoundPrice(model.state,now);
+    return;
+  }
+  const moving=live&&!reducedChartMotion.matches;
+  if(moving){
+    chartFrame=requestAnimationFrame(animateRoundPrice);
+    if(!force&&frameTime-model.lastFrame<1000/30)return;
+    model.end=Math.max(model.latest[0],now/1000);
+  }else if(live){
+    model.end=model.latest[0];
+  }
+  const bounds=model.latest?chartBounds(series,model.end):null;
+  if(moving&&model.bounds){
+    const fraction=1-Math.exp(-Math.max(0,frameTime-model.lastFrame)/280);
+    model.bounds={
+      low:Math.min(model.bounds.low+(bounds.low-model.bounds.low)*fraction,model.latest[1]-.25),
+      high:Math.max(model.bounds.high+(bounds.high-model.bounds.high)*fraction,model.latest[1]+.25)
+    };
+  }else{
+    model.bounds=bounds;
+  }
+  model.lastFrame=frameTime;
+  paintRoundPrice(model,frameTime);
 }
 function drawRoundPrice(state,now=Date.now()){
   const series=state?.price_chart;
   const points=series?.points||[], latest=points.at(-1);
   const canvas=$('#roundPriceCanvas');
   if(!canvas.clientWidth||!canvas.clientHeight)return;
-  const fresh=latest&&now-latest[0]*1000<=30000&&now<series.end*1000;
+  const age=latest?now-latest[0]*1000:Infinity;
+  const fresh=Boolean(age>=0&&age<=15000&&now<series?.end*1000);
   const nearClose=chartNearClose(series,latest,now);
-  const key=JSON.stringify([canvas.clientWidth,canvas.clientHeight,window.devicePixelRatio,series,state?.target,!!fresh,nearClose]);
+  const key=JSON.stringify([canvas.clientWidth,canvas.clientHeight,window.devicePixelRatio,series,state?.target,fresh,nearClose]);
   if(key===chartKey)return;
   chartKey=key;
-  const source=series?.source==='COINBASE'?'Coinbase':'Polymarket';
-  setText($('#chartStatus'),fresh?source+' en vivo':latest?'Último dato de '+source:'Esperando precio BTC');
-  setText($('#chartPriceSource'),latest?'BTC actual · '+source:'BTC actual');
+  setText($('#chartStatus'),fresh?'Polymarket en vivo':latest?'Último dato de Polymarket':
+    series?.status&&series.status!=='Conectado'?series.status:'Esperando datos de la ronda');
+  setText($('#chartPriceSource'),'BTC · Chainlink 60 s');
   setText($('#chartTarget'),money(state?.target));
   setText($('#chartPrice'),money(latest?.[1]));
   const target=state?.target;
   const distance=latest&&Number.isFinite(target)?latest[1]-target:null;
   setText($('#chartDistance'),distance===null?'':(distance>0?'+':'')+money(distance));
   $('#chartDistance').style.color=distance>0?'#34d399':distance<0?'#f87171':'#efc864';
-  if(chartFrame){cancelAnimationFrame(chartFrame);chartFrame=0;}
-  if(!latest){chartModel=null;paintRoundPrice(state,false,null);return;}
-  const began=performance.now();
-  const priorSeries=chartModel?.state.price_chart;
-  const previousModel=priorSeries?.ticker===series.ticker&&priorSeries?.source===series.source?chartModel:null;
-  const previous=previousModel?chartFrameAt(previousModel,began):null;
-  const to=chartBounds(series,latest);
-  const fromTime=previous?Math.max(points[0][0],previous.position):latest[0];
-  const gap=latest[0]-fromTime;
-  const animate=previous&&previousModel.fresh&&fresh&&!reducedChartMotion.matches&&gap>0&&gap<=5;
-  chartModel={state,fresh,nearClose,latest,to,from:animate?previous.bounds:to,
-    fromTime:animate?fromTime:latest[0],began,duration:animate?gap*1000:0};
-  animatePriceChart(began);
+  const previous=series?.ticker===chartModel?.state?.price_chart?.ticker?chartModel:null;
+  const frameTime=performance.now();
+  let burst=fresh?previous?.burst:null;
+  if(fresh&&previous?.fresh&&latest[0]>previous.latest[0]&&latest[0]-previous.latest[0]<=5
+      &&Math.round(Math.abs(latest[1]-previous.latest[1])*100)>=chartBurstMoveDollars*100
+      &&!reducedChartMotion.matches){
+    burst=createChartBurst(latest,frameTime);
+  }
+  if(chartFrame)cancelAnimationFrame(chartFrame);
+  chartModel={state,fresh,latest,nearClose,burst,
+    end:fresh&&!reducedChartMotion.matches?now/1000:Math.max(latest?.[0]??0,previous?.end??0),
+    bounds:fresh?previous?.bounds:null,lastFrame:previous?.lastFrame??frameTime-1000};
+  animateRoundPrice(frameTime,true);
 }
-function paintRoundPrice(state,fresh,frame,nearClose=false){
-  const series=state?.price_chart,points=series?.points||[],latest=points.at(-1);
+function paintRoundPrice({state,fresh,latest,nearClose,end,bounds,burst},frameTime){
+  const series=state?.price_chart,points=series?.points||[];
   const target=state?.target;
   const canvas=$('#roundPriceCanvas'),w=canvas.clientWidth,h=canvas.clientHeight;
   if(!w||!h)return;
@@ -2361,26 +2511,23 @@ function paintRoundPrice(state,fresh,frame,nearClose=false){
   }
   const left=20,right=w-82,top=25,bottom=h-24;
   if(right<=left)return;
-  const end=frame.position,start=end-chartWindowSeconds;
-  const tip=chartTip(points,end);
-  const low=Math.min(frame.bounds.low,tip[1]-.25);
-  const high=Math.max(frame.bounds.high,tip[1]+.25);
+  const [observed,price]=latest,start=end-chartWindowSeconds;
+  const {low,high}=bounds;
   const x=t=>left+(t-start)/chartWindowSeconds*(right-left);
   const y=price=>top+(high-price)/(high-low)*(bottom-top);
-  const tipX=x(tip[0]),tipY=y(tip[1]);
+  const tipX=x(observed),tipY=y(price);
   const visibleTarget=Number.isFinite(target)&&target>=low&&target<=high;
   const railX=3,railWidth=6,railHeight=bottom-top;
   ctx.fillStyle='#253957';
   ctx.beginPath();
   ctx.roundRect(railX,top,railWidth,railHeight,railWidth/2);
   ctx.fill();
-  if(Number.isFinite(target)&&tip[1]!==target){
-    const above=tip[1]>target;
+  if(Number.isFinite(target)&&price!==target){
+    const above=price>target;
     const range=above?high-target:target-low;
-    const distance=Math.abs(tip[1]-target);
+    const distance=Math.abs(price-target);
     const strongDistance=target*chartStrongDistanceFraction;
-    const latestDistance=(latest[1]-target)*(above?1:-1);
-    const fillRange=nearClose&&strongDistance>0&&latestDistance>=strongDistance
+    const fillRange=nearClose&&strongDistance>0&&distance>=strongDistance
       ?Math.min(range,strongDistance):range;
     const fillHeight=railHeight*Math.min(1,distance/fillRange);
     const fillTop=above?bottom-fillHeight:top;
@@ -2426,7 +2573,7 @@ function paintRoundPrice(state,fresh,frame,nearClose=false){
   curve.moveTo(firstX,firstY);
   area.moveTo(firstX,firstY);
   let lastX=firstX;
-  for(let i=firstIndex+1;i<points.length&&points[i-1][0]<end;i++){
+  for(let i=firstIndex+1;i<points.length;i++){
     const [a,p]=points[i-1],[b,q]=points[i];
     const dt=b-a,ax=x(a),bx=x(b),drift=(bx-ax)/3;
     const p1=p+chartSlope(points,i-1)*dt/3;
@@ -2435,9 +2582,9 @@ function paintRoundPrice(state,fresh,frame,nearClose=false){
     lastX=bx;
   }
   area.lineTo(lastX,bottom);area.lineTo(firstX,bottom);area.closePath();
-  ctx.save();ctx.beginPath();ctx.rect(left,top,Math.max(0,tipX-left),bottom-top);ctx.clip();
+  ctx.save();ctx.beginPath();ctx.rect(left,top,right-left,bottom-top);ctx.clip();
   const fill=ctx.createLinearGradient(0,top,0,bottom);
-  fill.addColorStop(0,directionColor(tip[1])+'30');fill.addColorStop(1,'#0b132c00');
+  fill.addColorStop(0,directionColor(price)+'30');fill.addColorStop(1,'#0b132c00');
   ctx.fillStyle=fill;ctx.fill(area);
   function stroke(color,from,to){
     if(to<=from)return;
@@ -2445,20 +2592,22 @@ function paintRoundPrice(state,fresh,frame,nearClose=false){
     ctx.strokeStyle=color;ctx.lineWidth=2.4;ctx.lineCap='round';ctx.stroke(curve);ctx.restore();
   }
   if(visibleTarget){const split=y(target);stroke(green,top,split);stroke(red,split,bottom);}
-  else stroke(directionColor(tip[1]),top,bottom);
+  else stroke(directionColor(price),top,bottom);
   ctx.restore();
   if(fresh){
-    ctx.globalAlpha=.22;ctx.fillStyle=directionColor(tip[1]);
+    ctx.globalAlpha=.22;ctx.fillStyle=directionColor(price);
     ctx.beginPath();ctx.arc(tipX,tipY,8,0,Math.PI*2);ctx.fill();ctx.globalAlpha=1;
   }
-  ctx.fillStyle=directionColor(tip[1]);
+  if(fresh&&burst&&!reducedChartMotion.matches)paintChartBurst(ctx,burst,frameTime,x,y);
+  ctx.fillStyle=directionColor(price);
   ctx.beginPath();ctx.arc(tipX,tipY,4,0,Math.PI*2);ctx.fill();
   if(fresh){
     ctx.textAlign='left';ctx.font='600 11px system-ui,sans-serif';
-    ctx.fillText(money(tip[1]),right+10,tipY+4);
+    ctx.fillText(money(price),right+10,tipY+4);
   }
 }
 new ResizeObserver(()=>drawRoundPrice(current)).observe($('#roundPriceCanvas'));
+let goalPreviouslyReached=null;
 function updateGoalRing(realized,goal){
   const indicator=$('.mini-radar');
   const progress=goal>0?Math.max(0,Math.min(100,realized/goal*100)):0;
@@ -2468,7 +2617,14 @@ function updateGoalRing(realized,goal){
   indicator.classList.toggle('goal-reached',progress>=100);
   setText($('.mini-radar strong'),(progress<100?Math.floor(progress):100)+'%');
   setText($('#goalAmount'),goal>0?money(realized)+' de '+money(goal):'');
-  setText($('#goalStatus'),progress>=100?'META ALCANZADA':'OBJETIVO ACUMULADO');
+  const reached=progress>=100;
+  setText($('#goalStatus'),reached?'META ALCANZADA':'OBJETIVO ACUMULADO');
+  const dialog=$('#goalDialog');
+  if(reached&&goalPreviouslyReached===false&&!dialog.open){
+    setText($('#goalDialogAmount'),'+'+money(realized));
+    dialog.showModal();
+  }
+  goalPreviouslyReached=reached;
 }
 function showRadarSignal(snapshot, now, roundOpen){
   const observed = snapshot?.metrics?.price_observed_at;
@@ -2612,7 +2768,7 @@ function tick(){
   updateChartMarketQuotes(current,now);
   const sec=Number.isFinite(endAt)?Math.max(0,Math.floor((endAt-now)/1000)):null;
   const remaining=sec===null?'—':String(Math.floor(sec/60)).padStart(2,'0')+':'+String(sec%60).padStart(2,'0');
-  setText($('#roundClock'),remaining+' / 05:00');
+  setText($('#roundClock'),remaining+' / 15:00');
   setText($('#chartRoundClock'),remaining);
   showRadarSignal(current,now,Number.isFinite(endAt)&&now<endAt);
   if(current?.updated&&now-Date.parse(current.updated)>15000){
@@ -2689,7 +2845,7 @@ def streamlit_main(*, db_path=None, access_allowed=None, session_allowed=None):
     import streamlit.components.v1 as components
 
     if db_path is None:
-        st.set_page_config(page_title='ALPHA EDGE · POLYMARKET 5M',layout='wide',initial_sidebar_state='collapsed')
+        st.set_page_config(page_title='ALPHA EDGE · POLYMARKET 15M',layout='wide',initial_sidebar_state='collapsed')
     if any(check is not None and not check() for check in (access_allowed,session_allowed)):
         st.stop()
     st.markdown("""<style>
@@ -2705,7 +2861,7 @@ def streamlit_main(*, db_path=None, access_allowed=None, session_allowed=None):
         bot.start_worker()
         return bot
 
-    ledger = Path(str(db_path)+'.polymarket-btc5m-paper.sqlite3') if db_path else PAPER_DB
+    ledger = Path(str(db_path)+'.polymarket-btc15m-paper.sqlite3') if db_path else PAPER_DB
     bot = paper_bot(str(ledger.resolve()))
     cached=st.session_state.get('alpha_poly_controller')
     if cached is None or cached.bot is not bot:
@@ -2720,7 +2876,7 @@ def streamlit_main(*, db_path=None, access_allowed=None, session_allowed=None):
         index.write_text(_TERMINAL_HTML,encoding='utf-8')
     terminal=components.declare_component('alpha_poly_terminal',path=str(directory))
 
-    @st.fragment(run_every=2)
+    @st.fragment(run_every=1)
     def paper_terminal():
         if any(check is not None and not check() for check in (access_allowed,session_allowed)):
             st.stop()
