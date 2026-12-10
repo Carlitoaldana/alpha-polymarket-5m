@@ -3598,3 +3598,7 @@ def streamlit_main(*, db_path=None, access_allowed=None, session_allowed=None):
             if reply:
                 st.session_state.alpha_reply=reply
     live_terminal()
+
+
+if __name__ == "__main__":
+    streamlit_main()
