@@ -2,7 +2,7 @@
 # The chart uses PolyBolt via the websockets package and reads its credentials from
 # POLYMARKET_CLOB_API_KEY, POLYMARKET_CLOB_API_SECRET, POLYMARKET_CLOB_API_PASSPHRASE,
 # and CHAINLINK_API_KEY on the server.
-# Run with: streamlit run alpha_bot_polymarket_5m_grafica_movimiento_suave.py
+# Run with: streamlit run alpha_bot_polymarket_5m_grafica_con_estallidos.py
 from __future__ import annotations
 import types
 import json
@@ -2339,6 +2339,36 @@ function chartNearClose(series,latest,now){
 }
 const reducedChartMotion=window.matchMedia('(prefers-reduced-motion: reduce)');
 let chartKey='', chartModel=null, chartFrame=0;
+const chartBurstMoveDollars=5;
+const chartBurstDuration=650;
+
+function createChartBurst(point, startedAt){
+  const particles=Array.from({length:16},(_,index)=>{
+    const angle=(index+Math.random())*Math.PI*2/16;
+    const reach=10+Math.random()*20;
+    return {dx:Math.cos(angle)*reach,dy:Math.sin(angle)*reach,
+      radius:1+Math.random()*1.5,color:index%3===0?'#ffd185':'#ffa448'};
+  });
+  return {point,startedAt,particles};
+}
+
+function paintChartBurst(ctx,burst,frameTime,x,y){
+  const progress=Math.max(0,(frameTime-burst.startedAt)/chartBurstDuration);
+  if(progress>=1)return;
+  const [observed,price]=burst.point;
+  const originX=x(observed),originY=y(price);
+  const travel=1-(1-progress)**2;
+  ctx.save();
+  ctx.globalAlpha=(1-progress)**1.4;
+  for(const particle of burst.particles){
+    ctx.fillStyle=particle.color;
+    ctx.beginPath();
+    ctx.arc(originX+particle.dx*travel,originY+particle.dy*travel+7*progress**2,
+      particle.radius*(1-.4*progress),0,Math.PI*2);
+    ctx.fill();
+  }
+  ctx.restore();
+}
 function chartBounds(series,end){
   const start=end-chartWindowSeconds;
   const prices=series.points.filter(point=>point[0]>=start).map(point=>point[1]);
@@ -2400,7 +2430,7 @@ function animateRoundPrice(frameTime,force=false){
     model.bounds=bounds;
   }
   model.lastFrame=frameTime;
-  paintRoundPrice(model);
+  paintRoundPrice(model,frameTime);
 }
 function drawRoundPrice(state,now=Date.now()){
   const series=state?.price_chart;
@@ -2424,13 +2454,19 @@ function drawRoundPrice(state,now=Date.now()){
   $('#chartDistance').style.color=distance>0?'#34d399':distance<0?'#f87171':'#efc864';
   const previous=series?.ticker===chartModel?.state?.price_chart?.ticker?chartModel:null;
   const frameTime=performance.now();
+  let burst=fresh?previous?.burst:null;
+  if(fresh&&previous?.fresh&&latest[0]>previous.latest[0]&&latest[0]-previous.latest[0]<=5
+      &&Math.round(Math.abs(latest[1]-previous.latest[1])*100)>=chartBurstMoveDollars*100
+      &&!reducedChartMotion.matches){
+    burst=createChartBurst(latest,frameTime);
+  }
   if(chartFrame)cancelAnimationFrame(chartFrame);
-  chartModel={state,fresh,latest,nearClose,
+  chartModel={state,fresh,latest,nearClose,burst,
     end:fresh&&!reducedChartMotion.matches?now/1000:Math.max(latest?.[0]??0,previous?.end??0),
     bounds:fresh?previous?.bounds:null,lastFrame:previous?.lastFrame??frameTime-1000};
   animateRoundPrice(frameTime,true);
 }
-function paintRoundPrice({state,fresh,latest,nearClose,end,bounds}){
+function paintRoundPrice({state,fresh,latest,nearClose,end,bounds,burst},frameTime){
   const series=state?.price_chart,points=series?.points||[];
   const target=state?.target;
   const canvas=$('#roundPriceCanvas'),w=canvas.clientWidth,h=canvas.clientHeight;
@@ -2536,6 +2572,7 @@ function paintRoundPrice({state,fresh,latest,nearClose,end,bounds}){
     ctx.globalAlpha=.22;ctx.fillStyle=directionColor(price);
     ctx.beginPath();ctx.arc(tipX,tipY,8,0,Math.PI*2);ctx.fill();ctx.globalAlpha=1;
   }
+  if(fresh&&burst&&!reducedChartMotion.matches)paintChartBurst(ctx,burst,frameTime,x,y);
   ctx.fillStyle=directionColor(price);
   ctx.beginPath();ctx.arc(tipX,tipY,4,0,Math.PI*2);ctx.fill();
   if(fresh){
