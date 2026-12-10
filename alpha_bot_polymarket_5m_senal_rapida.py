@@ -804,7 +804,6 @@ import csv
 import hashlib
 import io
 import tempfile
-import statistics
 import uuid
 from decimal import Decimal
 from urllib.parse import quote
@@ -931,9 +930,9 @@ GAMMA = 'https://gamma-api.polymarket.com'
 BOOKS = 'https://clob.polymarket.com/books'
 REFERENCE = 'https://polymarket.com/api/crypto/crypto-price'
 ROUND_SECONDS = 300
-FAST_WINDOW_SECONDS = 12
-FAST_QUOTE_MAX_AGE = 5
-FAST_REVERSAL_SECONDS = 8
+UT_CANDLE_SECONDS = 30
+UT_ATR_PERIOD = 10
+PAPER_QUOTE_MAX_AGE = 5
 SIDES = ('UP', 'DOWN')
 PAPER_DB = ROOT / 'data' / 'polymarket_btc_5m_paper.sqlite3'
 
@@ -1032,93 +1031,96 @@ class PolymarketData:
         return None
 
 
-def fast_round_signal(state, market, price, observed, now):
-    """EMA and momentum from distinct, timestamped BTC prices inside this round."""
+class PaperUt:
+    """Update the ATR trailing stop once per completed 30-second BTC candle."""
+
+    def __init__(self):
+        self.candle = None
+        self.closed = None
+        self.last_observed = None
+        self.atr = None
+        self.atr_count = 0
+        self.stop = None
+        self.side = None
+
+    def observe(self, price, observed):
+        if self.last_observed is not None and observed <= self.last_observed:
+            return
+        self.last_observed = observed
+        bucket = int(observed) // UT_CANDLE_SECONDS * UT_CANDLE_SECONDS
+        candle = self.candle
+        if candle is None or candle['start'] != bucket:
+            # Require observations near both boundaries of the previous candle.
+            contiguous = candle is not None and bucket == candle['start'] + UT_CANDLE_SECONDS
+            if contiguous and candle['first'] - candle['start'] <= 10 and bucket - candle['last'] <= 10:
+                self._close(candle, bucket)
+            else:
+                self.closed = self.atr = self.stop = self.side = None
+                self.atr_count = 0
+            self.candle = dict(start=bucket, first=observed, last=observed,
+                               open=price, high=price, low=price, close=price)
+            return
+        candle.update(last=observed, high=max(candle['high'], price),
+                      low=min(candle['low'], price), close=price)
+
+    def _close(self, candle, end):
+        close, high, low = candle['close'], candle['high'], candle['low']
+        previous = self.closed['close'] if self.closed else candle['open']
+        true_range = max(high - low, abs(high - previous), abs(low - previous))
+        # Use the available candles at startup, then Wilder's ten-candle smoothing.
+        self.atr_count = min(self.atr_count + 1, UT_ATR_PERIOD)
+        self.atr = true_range if self.atr is None else self.atr + (true_range - self.atr) / self.atr_count
+        if self.stop is None:
+            if close != previous:
+                self.side = 'UP' if close > previous else 'DOWN'
+                self.stop = close - self.atr if self.side == 'UP' else close + self.atr
+        elif close > self.stop:
+            self.stop = max(self.stop, close - self.atr) if self.side == 'UP' else close - self.atr
+            self.side = 'UP'
+        elif close < self.stop:
+            self.stop = min(self.stop, close + self.atr) if self.side == 'DOWN' else close + self.atr
+            self.side = 'DOWN'
+        self.closed = dict(end=end, close=close)
+
+
+def paper_round_signal(ut, state, market, price, observed, now):
     now_ts = now.timestamp()
-    opened = int(market['ticker'].rsplit('-',1)[1])
-    remaining = opened + ROUND_SECONDS - now_ts
+    opened = int(market['ticker'].rsplit('-', 1)[1])
     target = market['floor_strike']
     signal = dict(candidate=None, price=price, price_source='COINBASE', price_observed_at=observed,
-                  data_valid=False, ema=None, rsi=None, sample_count=0,
+                  entry_ready=False, ut_side=ut.side, candle_close=None, target_gap=None, margin=None,
                   quality='Esperando cotizaciones recientes de BTC.')
-    if (price is None or not math.isfinite(price) or price<=0 or observed is None
-            or not opened<=observed<opened+ROUND_SECONDS or not 0<=now_ts-observed<=FAST_QUOTE_MAX_AGE
-            or remaining<=0):
+    if (price is None or not math.isfinite(price) or price <= 0 or observed is None
+            or not 0 <= now_ts - observed <= PAPER_QUOTE_MAX_AGE
+            or (ut.last_observed is not None and observed < ut.last_observed)):
         return signal
 
-    cutoff = max(opened,now_ts-FAST_WINDOW_SECONDS)
-    points = [point for point in state.get('fast_prices', ()) if cutoff<=point[0]<=now_ts]
-    if points and observed < points[-1][0]:
+    ut.observe(price, observed)
+    price = ut.candle['close']
+    signal.update(price=price, ut_side=ut.side)
+    if not opened <= observed <= now_ts < opened + ROUND_SECONDS:
         return signal
-    if not points or observed > points[-1][0]:
-        points.append((observed,price))
-    else:
-        # A repeated feed timestamp is not a new observation.
-        price = points[-1][1]
-        signal['price'] = price
-    state['fast_prices'] = points
-    signal['sample_count'] = len(points)
-    if not target or len(points)<3 or points[-1][0]-points[0][0]<4:
-        if not target:
-            signal['quality'] = 'Esperando el objetivo publicado por Polymarket.'
+    if target is None:
+        signal['quality'] = 'Esperando el objetivo publicado por Polymarket.'
+        return signal
+    if not ut.closed or ut.closed['end'] <= opened or not ut.side:
+        signal['quality'] = 'Esperando que el UT confirme en una vela cerrada de esta ronda.'
         return signal
 
-    previous_time, first = points[0]
-    fast = slow = previous = first
-    moves = []
-    for ts,current in points[1:]:
-        elapsed = ts-previous_time
-        fast += (current-fast)*(-math.expm1(-elapsed*math.log(2)/3))
-        slow += (current-slow)*(-math.expm1(-elapsed*math.log(2)/8))
-        moves.append(current-previous)
-        previous_time,previous = ts,current
-
-    momentum = price-first
-    span = points[-1][0]-points[0][0]
-    change = fast-slow
-    gains,losses = sum(max(0,move) for move in moves),sum(max(0,-move) for move in moves)
-    signal.update(data_valid=True,ema='BULL' if change>0 else 'BEAR' if change<0 else None,
-                  rsi=100*gains/(gains+losses) if gains+losses else 50,
-                  fast_momentum=100*momentum/first,fast_span=span)
-    sign = 1 if momentum>0 else -1
-    noise = max(price*0.00001,1.5*statistics.median(abs(move) for move in moves))
-    recent_momentum = sum(moves[-2:])
-    if (abs(momentum)<noise or change*sign<=0 or recent_momentum*sign<=0
-            or sum(move*sign>0 for move in moves)<2):
-        signal['quality'] = 'EMA rápida y momentum todavía no coinciden.'
+    close = ut.closed['close']
+    margin = max(close * 0.00001, ut.atr * 0.15)
+    sign = 1 if ut.side == 'UP' else -1
+    gap = close - target
+    signal.update(candle_close=close, target_gap=gap, margin=margin)
+    if gap * sign < margin:
+        signal['quality'] = 'Esperando que el cierre de BTC confirme el lado del UT con margen.'
         return signal
 
-    side = 'UP' if sign>0 else 'DOWN'
-    if (price-target)*sign <= 0:
-        target_relation = 'por encima' if side == 'UP' else 'por debajo'
-        signal['quality'] = f'Esperando BTC {target_relation} del objetivo para confirmar {side}.'
-        return signal
-    signal.update(candidate=side,quality=f'{side} · EMA rápida y momentum a favor.')
+    state['last_confirmed_direction'] = ut.side
+    state['first_direction'] = state.get('first_direction') or ut.side
+    signal.update(candidate=ut.side, entry_ready=(price - target) * sign > 0,
+                  quality=f'{ut.side} · UT y cierre de 30 s a favor.')
     return signal
-
-
-def confirm_fast_direction(state, signal):
-    candidate = signal['candidate']
-    last_direction = state.get('last_confirmed_direction') or state.get('first_direction')
-    if not candidate or not last_direction or candidate == last_direction:
-        state.pop('pending_reversal', None)
-    else:
-        observed = signal['price_observed_at']
-        pending = state.get('pending_reversal')
-        if (not pending or pending['side'] != candidate
-                or observed - pending['latest'] > FAST_QUOTE_MAX_AGE):
-            pending = dict(side=candidate, started=observed, latest=observed)
-            state['pending_reversal'] = pending
-        pending['latest'] = max(pending['latest'], observed)
-        if pending['latest'] - pending['started'] < FAST_REVERSAL_SECONDS:
-            signal['quality'] = f'Esperando que {candidate} se sostenga durante {FAST_REVERSAL_SECONDS} segundos.'
-            return None
-        state.pop('pending_reversal', None)
-
-    if candidate:
-        state['last_confirmed_direction'] = candidate
-        state['first_direction'] = state.get('first_direction') or candidate
-    return candidate
 
 
 def paper_fill(levels, quantity, rate):
@@ -1160,6 +1162,7 @@ class PaperBot:
         self.lock = threading.RLock()
         self.stop_event = threading.Event()
         self.feed = feed or PolymarketData()
+        self.ut = PaperUt()
         self.db = sqlite3.connect(str(db_path or PAPER_DB), check_same_thread=False)
         self.db.row_factory = sqlite3.Row
         self.db.execute('PRAGMA journal_mode=WAL')
@@ -1368,10 +1371,20 @@ class PaperBot:
         progression = self.martingale_plan()
         allocation = progression['budget'] if progression['enabled'] else totals['cash']*s['risk_pct']/100
         budget = min(totals['cash'],s['max_trade_dollars'],allocation)
-        asks = [level for level in book[side]['asks'] if level[0] <= s['max_entry_cents']]
-        fill = paper_quantity(asks,budget,book['fee_rate'],book[side]['min_size'])
-        if fill is None:
-            return 'El libro o el presupuesto no alcanzan para una compra al límite.'
+        levels = book[side]['asks']
+        limit = s['max_entry_cents']
+        if not levels:
+            return f'{side} confirmado · Sin ofertas de venta.'
+        if levels[0][0] > limit:
+            return f'{side} confirmado · Oferta de {levels[0][0]:g} ¢ supera el límite de {limit} ¢.'
+        asks = [level for level in levels if level[0] <= limit]
+        minimum = math.ceil(max(1, book[side]['min_size']))
+        minimum_fill = paper_fill(asks, minimum, book['fee_rate'])
+        if minimum_fill is None:
+            return f'{side} confirmado · Faltan contratos al límite de {limit} ¢.'
+        if sum(minimum_fill) > budget + 1e-9:
+            return f'{side} confirmado · Presupuesto de ${budget:.2f}; el mínimo cuesta ${sum(minimum_fill):.2f}.'
+        fill = paper_quantity(asks, budget, book['fee_rate'], minimum)
         qty,value,fee = fill
         evidence = dumps({'client_order_id':uuid.uuid4().hex,'mode':'paper',
                           'martingale_level':progression['level'] if progression['enabled'] else None})
@@ -1453,14 +1466,14 @@ class PaperBot:
             record = self.db.execute('SELECT state FROM rounds WHERE ticker=?',(ticker,)).fetchone()
             state = json.loads(record[0]) if record else new_round_state(ticker,remaining)
             observed = getattr(_PRICE_OBSERVATIONS,'values',{}).get('COINBASE') if price is not None else None
-            signal = fast_round_signal(state,market,price,observed,utcnow())
-            active = confirm_fast_direction(state, signal)
+            signal = paper_round_signal(self.ut, state, market, price, observed, utcnow())
+            active = signal['candidate']
             self.db.execute('INSERT OR REPLACE INTO rounds VALUES (?,?)',(ticker,dumps(state)))
             self.db.commit()
             positions = self.positions()
             for position in positions:
                 if position['ticker']==ticker and get_seconds_remaining(market) and market['accepting']:
-                    self._paper_manage(position,book,active)
+                    self._paper_manage(position, book, active if signal['entry_ready'] else None)
             if self.close_requested and not self.positions():
                 self.close_requested=False
             if any(position['ticker'] == ticker for position in self.positions()):
@@ -1469,8 +1482,12 @@ class PaperBot:
                 message = 'Esperando el precio objetivo publicado por Polymarket.'
             elif signal_error:
                 message = 'Esperando datos vigentes · '+signal_error
-            elif active and 0 <= time.time()-observed <= FAST_QUOTE_MAX_AGE:
-                message = self._paper_open(market,book,active)
+            elif active and not 0 <= time.time() - observed <= PAPER_QUOTE_MAX_AGE:
+                message = 'Esperando cotizaciones recientes de BTC.'
+            elif active and not signal['entry_ready']:
+                message = f'{active} confirmado · Esperando que BTC vuelva al lado correcto del objetivo.'
+            elif active:
+                message = self._paper_open(market, book, active)
             else:
                 message = signal['quality']
             self.snapshot = dict(status='ACTIVO' if self.running else 'PAUSADO',mode='SIMULACIÓN',
@@ -1479,7 +1496,7 @@ class PaperBot:
                 last_confirmed_signal=state.get('last_confirmed_direction') or state.get('first_direction'),
                 market=market,seconds_left=remaining,
                 price=price,source='COINBASE',quality=(signal or {}).get('quality') or message,
-                rsi=(signal or {}).get('rsi'),ema=(signal or {}).get('ema'),metrics=clean_json(signal or {}),
+                metrics=clean_json(signal),
                 updated=stamp(),book=book,target=market['floor_strike'],
                 price_chart=round_price_chart(market,signal,self.snapshot.get('price_chart')),
                 kalshi_quotes=round_market_quotes(market,book,None,self.snapshot.get('kalshi_quotes')))
@@ -2106,15 +2123,15 @@ th{color:var(--muted);font-size:9px;text-transform:uppercase}
 <article class="panel">
 <h2>Indicadores</h2>
 <div class="body">
-<div class="field">EMA rápida · 3 s / 8 s<strong id="emaValue">—</strong>
+<div class="field">UT Bot · 30 s<strong id="emaValue">—</strong>
 </div>
-<div class="field">RSI de cotizaciones recientes<strong id="rsiValue">—</strong>
+<div class="field">Último cierre de 30 s<strong id="rsiValue">—</strong>
 </div>
-<div class="field">Momentum<strong id="momentumValue">—</strong>
+<div class="field">Distancia al objetivo<strong id="momentumValue">—</strong>
 </div>
-<div class="field">Cotizaciones recientes<strong id="volumeValue">—</strong>
+<div class="field">Margen requerido<strong id="volumeValue">—</strong>
 </div>
-<div class="notice"><span id="indicatorNote">EMA y momentum de los últimos segundos de esta ronda.</span></div>
+<div class="notice"><span id="indicatorNote">UT y distancia al objetivo en velas cerradas.</span></div>
 </div>
 </article>
 </div>
@@ -2552,7 +2569,7 @@ if(!loaded||(!dirty&&settingsSignature!==signature)){settingsSignature=signature
 martingalePreview();
 setRows($('#entriesRows'),s.trades.map(t=>'<tr><td>'+localtime(t.opened)+'</td><td>'+esc(t.ticker)+'</td><td>'+esc(t.side)+'</td><td>'+t.quantity+'</td><td>'+cents(t.entry)+'</td><td>'+esc(t.reason||'ABIERTA')+(t.closed?' · '+money(t.pnl):'')+'</td></tr>').join(''));$('#entriesEmpty').classList.toggle('hidden',s.trades.length>0);
 setRows($('#logs'),s.events.map(e=>'<tr><td>'+localtime(e.at)+'</td><td>'+esc(e.kind)+'</td><td>'+esc(e.message)+'</td></tr>').join(''));
-setText($('#signalTitle'),active||(!fresh?'ESPERANDO DATOS':'ANALIZANDO'));setText($('#signalDetail'),s.quality||s.message);setText($('#signalDirection'),active||'—');setText($('#signalFirst'),s.first_signal||'—');setText($('#btcPrice'),money(s.price));setText($('#targetPrice'),money(s.target));setText($('#emaValue'),s.ema==='BULL'?'ALCISTA':s.ema==='BEAR'?'BAJISTA':'—');setText($('#rsiValue'),s.rsi?.toFixed(1)||'—');setText($('#momentumValue'),s.metrics?.fast_momentum==null?'—':s.metrics.fast_momentum.toFixed(3)+'% · '+Math.round(s.metrics.fast_span)+' s');setText($('#volumeValue'),s.metrics?.sample_count??'—');setText($('#indicatorNote'),(s.source||'Sin fuente')+' · Lectura: '+localtime(s.updated)+' · '+(s.quality||'Esperando'));
+setText($('#signalTitle'),active||(!fresh?'ESPERANDO DATOS':'ANALIZANDO'));setText($('#signalDetail'),s.quality||s.message);setText($('#signalDirection'),active||'—');setText($('#signalFirst'),s.first_signal||'—');setText($('#btcPrice'),money(s.price));setText($('#targetPrice'),money(s.target));setText($('#emaValue'),s.metrics?.ut_side||'—');setText($('#rsiValue'),money(s.metrics?.candle_close));setText($('#momentumValue'),money(s.metrics?.target_gap));setText($('#volumeValue'),money(s.metrics?.margin));setText($('#indicatorNote'),(s.source||'Sin fuente')+' · Lectura: '+localtime(s.updated)+' · '+(s.quality||'Esperando'));
 endAt=s.market?.close_time?Date.parse(s.market.close_time):null;setText($('#connectionNotice'),(s.connection?.message||'Datos públicos de Polymarket.')+(s.pending_orders?' · ÓRDENES PENDIENTES: '+s.pending_orders:''));height();tick()}
 let lastChartQuotes = null;
 function updateChartMarketQuotes(snapshot, now){
