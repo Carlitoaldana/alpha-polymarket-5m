@@ -2479,6 +2479,28 @@ body{background:radial-gradient(ellipse at 30% 5%,#203b76,#101b3c 48%,#090f24 10
 .section-title,.chip{background:linear-gradient(145deg,#294985,#18274f 55%,#10162d)}
 .sidebar .mini-radar{background:radial-gradient(circle,#294985,#18274f 55%,#10162d);box-shadow:0 0 0 3px #354f80,0 0 16px #315b9b66}
 .sidebar .mini-radar .ring-progress{background:conic-gradient(var(--ring-color) var(--ring-progress),#416399 var(--ring-progress))}
+
+/* Phone portrait: compact header matching the previous mobile layout. */
+@media (max-width:600px) and (orientation:portrait){
+ .app{display:block;width:100%;padding:8px;min-height:0}
+ .app>main{min-width:0;width:100%}
+ .sidebar{padding:12px 9px 9px;margin:0 0 9px;gap:0;min-width:0}
+ .sidebar .brand{margin:0 0 10px}
+ .sidebar .jc-brand-logo{width:96px;margin:0 auto 7px}
+ .sidebar .brand small{max-width:none;white-space:nowrap;font-size:9px;letter-spacing:3px;margin:0 auto}
+ .sidebar .side-state,.sidebar .mini-radar,.sidebar .pulse-line,.sidebar footer{display:none}
+ .sidebar .nav{display:flex;flex-direction:row;flex-wrap:nowrap;overflow-x:auto;gap:5px;margin:0;padding:0 0 2px;scrollbar-width:none;-webkit-overflow-scrolling:touch}
+ .sidebar .nav::-webkit-scrollbar{display:none}
+ .sidebar .nav button{flex:0 0 auto;width:auto;min-height:36px;padding:8px 9px;font-size:10px;white-space:nowrap}
+ .sidebar .nav button span{width:14px}
+ .topbar{grid-template-columns:repeat(2,minmax(0,1fr));padding:12px;gap:12px}
+ .summary{grid-template-columns:minmax(0,1fr);gap:10px}
+ .radar{width:min(280px,72%);margin:16px auto 18px}
+ .position{min-height:190px}
+ .metrics{grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
+ .controls{grid-template-columns:repeat(3,minmax(0,1fr));gap:5px}
+ .controls button{min-width:0;font-size:10px;padding:12px 4px}
+}
 </style>
 </head>
 <body>
