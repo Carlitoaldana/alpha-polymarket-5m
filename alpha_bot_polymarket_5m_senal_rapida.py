@@ -1349,11 +1349,16 @@ class PaperBot:
 
     def _paper_open(self, market, book, side):
         s = self.settings
-        if not self.running or self.close_requested or self.positions():
-            return 'Entradas pausadas o posición abierta.'
+        ticker = market['ticker']
+        if not self.running or self.close_requested:
+            return 'Entradas pausadas.'
+        positions = self.positions()
+        if any(position['ticker'] == ticker for position in positions):
+            return 'Gestionando posición simulada de esta ronda.'
+        if positions and s['martingale_enabled']:
+            return 'Martingala · esperando el resultado de la posición anterior.'
         if not market['accepting'] or not get_seconds_remaining(market) or time.monotonic()-book['at']>5:
             return 'Esperando mercado y libro vigentes.'
-        ticker = market['ticker']
         count = self.db.execute('SELECT COUNT(*) FROM trades WHERE ticker=?',(ticker,)).fetchone()[0]
         if count >= s['max_entries_round']:
             return 'Máximo de entradas de esta ronda alcanzado.'
@@ -1458,9 +1463,8 @@ class PaperBot:
                     self._paper_manage(position,book,active)
             if self.close_requested and not self.positions():
                 self.close_requested=False
-            if positions:
-                message = ('Esperando liquidación oficial de Polymarket.' if positions[0]['ticker']!=ticker
-                           else 'Gestionando posición simulada.')
+            if any(position['ticker'] == ticker for position in self.positions()):
+                message = 'Gestionando posición simulada de esta ronda.'
             elif not market['floor_strike']:
                 message = 'Esperando el precio objetivo publicado por Polymarket.'
             elif signal_error:
@@ -2520,24 +2524,28 @@ const positionDetails=linked&&!s.running&&s.positions.length?'Posición abierta 
 setText($('#liveMessage'),(s.mode||'SIMULACIÓN')+' · '+pauseDetails+positionDetails+s.message);$('#start').disabled=!!pending||!linked;setText($('#executionModeLabel'),'● '+(s.mode||'SIMULACIÓN'));setText($('#executionFooter'),s.mode||'SALDO VIRTUAL');setText($('#accountTypeLabel'),linked?'Saldo virtual':'Simulador Polymarket');$('#positionNote').dataset.connected=String(linked);
 setText($('#entryLimit'),s.settings.max_entry_cents+' ¢');setText($('#goalDisplay'),money(s.settings.daily_goal_dollars));setText($('#sessionTime'),'MIAMI · '+localtime(new Date().toISOString()));
 let metrics=document.querySelectorAll('[data-metric]');[s.totals.accumulated,s.totals.realized].forEach((value,i)=>{setText(metrics[i],(value>0?'+':'')+money(value));metrics[i].style.color=value>0?'#34d399':value<0?'#f87171':'inherit'});let progress=s.settings.daily_goal_dollars?Math.max(0,Math.min(100,s.totals.accumulated/s.settings.daily_goal_dollars*100)):0;$('.performance .strength i').style.width=progress+'%';setText($('#progressText'),progress.toFixed(0)+'% · '+s.totals.completed+' cerradas');updateGoalRing(s.totals.realized,s.settings.daily_goal_dollars);
-let count=s.positions.reduce((n,p)=>n+p.quantity,0);setText($('#openContracts'),count+' CONTRATOS');let net=0,netAtTarget=0,hasTarget=true,marked=true;for(const p of s.positions){if(!fresh||p.ticker!==s.market?.ticker){marked=false;break}let left=p.quantity,value=0,exitFee=0;for(const [price,n]of s.book?.[p.side]?.bids||[]){let take=Math.min(left,n);left-=take;value+=take*price;if(left<=0)break}if(left>0){marked=false;break}const fees=p.entry_fee+exitFee;
+const roundPositions=s.positions.filter(p=>p.ticker===s.market?.ticker);
+const pendingSettlements=s.positions.length-roundPositions.length;
+const displayedPositions=roundPositions.length?roundPositions:s.positions.slice(0,1);
+let count=displayedPositions.reduce((n,p)=>n+p.quantity,0);setText($('#openContracts'),count+' CONTRATOS');let net=0,netAtTarget=0,hasTarget=true,marked=true;for(const p of displayedPositions){if(!fresh||p.ticker!==s.market?.ticker){marked=false;break}let left=p.quantity,value=0,exitFee=0;for(const [price,n]of s.book?.[p.side]?.bids||[]){let take=Math.min(left,n);left-=take;value+=take*price;if(left<=0)break}if(left>0){marked=false;break}const fees=p.entry_fee+exitFee;
   net+=(value-p.entry*p.quantity)/100-fees;
   const target=p.tp_pct??s.settings.take_profit_pct;
   hasTarget=hasTarget&&target>0&&target<=100;
   netAtTarget+=(target-p.entry)*p.quantity/100-fees;
 }
 const recentClose=updateRadarPosition(s,marked?net:null,hasTarget?netAtTarget:null);
-const openPosition=s.positions[0];
+const openPosition=displayedPositions[0];
 refreshCashOut();
 const closedPosition=openPosition?null:recentClose;
 const target=openPosition?.tp_pct??s.settings.take_profit_pct;
 setText($('#positionTarget'),target>0?target+' %':'DESACTIVADO');
 setText($('#positionSide'),openPosition?.side||(closedPosition?'CERRADA CON GANANCIA':'SIN POSICIÓN'));
 setText($('#positionResultLabel'),closedPosition?'GANANCIA REALIZADA':'GANANCIA / PÉRDIDA ACTUAL');
-setText($('#positionPaid'),money(s.positions.reduce((total,p)=>total+p.entry*p.quantity/100+p.entry_fee,0)));
+setText($('#positionPaid'),money(displayedPositions.reduce((total,p)=>total+p.entry*p.quantity/100+p.entry_fee,0)));
 setText($('#unrealized'),closedPosition?'+'+money(closedPosition.pnl):marked?((net>0?'+':'')+money(net)):'—');
 $('#unrealized').style.color=closedPosition||(marked&&openPosition&&net>0)?'#34d399':marked&&openPosition&&net<0?'#f87171':'inherit';
-setText($('#positionNote'),closedPosition?'Cierre simulado registrado':openPosition?(marked?'Neto estimado · comisiones de salida estimadas':'Esperando liquidez / liquidación'):'Sin operaciones');
+const positionNote=closedPosition?'Cierre simulado registrado':openPosition?(marked?'Neto estimado · comisiones de salida estimadas':roundPositions.length?'Esperando liquidez':'Ronda anterior · esperando liquidación oficial'):'Sin operaciones';
+setText($('#positionNote'),positionNote+(pendingSettlements&&(roundPositions.length||pendingSettlements>1)?' · '+pendingSettlements+' pendientes de liquidación':''));
 setText($('#cashLabel'),'Saldo virtual disponible: '+money(s.totals.cash));
 const signature=JSON.stringify(s.settings);
 if(!loaded||(!dirty&&settingsSignature!==signature)){settingsSignature=signature;for(const [name,key]of Object.entries(names)){let el=form.elements[name];if(el.type==='checkbox')el.checked=s.settings[key];else {let raw=s.settings[key];let value=(raw!==undefined&&raw!==null&&Number.isFinite(Number(raw)))?Number(raw):(name==='tp'?90:name==='sl'?10:Number(el.value)||0);if(el.tagName==='SELECT'){for(const o of Array.from(el.options)){if(!Number.isFinite(Number(o.value))||o.textContent.includes('undefined')||o.textContent.includes('NaN'))o.remove()}if(!Array.from(el.options).some(o=>Number(o.value)===value)){let option=document.createElement('option');option.value=String(value);option.textContent=value===0?'Desactivado':(name==='sl'?'−':'+')+value+'%';el.add(option)}}if(el.value!==String(value))el.value=String(value)}}loaded=true;setText($('#savedState'),'AJUSTES DEL SERVIDOR')}form.elements.balance.disabled=s.running||s.positions.length>0;
