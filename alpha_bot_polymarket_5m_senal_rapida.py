@@ -2565,6 +2565,15 @@ body{background:radial-gradient(ellipse at 30% 5%,#203b76,#101b3c 48%,#090f24 10
  .controls{grid-template-columns:repeat(3,minmax(0,1fr));gap:5px}
  .controls button{min-width:0;font-size:10px;padding:12px 4px}
 }
+
+/* Radar: expanding cyan scan rings, independent of trading state. */
+.radar-scan-waves{position:absolute;inset:2px;border-radius:50%;overflow:hidden;pointer-events:none;z-index:1}
+.radar-scan-waves i{position:absolute;inset:2%;border-radius:50%;border:1.5px solid #65e8e4;box-shadow:0 0 5px #42e8e499,inset 0 0 4px #42e8e466;opacity:0;animation:jc-scan-wave 2.8s linear infinite;transform-origin:center}
+.radar-scan-waves i:nth-child(2){animation-delay:-1.4s}
+@keyframes jc-scan-wave{0%{transform:scale(.32);opacity:0} 12%{opacity:.85} 65%{opacity:.55} 100%{transform:scale(1);opacity:0}}
+.radar.paused .radar-scan-waves i{animation-play-state:paused}
+.radar.closed-win .radar-scan-waves{opacity:0}
+@media(prefers-reduced-motion:reduce){.radar-scan-waves i{animation:none;opacity:0}}
 </style>
 </head>
 <body>
@@ -2646,6 +2655,7 @@ window.addEventListener('DOMContentLoaded',function(){var a=document.querySelect
 </div>
 <div class="radar paused waiting" id="radar">
 <div class="sweep" aria-hidden="true"></div>
+<div class="radar-scan-waves" aria-hidden="true"><i></i><i></i></div>
 <span class="radar-ticks" aria-hidden="true"></span>
 <span class="radar-progress" aria-hidden="true">
 <span class="ring-progress"></span>
