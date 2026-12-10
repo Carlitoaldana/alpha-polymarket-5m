@@ -2453,6 +2453,23 @@ body{background:radial-gradient(ellipse at 35% 0%,#293f79,#0a1024 75%)}
 @media(max-width:850px){.app{grid-template-columns:17% minmax(0,1fr)}.nav button{font-size:9px;padding:7px 4px}.nav button span{width:15px}.metrics strong{font-size:17px}.position .position-money .amount{font-size:20px}.jc-brand-logo{width:65px}.chip{font-size:9px}.radar{width:min(330px,65%)}}
 @media(max-width:600px) and (orientation:portrait){.app{display:block}.summary{grid-template-columns:minmax(0,1fr)}.sidebar{margin-bottom:7px}.nav{flex-direction:row}.mini-radar{display:grid;margin:18px auto}.side-state{display:flex}.sidebar footer{display:block}.position-money{grid-template-columns:1fr 1fr}.metrics{grid-template-columns:repeat(2,minmax(0,1fr))}.radar{width:min(300px,72%)}.controls button{padding:10px 4px}}
 
+
+/* Sidebar only: restore JC reference proportions and blue finish. */
+.sidebar{padding:12px 10px;gap:8px;background:linear-gradient(155deg,#183b83 0%,#102b64 52%,#183e86 100%) padding-box,linear-gradient(135deg,#dceaff,#6489d1 50%,#e4edff) border-box;box-shadow:inset 0 0 24px #3179d82b}
+.sidebar .jc-brand-logo{width: min(112px,88%);margin:0 auto 5px}
+.sidebar .brand small{font-size:10px;line-height:1.4;letter-spacing:3px;max-width:110px;margin:6px auto 0}
+.sidebar .side-state{align-items:center;gap:5px;margin:14px 0 5px}
+.sidebar .side-state .tag{min-width:0;overflow-wrap:anywhere;padding:6px 5px;line-height:1.35}
+.sidebar .nav{gap:7px}
+.sidebar .nav button{width:100%;min-height:38px;padding:9px 7px;font-size:11px;border:1px solid #91b9ef;border-radius:5px;background:linear-gradient(115deg,#1265bc,#11438b);box-shadow:inset 0 0 9px #63b4ff25;text-align:left;white-space:nowrap}
+.sidebar .nav button.active{background:linear-gradient(115deg,#74613b,#25375b);border-color:#ffe19b;color:#ffe6a5}
+.sidebar .nav button span{width:17px;color:#d6eaff}
+.sidebar .mini-radar{width:min(120px,85%);margin:26px auto 18px;padding:10px 7px;gap:4px;background:radial-gradient(circle,#193f7d,#10254f);box-shadow:0 0 0 3px #1e4b8d,0 0 20px #398aff66}
+.sidebar .mini-radar strong{font-size:24px}.sidebar .goal-amount{font-size:10px;line-height:1.15;max-width:100%;overflow-wrap:normal}.sidebar .mini-radar small{font-size:8px;max-width:75px;color:#eef4ff}
+.sidebar .mini-radar .ring-progress{background:conic-gradient(var(--ring-color) var(--ring-progress),#4489d5 var(--ring-progress));mask:radial-gradient(farthest-side,transparent calc(100% - 7px),#000 calc(100% - 6px))}
+.sidebar .goal-ticks{inset:-10px}.sidebar .goal-orbit{inset:-10px}.sidebar .pulse-line{margin:8px 0 0}
+@media(min-width:601px) and (max-width:850px){.sidebar{padding:10px 7px}.sidebar .nav button{font-size:10px;min-height:35px;padding:8px 4px}.sidebar .nav button span{width:14px}.sidebar .mini-radar strong{font-size:21px}.sidebar .goal-amount{font-size:9px}}
+@media(max-width:600px) and (orientation:portrait){.sidebar .nav button{width:auto;flex-shrink:0}.sidebar .jc-brand-logo{width:90px}}
 </style>
 </head>
 <body>
