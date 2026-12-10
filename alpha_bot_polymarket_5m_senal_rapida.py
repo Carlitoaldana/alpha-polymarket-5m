@@ -1710,6 +1710,15 @@ button:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid 
   animation:sweep 12s linear infinite;
 }
 .radar.paused .sweep{animation-play-state:paused}
+.radar-position-marker{display:none;position:absolute;inset:13%;z-index:3;pointer-events:none}
+.radar-position-marker::after{content:"";position:absolute;top:0;left:50%;width:9px;height:9px;border-radius:50%;
+  background:#a2faff;box-shadow:0 0 0 4px #68eafb44,0 0 13px #6ee5ff}
+.radar[data-position="UP"] .radar-position-marker{display:block;transform:rotate(38deg)}
+.radar[data-position="DOWN"] .radar-position-marker{display:block;transform:rotate(218deg)}
+.radar.closing .radar-core{border-color:#f7d77c;animation:closing-pulse .9s ease-in-out infinite alternate}
+.radar.closing .radar-signal small{color:#ffe394}
+@keyframes closing-pulse{to{box-shadow:0 0 23px #f7d77c66}}
+@media(prefers-reduced-motion:reduce){.radar.closing .radar-core{animation:none}}
 .radar-ticks,.radar-progress,.radar-orbit,.radar-lead,.radar-close-wave{
   position:absolute;border-radius:50%;pointer-events:none;
 }
@@ -1815,16 +1824,12 @@ button:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid 
 .position hr{border:0;border-top:1px solid #354d79;width:80%;margin:22px auto}
 .position strong{font-size:12px}
 .position-target{margin:12px 0 0;font-size:10px;letter-spacing:.08em}
-.position .cash-out{align-self:center;min-height:42px;width:min(74%,215px);padding:8px 6px;
-  border:1px solid #f97981;border-radius:9px;background:#772b38;color:#fff;
-  font-weight:800;font-size:12px;letter-spacing:.06em}
-.position .cash-out:disabled{opacity:.65;cursor:default;filter:none}
 .performance{margin-top:12px}
 .metrics{display:grid;grid-template-columns:repeat(4,1fr);gap:10px}
 .metrics strong{font-size:24px}
 .gold{color:var(--gold)}
 .green{color:var(--green)}
-.controls{display:grid;grid-template-columns:1fr 1fr 1fr;gap:10px;margin:13px 0}
+.controls{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px;margin:13px 0}
 .controls button{padding:14px;font-weight:bold}
 .danger{background:linear-gradient(#c34a55,#78212b);border-color:#fc8490}
 .primary{background:linear-gradient(#ddbc6a,#8a682a);color:#101a30;border-color:#ffe29a}
@@ -1875,7 +1880,7 @@ th{color:var(--muted);font-size:9px;text-transform:uppercase}
 .position .amount{margin-top:18px}
 .position hr{margin:14px auto}
 .radar{width:240px;max-width:78%;margin:22px auto}
-.controls{gap:6px}
+.controls{grid-template-columns:repeat(2,minmax(0,1fr));gap:6px}
 .controls button{font-size:10px;padding:13px 5px}
 .metrics strong{font-size:22px}
 .radar-meta{padding:0 10px 14px}
@@ -1986,6 +1991,7 @@ th{color:var(--muted);font-size:9px;text-transform:uppercase}
 <div class="radar paused waiting" id="radar">
 <div class="sweep" aria-hidden="true"></div>
 <span class="radar-ticks" aria-hidden="true"></span>
+<span class="radar-position-marker" aria-hidden="true"></span>
 <span class="radar-progress" aria-hidden="true">
 <span class="ring-progress"></span>
 <span class="radar-lead"></span>
@@ -2022,7 +2028,7 @@ th{color:var(--muted);font-size:9px;text-transform:uppercase}
 <span class="muted" id="positionNote">Sin operaciones</span>
 <hr>
 <strong id="openContracts" hidden>0 CONTRATOS</strong>
-<button type="button" class="cash-out" id="cashOut" hidden disabled>CASH OUT</button>
+
 <hr>
 <strong class="gold" id="positionSide">SIN POSICIÓN</strong>
 <small class="position-target"><span class="muted">STOP PROFIT</span> <b class="gold" id="positionTarget">—</b></small>
@@ -2055,8 +2061,9 @@ th{color:var(--muted);font-size:9px;text-transform:uppercase}
 </div>
 </article>
 <div class="controls">
-<button class="primary" id="start" disabled>▶ INICIAR SIMULACIÓN</button>
+<button class="primary" id="start" disabled>▶ ARMAR SIMULACIÓN</button>
 <button id="pause">Ⅱ PAUSAR</button>
+<button id="cashOut" disabled>→ CERRAR OPERACIÓN</button>
 <button class="danger" id="close">□ CERRAR TODO</button>
 </div>
 <dl class="chart-market-quotes" aria-label="Probabilidades implícitas del mercado de Polymarket">
@@ -2262,7 +2269,7 @@ th{color:var(--muted);font-size:9px;text-transform:uppercase}
 <dialog class="goal-dialog" id="goalDialog" aria-labelledby="goalDialogTitle">
 <h2 id="goalDialogTitle">Meta alcanzada</h2>
 <p id="goalDialogAmount"></p>
-<small>Ganancia acumulada simulada</small>
+<small id="goalDialogStats">Ganancia acumulada simulada</small>
 <form method="dialog"><button autofocus>Volver al radar</button></form>
 </dialog>
 <script>
@@ -2288,14 +2295,18 @@ function height(){
 }
 function toast(msg){$('#toast').textContent=msg;$('#toast').classList.remove('hidden');clearTimeout(window.toastTimer);window.toastTimer=setTimeout(()=>$('#toast').classList.add('hidden'),4500)}
 let cashOutConfirmedId = null;
+function displayedPosition(snapshot){
+  const positions=snapshot?.positions;
+  return positions?.find(position=>position.ticker===snapshot.market?.ticker)||positions?.[0];
+}
 function refreshCashOut(){
-  const position = current?.execution_mode === 'live' ? current.positions?.[0] : null;
+  const position = current?.execution_mode === 'paper' ? displayedPosition(current) : null;
   const button = $('#cashOut');
   if(cashOutConfirmedId !== position?.id)cashOutConfirmedId = null;
   const requested = position && (position.cash_out_requested || position.id === cashOutConfirmedId);
-  button.hidden = !position;
-  button.disabled = !position || !!pending || !!requested;
-  setText(button, requested ? 'CASH OUT SOLICITADO' : 'CASH OUT');
+  const closing=position&&(requested||current.close_requested);
+  button.disabled = !position || !!pending || !!closing;
+  setText(button, closing ? 'CERRANDO…' : '→ CERRAR OPERACIÓN');
 }
 function busy(on){
   for(const s of ['#start','#pause','#close','#exportCSV','#settings button[type=submit]'])$(s).disabled=on;
@@ -2305,9 +2316,9 @@ function action(action,payload={}){if(pending){toast('Esperando confirmación de
 document.querySelectorAll('[data-page]').forEach((b,i)=>b.onclick=()=>{document.querySelectorAll('.page').forEach(p=>p.classList.add('hidden'));$('#'+b.dataset.page).classList.remove('hidden');document.querySelectorAll('[data-page]').forEach(n=>n.classList.remove('active'));b.classList.add('active');$('#pageTitle').textContent=titles[b.dataset.page];$('#pageNum').textContent=String(i+1).padStart(2,'0');height()});
 $('#start').onclick=()=>{if(current?.execution_mode!=='paper'||!confirm('¿Iniciar compras simuladas con saldo virtual?'))return;action('command',{command:'start',confirm_paper:true})};$('#pause').onclick=()=>action('command',{command:'pause'});$('#close').onclick=()=>{if(confirm('¿Pausar compras y cerrar las posiciones simuladas?'))action('command',{command:'close'})};
 $('#cashOut').onclick=()=>{
-  const position = current?.positions?.[0];
+  const position = displayedPosition(current);
   if($('#cashOut').disabled || !position)return;
-  if(confirm('¿Solicitar el cierre de esta posición '+position.side+' en Polymarket?')){
+  if(confirm('¿Cerrar esta posición simulada '+position.side+'?')){
     action('cash_out',{trade_id:position.id,confirm_paper:true});
   }
 };
@@ -2608,7 +2619,7 @@ function paintRoundPrice({state,fresh,latest,nearClose,end,bounds,burst},frameTi
 }
 new ResizeObserver(()=>drawRoundPrice(current)).observe($('#roundPriceCanvas'));
 let goalPreviouslyReached=null;
-function updateGoalRing(realized,goal){
+function updateGoalRing(realized,goal,totals){
   const indicator=$('.mini-radar');
   const progress=goal>0?Math.max(0,Math.min(100,realized/goal*100)):0;
   indicator.style.setProperty('--ring-progress',progress+'%');
@@ -2622,6 +2633,7 @@ function updateGoalRing(realized,goal){
   const dialog=$('#goalDialog');
   if(reached&&goalPreviouslyReached===false&&!dialog.open){
     setText($('#goalDialogAmount'),'+'+money(realized));
+    if(totals)setText($('#goalDialogStats'),totals.completed+' cerradas · '+totals.wins+' con ganancia · Saldo '+money(totals.cash));
     dialog.showModal();
   }
   goalPreviouslyReached=reached;
@@ -2634,9 +2646,16 @@ function showRadarSignal(snapshot, now, roundOpen){
   const active = roundOpen && fresh ? snapshot.signal : null;
   const direction = roundOpen ? active || snapshot?.last_confirmed_signal : null;
   const label = active ? 'CONFIRMADA' : fresh ? 'SIN CONFIRMACIÓN' : 'SIN DATOS';
-  $('#radar').classList.toggle('waiting',!direction);
-  setText($('#radarSignal'),direction||'');
-  setText($('#radarSignalStatus'),direction ? label : '');
+  const position=displayedPosition(snapshot);
+  const closing=position&&(position.cash_out_requested||snapshot.close_requested);
+  const radar=$('#radar');
+  radar.classList.toggle('waiting',!position&&!direction);
+  radar.classList.toggle('closing',!!closing);
+  radar.dataset.position=position?.side||'';
+  setText($('#radarSignal'),position?.side||direction||'');
+  setText($('#radarSignalStatus'),position
+    ? (closing?'CERRANDO…':roundOpen&&position.ticker===snapshot.market?.ticker?'POSICIÓN ABIERTA':'EN LIQUIDACIÓN')
+    : direction ? label : '');
   setText($('#activeSignal'),direction ? (active ? direction : direction+' · '+label) : 'ESPERANDO');
 }
 function showRadarProgress(progress){
@@ -2710,7 +2729,7 @@ const pauseDetails=linked&&!s.running&&s.pause_reason?s.pause_reason+' · ':'';
 const positionDetails=linked&&!s.running&&s.positions.length?'Posición abierta registrada · ':'';
 setText($('#liveMessage'),(s.mode||'SIMULACIÓN')+' · '+pauseDetails+positionDetails+s.message);$('#start').disabled=!!pending||!linked;setText($('#executionModeLabel'),'● '+(s.mode||'SIMULACIÓN'));setText($('#executionFooter'),s.mode||'SALDO VIRTUAL');setText($('#accountTypeLabel'),linked?'Saldo virtual':'Simulador Polymarket');$('#positionNote').dataset.connected=String(linked);
 setText($('#entryLimit'),s.settings.max_entry_cents+' ¢');setText($('#goalDisplay'),money(s.settings.daily_goal_dollars));setText($('#sessionTime'),'MIAMI · '+localtime(new Date().toISOString()));
-let metrics=document.querySelectorAll('[data-metric]');[s.totals.accumulated,s.totals.realized].forEach((value,i)=>{setText(metrics[i],(value>0?'+':'')+money(value));metrics[i].style.color=value>0?'#34d399':value<0?'#f87171':'inherit'});let progress=s.settings.daily_goal_dollars?Math.max(0,Math.min(100,s.totals.accumulated/s.settings.daily_goal_dollars*100)):0;$('.performance .strength i').style.width=progress+'%';setText($('#progressText'),progress.toFixed(0)+'% · '+s.totals.completed+' cerradas');updateGoalRing(s.totals.realized,s.settings.daily_goal_dollars);
+let metrics=document.querySelectorAll('[data-metric]');[s.totals.accumulated,s.totals.realized].forEach((value,i)=>{setText(metrics[i],(value>0?'+':'')+money(value));metrics[i].style.color=value>0?'#34d399':value<0?'#f87171':'inherit'});let progress=s.settings.daily_goal_dollars?Math.max(0,Math.min(100,s.totals.accumulated/s.settings.daily_goal_dollars*100)):0;$('.performance .strength i').style.width=progress+'%';setText($('#progressText'),progress.toFixed(0)+'% · '+s.totals.completed+' cerradas');updateGoalRing(s.totals.accumulated,s.settings.daily_goal_dollars,s.totals);
 const roundPositions=s.positions.filter(p=>p.ticker===s.market?.ticker);
 const pendingSettlements=s.positions.length-roundPositions.length;
 const displayedPositions=roundPositions.length?roundPositions:s.positions.slice(0,1);
