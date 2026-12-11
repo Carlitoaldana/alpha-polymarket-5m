@@ -598,7 +598,7 @@ def _signal_engine_without_trace(df, target, seconds_left, live_price=None, whal
             if sign * target_atr >= -0.35:
                 candidate = ut_direction
     selected = None
-    quality = "UT + IMPULSO RÁPIDO" if candidate else "SIN CONFIRMACIÓN"
+    quality = "SEÑAL CONFIRMADA" if candidate else "SIN CONFIRMACIÓN"
     flow_support = {"used":quality=="FLUJO + IMPULSO", "direction":flow_side if flow_context["valid"] else None,
                     "reason":"FLUJO CORROBORADO" if quality=="FLUJO + IMPULSO" else "CONTEXTO"}
     # Compatibility score: descriptive evidence for existing UI/closing reader; no longer gates entries at +/-4.
@@ -1278,7 +1278,7 @@ class Bot:
         if not signal or signal.get('data_valid') is not True:
             return 'Esperando datos válidos del mercado.'
         if signal.get("candidate") not in (None, side) or signal.get("ut_direction") != side:
-            return "Esperando señal vigente y UT a favor."
+            return "Esperando señal vigente."
         # Se conservan los controles de datos, precio, liquidez, presupuesto y ronda.
         routes = None
         if book['ticker']!=market['ticker'] or time.monotonic()-book['at']>5:
@@ -1398,7 +1398,7 @@ class Bot:
             if not self.positions() and self.close_requested:
                 self.close_requested=False
             if buy_side is None and not had_position and not book_message:
-                message=(f'{active} mantenida · esperando UT a favor o datos válidos.' if active in ('UP','DOWN') else (state.get('opening_conflict') or 'Esperando señal vigente y UT a favor.'))
+                message=(f'{active} mantenida · esperando condiciones de entrada.' if active in ('UP','DOWN') else (state.get('opening_conflict') or 'Esperando señal vigente.'))
             if not isinstance(self,ConnectedBot):
                 message=('Señal '+active+' confirmada.') if active in ('UP','DOWN') else message
             self.snapshot={'status':'ACTIVO' if self.running else 'PAUSADO','message':message,
@@ -2835,20 +2835,7 @@ window.addEventListener('DOMContentLoaded',function(){var a=document.querySelect
 </div>
 </div>
 </article>
-<article class="panel">
-<h2>Indicadores</h2>
-<div class="body">
-<div class="field">EMA 9 / EMA 21<strong id="emaValue">—</strong>
-</div>
-<div class="field">RSI 14<strong id="rsiValue">—</strong>
-</div>
-<div class="field">Momentum<strong id="momentumValue">—</strong>
-</div>
-<div class="field">Volumen relativo<strong id="volumeValue">—</strong>
-</div>
-<div class="notice"><span id="indicatorNote">Indicadores del cerebro original. No son probabilidades calibradas.</span></div>
-</div>
-</article>
+
 </div>
 </section>
 <section id="conexion" class="page hidden">
@@ -3276,7 +3263,7 @@ if(!loaded||(!dirty&&settingsSignature!==signature)){settingsSignature=signature
 martingalePreview();
 setRows($('#entriesRows'),s.trades.map(t=>'<tr><td>'+localtime(t.opened)+'</td><td>'+esc(t.ticker)+'</td><td>'+esc(t.side)+'</td><td>'+t.quantity+'</td><td>'+cents(t.entry)+'</td><td>'+esc(t.reason||'ABIERTA')+(t.closed?' · '+money(t.pnl):'')+'</td></tr>').join(''));$('#entriesEmpty').classList.toggle('hidden',s.trades.length>0);
 setRows($('#logs'),s.events.map(e=>'<tr><td>'+localtime(e.at)+'</td><td>'+esc(e.kind)+'</td><td>'+esc(e.message)+'</td></tr>').join(''));
-setText($('#signalTitle'),active||(!fresh?'ESPERANDO DATOS':'ANALIZANDO'));setText($('#signalDetail'),s.quality||s.message);setText($('#signalDirection'),active||'—');setText($('#signalFirst'),s.first_signal||'—');setText($('#btcPrice'),money(s.price));setText($('#targetPrice'),money(s.target));setText($('#emaValue'),s.ema==='BULL'?'ALCISTA':s.ema==='BEAR'?'BAJISTA':'—');setText($('#rsiValue'),s.rsi?.toFixed(1)||'—');setText($('#momentumValue'),s.metrics?.mom5==null?'—':s.metrics.mom5.toFixed(3)+'% · 5 min');setText($('#volumeValue'),s.metrics?.vol_ratio==null?'—':s.metrics.vol_ratio.toFixed(2)+'×');setText($('#indicatorNote'),(s.source||'Sin fuente')+' · Lectura: '+localtime(s.updated)+' · '+(s.quality||'Esperando'));
+setText($('#signalTitle'),active||(!fresh?'ESPERANDO DATOS':'ANALIZANDO'));setText($('#signalDetail'),s.quality||s.message);setText($('#signalDirection'),active||'—');setText($('#signalFirst'),s.first_signal||'—');setText($('#btcPrice'),money(s.price));setText($('#targetPrice'),money(s.target));
 endAt=s.market?.close_time?Date.parse(s.market.close_time):null;setText($('#connectionNotice'),(browserNotice||s.connection?.message||'Cuenta sin conectar.')+(s.pending_orders?' · ÓRDENES PENDIENTES: '+s.pending_orders:''));height();tick()}
 function tick(){
   const now=Date.now();
@@ -3502,6 +3489,13 @@ class Controller:
                 result['message']='Modo señales · '+str(result.get('message') or '')+' · conecta una cuenta solo para operar en real.'
             result['totals']={k:0 for k in result['totals']}
             result['has_trades']=False
+        # Strategy inputs remain server-side, never sent to the terminal.
+        for key in ('rsi', 'ema', 'metrics', 'candidate'):
+            result.pop(key, None)
+        result['quality'] = 'SEÑAL CONFIRMADA' if result.get('signal') in ('UP', 'DOWN') else 'ANALIZANDO MERCADO'
+        for event in result.get('events', []):
+            if isinstance(event.get('message'), str):
+                event['message'] = event['message'].replace('Esperando señal vigente y UT a favor.', 'Esperando señal vigente.').replace('UT + IMPULSO RÁPIDO', 'SEÑAL CONFIRMADA').replace('esperando UT a favor o datos válidos', 'esperando condiciones de entrada')
         return result
 
 
