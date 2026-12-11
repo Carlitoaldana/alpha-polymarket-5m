@@ -39,7 +39,7 @@ SIGNAL_CONFIRM_INTERVAL = 2.0
 SIGNAL_CONFIRM_MAX_GAP = 10.0
 LIVE_PRICE_MAX_AGE = 10.0
 _PRICE_OBSERVATIONS = threading.local()
-SIGNAL_ENGINE_REVISION = "btc_signal_v463_fast_ut_confirm4_1s"
+SIGNAL_ENGINE_REVISION = "btc_signal_v463_fast_ut"
 
 def _valid_live_observation(price, observed_at, source):
     value = float(price)
@@ -548,15 +548,6 @@ def _round_ut_direction(df, live_price, market):
     # UT conserva su dirección hasta un cruce contrario, incluso entre rondas.
     return marker["direction"]
 
-def _btc_candidate(side, distance, recent, macd, target, threshold=0.05):
-    if side not in ("UP", "DOWN") or distance is None:
-        return None
-    sign = 1 if side == "UP" else -1
-    if (sign * recent > threshold and sign * target >= -0.35
-            and (sign * macd > 0 or sign * target > 0.10)):
-        return side
-    return None
-
 def _signal_engine_without_trace(df, target, seconds_left, live_price=None, whale=None,
                                  ut_direction=None):
     df = df.copy()
@@ -599,7 +590,13 @@ def _signal_engine_without_trace(df, target, seconds_left, live_price=None, whal
     previous = float(one.iloc[-2]["close"])
     recent_atr = (price - previous) / atr
     fast_macd = float(l1["macd_hist"])
-    candidate = _btc_candidate(ut_direction, distance, recent_atr, fast_macd, target_atr)
+    candidate = None
+    if ut_direction in ("UP", "DOWN") and distance is not None:
+        sign = 1 if ut_direction == "UP" else -1
+        if sign * recent_atr > 0.05 and (sign * fast_macd > 0 or sign * target_atr > 0.10):
+            # Evitar confirmar el lado contrario al objetivo si ya está lejos.
+            if sign * target_atr >= -0.35:
+                candidate = ut_direction
     selected = None
     quality = "UT + IMPULSO RÁPIDO" if candidate else "SIN CONFIRMACIÓN"
     flow_support = {"used":quality=="FLUJO + IMPULSO", "direction":flow_side if flow_context["valid"] else None,
@@ -616,7 +613,7 @@ def _signal_engine_without_trace(df, target, seconds_left, live_price=None, whal
         evidence = (1-weight)*evidence + weight*float(np.clip(target_atr, -2, 2))*3
     up_probability=float(np.clip(50+evidence*7,5,95)); down_probability=100-up_probability
     momentum="ALCISTA" if d3=="UP" else "BAJISTA" if d3=="DOWN" else "NEUTRAL"
-    return {"recent_atr":recent_atr,"price":price,"candle_price":candle_price,"rsi":rsi1,"rsi3":rsi3,"rsi5":rsi5,"mom3":mom3,"mom5":mom5,"mom15":mom15,"vol_ratio":rvol,"ema":"BULL" if l1["ema9"]>l1["ema21"] else "BEAR","technical_score":evidence,"target_score":target_atr,"final_score":evidence,"distance":distance,"distance_pct":distance_pct,"momentum":momentum,"up_probability":round(up_probability),"down_probability":round(down_probability),"candidate":candidate,"quality":quality,"trend3":d3,"trend5":d5,"adx":adx5,"adx3":adx3,"plus_di":float(l5["plus_di"]),"minus_di":float(l5["minus_di"]),"macd3":float(l3["macd_hist"]),"macd5":float(l5["macd_hist"]),"atr":atr,"vwap":vwap,"vwap_atr":vwap_atr,"target_atr":target_atr,"impulse_internal":impulse,"entry_route_internal":quality,"flow_support_internal":flow_support,"flow_context_internal":flow_context,"ut_direction":ut_direction,"ut_replaced":selected.get("ut_replaced") if selected else None,"macd1":float(l1["macd_hist"]),"price_ema9_atr":(price-float(l1["ema9"]))/atr}
+    return {"price":price,"candle_price":candle_price,"rsi":rsi1,"rsi3":rsi3,"rsi5":rsi5,"mom3":mom3,"mom5":mom5,"mom15":mom15,"vol_ratio":rvol,"ema":"BULL" if l1["ema9"]>l1["ema21"] else "BEAR","technical_score":evidence,"target_score":target_atr,"final_score":evidence,"distance":distance,"distance_pct":distance_pct,"momentum":momentum,"up_probability":round(up_probability),"down_probability":round(down_probability),"candidate":candidate,"quality":quality,"trend3":d3,"trend5":d5,"adx":adx5,"adx3":adx3,"plus_di":float(l5["plus_di"]),"minus_di":float(l5["minus_di"]),"macd3":float(l3["macd_hist"]),"macd5":float(l5["macd_hist"]),"atr":atr,"vwap":vwap,"vwap_atr":vwap_atr,"target_atr":target_atr,"impulse_internal":impulse,"entry_route_internal":quality,"flow_support_internal":flow_support,"flow_context_internal":flow_context,"ut_direction":ut_direction,"ut_replaced":selected.get("ut_replaced") if selected else None,"macd1":float(l1["macd_hist"]),"price_ema9_atr":(price-float(l1["ema9"]))/atr}
 
 def _retention_assessment(state, signal):
     """Use the same evidence families as entry/reversal decisions."""
@@ -942,137 +939,6 @@ def round_price_chart(market, signal, previous):
     return {'ticker':ticker, 'start':start, 'end':end, 'source':source, 'points':sorted(points.items())}
 
 
-# Contexto de mercado compartido entre cuentas. Cada lector publica una tupla
-# inmutable. Ninguna consulta de red se ejecuta en el hilo que decide BTC.
-_PEERS = ("ETH", "SOL", "XRP", "LTC")
-
-class _PeerFeed:
-    def __init__(self):
-        self.quotes = {}
-        self.workers = {}
-        self.lock = threading.Lock()
-        self.window = None
-        self.last_use = 0.
-
-    def activate(self, market):
-        end = datetime.fromisoformat(str(market["close_time"]).replace("Z","+00:00"))
-        if end.tzinfo is None:
-            return None
-        window = (end.timestamp()-900, end.timestamp())
-        if not window[0] <= time.time() < window[1]:
-            return None
-        if self.lock.acquire(False):
-            try:
-                self.last_use = time.monotonic()
-                self.window = window
-                for coin in _PEERS:
-                    if coin not in self.workers or not self.workers[coin].is_alive():
-                        worker = threading.Thread(target=self.poll,args=(coin,),
-                                                  name="context-"+coin,daemon=True)
-                        self.workers[coin] = worker
-                        worker.start()
-            finally:
-                self.lock.release()
-        return window
-
-    def poll(self, coin):
-        url = "https://api.exchange.coinbase.com/products/"+coin+"-USD/"
-        anchor = None
-        delay = 2
-        while time.monotonic()-self.last_use < 90:
-            window = self.window
-            start, end = window
-            if not start <= time.time() < end:
-                time.sleep(.5)
-                continue
-            try:
-                if anchor != window:
-                    # Al iniciar a media ronda, recuperar la primera vela exacta.
-                    params = {"granularity":60, "start":datetime.fromtimestamp(start,timezone.utc).isoformat(),
-                              "end":datetime.fromtimestamp(start+60,timezone.utc).isoformat()}
-                    rows = requests.get(url+"candles",params=params,timeout=3).json()
-                    opening = float(next(row[3] for row in rows if float(row[0])==start))
-                    if not math.isfinite(opening) or opening <= 0:
-                        raise ValueError("Apertura inválida")
-                    anchor = window
-                tick = requests.get(url+"ticker",params={"_":int(time.time())},timeout=3).json()
-                dt = datetime.fromisoformat(tick["time"].replace("Z","+00:00"))
-                value = float(tick["price"])
-                if dt.tzinfo is None or not math.isfinite(value) or value<=0:
-                    raise ValueError("Lectura inválida")
-                at = dt.timestamp()
-                now = time.time()
-                if window == self.window and start<=at<=now<end and now-at<=LIVE_PRICE_MAX_AGE:
-                    self.quotes[coin] = (window, at, opening, value)
-                delay = 2
-            except Exception:
-                # Una caída sólo afecta a esta moneda. La lectura anterior caduca.
-                delay = min(16, delay*2)
-            time.sleep(delay)
-
-    def apply(self, sig, window):
-        now = time.time()
-        if not window or not window[0]<=now<window[1]:
-            return
-        changes = {}
-        observations = {}
-        for coin in _PEERS:
-            quote = self.quotes.get(coin)
-            if not quote or quote[0]!=window:
-                continue
-            _, at, opening, value = quote
-            if window[0]<=at<=now and now-at<=LIVE_PRICE_MAX_AGE:
-                observations[coin] = at
-                changes[coin] = 100*(value/opening-1)
-        side = sig.get("ut_direction")
-        direction = {"UP":1,"DOWN":-1}.get(side,0)
-        votes = [(x>0)-(x<0) for x in changes.values()]
-        agree = votes.count(direction) if direction else 0
-        against = votes.count(-direction) if direction else 0
-        sig["peer_context"] = dict(changes_pct=changes, agree=agree, against=against,
-            available=len(votes), source="Coinbase USD", window=window,
-            observations=observations)
-
-def _opening_vote(sig, market, state, now=None):
-    """Confirmar la dirección BTC vigente sin detener la gestión del bot."""
-    now = time.time() if now is None else now
-    base = sig.get("candidate")
-    end = pd.Timestamp(market["close_time"]).timestamp()
-    window = (end-900,end)
-    if not _direction_consistent(base,sig) or not window[0]<=now<end:
-        state.pop("peer_pending",None)
-        sig["candidate"] = None
-        return
-    pending = state.get("peer_pending") or {}
-    if (pending.get("side") != base or pending.get("end") != end
-            or not 0 <= now-pending.get("last",0) <= LIVE_PRICE_MAX_AGE):
-        pending = dict(side=base,end=end,since=now)
-    pending["last"] = now
-    state["peer_pending"] = pending
-    ctx = sig.get("peer_context") or {}
-    agree = 0
-    if ctx.get("window") == window:
-        for coin in _PEERS:
-            at = ctx["observations"].get(coin)
-            if at is not None and pending["since"] <= at <= now and now-at <= LIVE_PRICE_MAX_AGE:
-                move = ctx["changes_pct"][coin]
-                if (move>0 and base=="UP") or (move<0 and base=="DOWN"):
-                    agree += 1
-    ready = now-pending["since"] >= 1.0 and agree >= 3
-    sig.update(candidate=base if ready else None, peer_pending=dict(pending),
-               quality=f"BTC + UT · {agree}/4 a favor" if ready else f"Esperando confirmación · {agree}/4")
-
-def _start_peers(market):
-    try:
-        import sys
-        # El registro sobrevive a las recargas de Streamlit sin compartir cuentas.
-        registry = sys.modules.setdefault("_jc_kalshi_peers_v3",types.ModuleType("_jc_kalshi_peers_v3"))
-        feed = vars(registry).setdefault("feed",_PeerFeed())
-        return feed, feed.activate(market)
-    except Exception:
-        return None, None
-
-
 class MarketData:
     def __init__(self):
         self.candles = None
@@ -1139,7 +1005,6 @@ class MarketData:
         return m
 
     def signal(self, market):
-        peers, window = _start_peers(market)
         source = 'KALSHI LIVE'
         try:
             event = engine.get_event_ticker_from_market(market)
@@ -1161,11 +1026,6 @@ class MarketData:
         remaining = engine.get_seconds_remaining(market)
         sig = engine._execution_signal(self.candles,engine.get_target_from_market(market),remaining,price,source,
                                         market=market,ut_live_price=price)
-        if peers is not None:
-            try:
-                peers.apply(sig, window)
-            except Exception:
-                pass  # El contexto opcional nunca invalida una señal de BTC.
         return sig
 
     def book(self, ticker):
@@ -1418,7 +1278,7 @@ class Bot:
             return 'Entradas pausadas o posición en gestión.'
         if not signal or signal.get('data_valid') is not True:
             return 'Esperando datos válidos del mercado.'
-        if not _direction_consistent(side,signal):
+        if signal.get("candidate") != side or signal.get("ut_direction") != side:
             return "Esperando señal vigente y UT a favor."
         # Se conservan los controles de datos, precio, liquidez, presupuesto y ronda.
         routes = None
@@ -1508,13 +1368,6 @@ class Bot:
                 # purchase. Trade counts, open positions and their exits stay intact.
                 state = engine.new_round_state(market['ticker'], remaining)
                 state['engine_revision'] = SIGNAL_ENGINE_REVISION
-            if isinstance(self, SimulationBot):
-                if self.positions():
-                    state.pop("peer_pending",None)
-                else:
-                    _opening_vote(sig,market,state)
-                    if sig.get("candidate") is None:
-                        state.update(active_direction=None,active_since=None)
             engine._confirmation_without_trace(state,sig.get('candidate'),market,remaining,utcnow(),sig)
             self.db.execute('INSERT OR REPLACE INTO rounds VALUES (?,?)',(market['ticker'],dumps(state)))
             self.db.commit()
@@ -1524,7 +1377,7 @@ class Bot:
                 if book is not None and p['ticker']==market['ticker']:
                     self._arm_take_profit(p,market,book)
                     self.manage(p,book,active,remaining)
-            buy_side=active if _direction_consistent(active,sig) else None
+            buy_side=active if active == sig.get('candidate') == sig.get('ut_direction') else None
             if buy_side and not engine._round_opening_crosscheck(dict(state),buy_side,sig,market,utcnow()):
                 buy_side=None
             if book_message:
@@ -1547,8 +1400,6 @@ class Bot:
                 self.close_requested=False
             if buy_side is None and not had_position and not book_message:
                 message=(f'{active} mantenida · sin nueva confirmación de entrada.' if active in ('UP','DOWN') else (state.get('opening_conflict') or 'Esperando señal vigente y UT a favor.'))
-            if isinstance(self,SimulationBot) and not had_position and not book_message and sig.get('peer_pending') and not sig.get('candidate'):
-                message=sig['quality']
             if not isinstance(self,ConnectedBot):
                 message=('Señal '+active+' confirmada.') if active in ('UP','DOWN') else message
             self.snapshot={'status':'ACTIVO' if self.running else 'PAUSADO','message':message,
@@ -2138,8 +1989,8 @@ class SimulationBot(ConnectedBot):
     def _execute_entry(self,market,book,side,quantity,price,fee,cost,signal,current_routes):
         fresh = self.feed.book(market['ticker'])
         latest = self.feed.signal(market)
-        _opening_vote(latest,market,{"peer_pending":dict((signal or {}).get("peer_pending") or {})})
-        if (not engine._direction_consistent(side,latest,side)
+        if (latest.get('candidate') != side or latest.get('ut_direction') != side
+            or not engine._direction_consistent(side,latest,side)
             or not engine._round_opening_crosscheck({},side,latest,market,utcnow())
             or engine.get_seconds_remaining(market)<=0 or time.monotonic()-fresh['at']>5):
             return 'Señal o libro cambiado.'
