@@ -1028,8 +1028,8 @@ class MarketData:
                                         market=market,ut_live_price=price)
         return sig
 
-    def book(self, ticker):
-        data = self.get('/markets/'+quote(ticker,safe='')+'/orderbook',{'depth':0})
+    def book(self, ticker, depth=0):
+        data = self.get('/markets/'+quote(ticker,safe='')+'/orderbook',{'depth':depth})
         if 'orderbook_fp' in data:
             b = data['orderbook_fp']
             yes = self._levels(b.get('yes_dollars'), dollar=True)
@@ -3331,10 +3331,14 @@ function tick(){
   const now=Date.now();
   drawRoundPrice(current,now);
   const m=current?.market;
-  const quoteFresh=!!m&&current.status!=='SIN DATOS'&&now-Date.parse(current.updated)<15000&&now<Date.parse(m.close_time);
-  const quote=(side)=>{if(!quoteFresh)return '—';const d=m[side+'_ask_dollars'],c=m[side+'_ask'];const n=d!=null&&d!==''?Number(d)*100:c!=null&&c!==''?Number(c):NaN;return Number.isFinite(n)&&n>=0&&n<=100?Number(n.toFixed(2))+'%':'—';};
-  setText($('#kalshiUp'),quote('yes'));
-  setText($('#kalshiDown'),quote('no'));
+  const prices=current?.panel_quotes;
+  const quoteFresh=prices && m && prices.ticker===m.ticker && now<prices.expires && now<Date.parse(m.close_time);
+  const quote=side=>{
+    const n=prices?.[side];
+    return quoteFresh && Number.isFinite(n) && n>=0 && n<=100 ? n+'%' : '—';
+  };
+  setText($('#kalshiUp'),quote('UP'));
+  setText($('#kalshiDown'),quote('DOWN'));
 
   const sec=Number.isFinite(endAt)?Math.max(0,Math.floor((endAt-now)/1000)):null;
   const remaining=sec===null?'—':String(Math.floor(sec/60)).padStart(2,'0')+':'+String(sec%60).padStart(2,'0');
@@ -3382,6 +3386,56 @@ document.addEventListener('visibilitychange',()=>{if(!document.hidden&&Date.now(
 
 </script></body></html>
 """
+
+class PanelQuotes:
+    """Solo para las tarjetas. Comparte una consulta pública entre sesiones."""
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.public = MarketData()
+        self.cached = None
+        self.busy = False
+        self.next_read = 0
+
+    def refresh(self, ticker, started):
+        try:
+            book = self.public.book(ticker, depth=1)
+            with self.lock:
+                self.cached = dict(book, at=started)
+        except Exception:
+            # La última lectura caduca aunque Kalshi deje de responder.
+            pass
+        finally:
+            with self.lock:
+                self.busy = False
+                self.next_read = max(self.next_read, self.public.retry_at)
+
+    def read(self, feed, state):
+        market = state.get('market') or {}
+        ticker = market.get('ticker')
+        if not ticker or not engine.get_seconds_remaining(market):
+            return None
+        stream = getattr(feed, 'stream', None)
+        live = stream.latest(ticker) if stream else None
+        now = time.monotonic()
+        with self.lock:
+            candidates = [b for b in (live, self.cached, state.get('book'))
+                          if b and b.get('ticker') == ticker and 0 <= now-b['at'] < 3]
+            if (not live or now-live['at'] >= 1) and not self.busy and now >= self.next_read:
+                self.busy = True
+                self.next_read = now + 0.9
+                threading.Thread(target=self.refresh, args=(ticker, now), daemon=True).start()
+        if not candidates:
+            return None
+        best = max(candidates, key=lambda b: b['at'])
+        result = {'ticker':ticker, 'expires':int((time.time()+3-(now-best['at']))*1000)}
+        for side in ('UP','DOWN'):
+            asks = best[side]['asks']
+            result[side] = round(asks[0][0], 2) if asks else None
+        return result
+
+
+_panel_quotes = PanelQuotes()
+
 
 class Controller:
     def __init__(self,bot):
@@ -3485,6 +3539,7 @@ class Controller:
         return reply
     def snapshot(self):
         result=self.bot.view()
+        result["panel_quotes"] = _panel_quotes.read(self.bot.feed, result)
         with self.bot.lock:
             result['has_trades']=bool(self.bot.db.execute('SELECT 1 FROM trades LIMIT 1').fetchone())
         result['portal_connection'] = getattr(self.connection_root, 'portal_account_locks', None) is not None
@@ -3701,7 +3756,7 @@ def streamlit_main(*, db_path=None, access_allowed=None, session_allowed=None):
     if not index.exists() or index.read_text(encoding='utf-8') != _TERMINAL_HTML:index.write_text(_TERMINAL_HTML,encoding='utf-8')
     terminal=components.declare_component('alpha_edge_terminal',path=str(directory))
 
-    @st.fragment(run_every=2)
+    @st.fragment(run_every=0.5)
     def live_terminal():
         if ((session_allowed is not None and not session_allowed())
                 or (access_allowed is not None and not access_allowed())):
