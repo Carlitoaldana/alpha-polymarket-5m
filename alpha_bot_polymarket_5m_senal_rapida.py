@@ -939,6 +939,111 @@ def round_price_chart(market, signal, previous):
     return {'ticker':ticker, 'start':start, 'end':end, 'source':source, 'points':sorted(points.items())}
 
 
+# Contexto de mercado compartido entre cuentas. Cada lector publica una tupla
+# inmutable. Ninguna consulta de red se ejecuta en el hilo que decide BTC.
+_PEERS = ("ETH", "SOL", "XRP")
+
+class _PeerFeed:
+    def __init__(self):
+        self.quotes = {}
+        self.workers = {}
+        self.lock = threading.Lock()
+        self.window = None
+        self.last_use = 0.
+
+    def activate(self, market):
+        end = datetime.fromisoformat(str(market["close_time"]).replace("Z","+00:00"))
+        if end.tzinfo is None:
+            return None
+        window = (end.timestamp()-900, end.timestamp())
+        if not window[0] <= time.time() < window[1]:
+            return None
+        if self.lock.acquire(False):
+            try:
+                self.last_use = time.monotonic()
+                self.window = window
+                for coin in _PEERS:
+                    if coin not in self.workers or not self.workers[coin].is_alive():
+                        worker = threading.Thread(target=self.poll,args=(coin,),
+                                                  name="context-"+coin,daemon=True)
+                        self.workers[coin] = worker
+                        worker.start()
+            finally:
+                self.lock.release()
+        return window
+
+    def poll(self, coin):
+        url = "https://api.exchange.coinbase.com/products/"+coin+"-USD/"
+        anchor = None
+        delay = 2
+        while time.monotonic()-self.last_use < 90:
+            window = self.window
+            start, end = window
+            if not start <= time.time() < end:
+                time.sleep(.5)
+                continue
+            try:
+                if anchor != window:
+                    # Al iniciar a media ronda, recuperar la primera vela exacta.
+                    params = {"granularity":60, "start":datetime.fromtimestamp(start,timezone.utc).isoformat(),
+                              "end":datetime.fromtimestamp(start+60,timezone.utc).isoformat()}
+                    rows = requests.get(url+"candles",params=params,timeout=3).json()
+                    opening = float(next(row[3] for row in rows if float(row[0])==start))
+                    if not math.isfinite(opening) or opening <= 0:
+                        raise ValueError("Apertura inválida")
+                    anchor = window
+                tick = requests.get(url+"ticker",params={"_":int(time.time())},timeout=3).json()
+                dt = datetime.fromisoformat(tick["time"].replace("Z","+00:00"))
+                value = float(tick["price"])
+                if dt.tzinfo is None or not math.isfinite(value) or value<=0:
+                    raise ValueError("Lectura inválida")
+                at = dt.timestamp()
+                now = time.time()
+                if window == self.window and start<=at<=now<end and now-at<=LIVE_PRICE_MAX_AGE:
+                    self.quotes[coin] = (window, at, opening, value)
+                delay = 2
+            except Exception:
+                # Una caída sólo afecta a esta moneda. La lectura anterior caduca.
+                delay = min(16, delay*2)
+            time.sleep(delay)
+
+    def apply(self, sig, window):
+        now = time.time()
+        if not window or not window[0]<=now<window[1]:
+            return
+        changes = {}
+        for coin in _PEERS:
+            quote = self.quotes.get(coin)
+            if not quote or quote[0]!=window:
+                continue
+            _, at, opening, value = quote
+            if window[0]<=at<=now and now-at<=LIVE_PRICE_MAX_AGE:
+                changes[coin] = 100*(value/opening-1)
+        side = sig.get("candidate")
+        direction = {"UP":1,"DOWN":-1}.get(side,0)
+        votes = [(x>0)-(x<0) for x in changes.values()]
+        agree = votes.count(direction) if direction else 0
+        against = votes.count(-direction) if direction else 0
+        # Máximo un punto de evidencia conjunta. Cada ausencia aporta cero.
+        # Puntaje descriptivo, sin modificar UT, órdenes ni porcentajes de mercado.
+        delta = sum(votes)/len(_PEERS) if direction else 0.
+        sig["peer_context"] = dict(changes_pct=changes, agree=agree, against=against,
+                                   available=len(votes), score_delta=delta, source="Coinbase USD")
+        sig["final_score"] = sig["technical_score"] + delta
+        if direction and votes:
+            sig["quality"] += f" · A favor {agree} / En contra {against}"
+
+def _start_peers(market):
+    try:
+        import sys
+        # El registro sobrevive a las recargas de Streamlit sin compartir cuentas.
+        registry = sys.modules.setdefault("_jc_kalshi_peers_v1",types.ModuleType("_jc_kalshi_peers_v1"))
+        feed = vars(registry).setdefault("feed",_PeerFeed())
+        return feed, feed.activate(market)
+    except Exception:
+        return None, None
+
+
 class MarketData:
     def __init__(self):
         self.candles = None
@@ -1005,6 +1110,7 @@ class MarketData:
         return m
 
     def signal(self, market):
+        peers, window = _start_peers(market)
         source = 'KALSHI LIVE'
         try:
             event = engine.get_event_ticker_from_market(market)
@@ -1026,6 +1132,11 @@ class MarketData:
         remaining = engine.get_seconds_remaining(market)
         sig = engine._execution_signal(self.candles,engine.get_target_from_market(market),remaining,price,source,
                                         market=market,ut_live_price=price)
+        if peers is not None:
+            try:
+                peers.apply(sig, window)
+            except Exception:
+                pass  # El contexto opcional nunca invalida una señal de BTC.
         return sig
 
     def book(self, ticker):
