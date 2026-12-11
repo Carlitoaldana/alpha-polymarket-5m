@@ -1278,7 +1278,7 @@ class Bot:
             return 'Entradas pausadas o posición en gestión.'
         if not signal or signal.get('data_valid') is not True:
             return 'Esperando datos válidos del mercado.'
-        if signal.get("candidate") != side or signal.get("ut_direction") != side:
+        if signal.get("candidate") not in (None, side) or signal.get("ut_direction") != side:
             return "Esperando señal vigente y UT a favor."
         # Se conservan los controles de datos, precio, liquidez, presupuesto y ronda.
         routes = None
@@ -1377,7 +1377,7 @@ class Bot:
                 if book is not None and p['ticker']==market['ticker']:
                     self._arm_take_profit(p,market,book)
                     self.manage(p,book,active,remaining)
-            buy_side=active if active == sig.get('candidate') == sig.get('ut_direction') else None
+            buy_side=active if active in ('UP','DOWN') and sig.get('ut_direction') == active and sig.get('candidate') in (None, active) else None
             if buy_side and not engine._round_opening_crosscheck(dict(state),buy_side,sig,market,utcnow()):
                 buy_side=None
             if book_message:
@@ -1399,7 +1399,7 @@ class Bot:
             if not self.positions() and self.close_requested:
                 self.close_requested=False
             if buy_side is None and not had_position and not book_message:
-                message=(f'{active} mantenida · sin nueva confirmación de entrada.' if active in ('UP','DOWN') else (state.get('opening_conflict') or 'Esperando señal vigente y UT a favor.'))
+                message=(f'{active} mantenida · esperando UT a favor o datos válidos.' if active in ('UP','DOWN') else (state.get('opening_conflict') or 'Esperando señal vigente y UT a favor.'))
             if not isinstance(self,ConnectedBot):
                 message=('Señal '+active+' confirmada.') if active in ('UP','DOWN') else message
             self.snapshot={'status':'ACTIVO' if self.running else 'PAUSADO','message':message,
@@ -1907,8 +1907,7 @@ class ConnectedBot(Bot):
         # Revalidar tras las consultas de saldo, posición y libro.
         latest = self.feed.signal(market)
         now = utcnow()
-        if (latest.get('candidate') != side or latest.get('ut_direction') != side
-                or not engine._direction_consistent(side,latest,side)
+        if (latest.get('candidate') not in (None, side) or latest.get('ut_direction') != side
                 or not engine._round_opening_crosscheck({},side,latest,market,now)
                 or engine.get_seconds_remaining(market)<=0
                 or time.monotonic()-fresh['at']>5):
@@ -1989,8 +1988,7 @@ class SimulationBot(ConnectedBot):
     def _execute_entry(self,market,book,side,quantity,price,fee,cost,signal,current_routes):
         fresh = self.feed.book(market['ticker'])
         latest = self.feed.signal(market)
-        if (latest.get('candidate') != side or latest.get('ut_direction') != side
-            or not engine._direction_consistent(side,latest,side)
+        if (latest.get('candidate') not in (None, side) or latest.get('ut_direction') != side
             or not engine._round_opening_crosscheck({},side,latest,market,utcnow())
             or engine.get_seconds_remaining(market)<=0 or time.monotonic()-fresh['at']>5):
             return 'Señal o libro cambiado.'
