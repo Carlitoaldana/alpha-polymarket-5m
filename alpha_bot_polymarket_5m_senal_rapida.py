@@ -37,13 +37,13 @@ from datetime import datetime, timezone
 from decimal import Decimal, ROUND_HALF_UP
 from zoneinfo import ZoneInfo
 NEW_ROUND_WAIT = 8
-NEW_ENTRY_LOCK = 75
+NEW_ENTRY_LOCK = 300
 SIGNAL_CONFIRM_READINGS = 1
 SIGNAL_CONFIRM_INTERVAL = 2.0
 SIGNAL_CONFIRM_MAX_GAP = 10.0
 LIVE_PRICE_MAX_AGE = 10.0
 _PRICE_OBSERVATIONS = threading.local()
-SIGNAL_ENGINE_REVISION = "btc_signal_v463_fast_ut"
+SIGNAL_ENGINE_REVISION = "btc_signal_hourly_ut15_closed_v2"
 
 def _valid_live_observation(price, observed_at, source):
     value = float(price)
@@ -290,9 +290,9 @@ def _entry_route_checks(sig, seconds_left):
         strength = float(impulse.get("up" if up else "down", 0))
         reliable = bool(impulse.get("reliable"))
         current = [
-            ("EMA de 1 minuto y precio actual a favor", sig.get("ema") == ("BULL" if up else "BEAR") and live_ema*sign>0),
+            ("EMA de 5 minutos y precio actual a favor", sig.get("ema") == ("BULL" if up else "BEAR") and live_ema*sign>0),
             ("RSI y momentum actuales a favor", (r1>=53 if up else r1<=47) and mom*sign>=.025),
-            ("MACD de 1 minuto y VWAP a favor", m1*sign>0 and vw*sign>=.03),
+            ("MACD de 5 minutos y VWAP a favor", m1*sign>0 and vw*sign>=.03),
             ("Impulso actual sin agotamiento detectado", not exhausted),
         ]
         early_three = d3 != other or (reliable and strength>=.75 and mom*sign>.04 and vol>=.9)
@@ -300,27 +300,27 @@ def _entry_route_checks(sig, seconds_left):
         routes = [
             ("IMPULSO ACTUAL", current),
             ("TENDENCIA ALINEADA", [
-                ("Tendencia de 3 minutos a favor", d3 == side),
+                ("Tendencia de 15 minutos a favor", d3 == side),
                 ("Fuerza de tendencia o RSI suficientes", adx >= 20 or (r3 >= 52 if up else r3 <= 48)),
                 ("VWAP y momentum actual respaldan la tendencia", (vw>-.15 if up else vw<.15) and mom*sign>=.012),
                 ("Sin agotamiento detectado", not exhausted),
             ]),
             ("TEMPRANA", [
-                ("MACD de 3 minutos a favor", m3*sign>0),
-                ("RSI de 1 minuto y VWAP a favor", rsi_vwap),
-                ("Momentum de 3 minutos a favor", mom*sign>.015),
-                ("Tendencia de 3 minutos compatible o superada por fuerza actual", early_three),
+                ("MACD de 15 minutos a favor", m3*sign>0),
+                ("RSI de 5 minutos y VWAP a favor", rsi_vwap),
+                ("Momentum de 15 minutos a favor", mom*sign>.015),
+                ("Tendencia de 15 minutos compatible o superada por fuerza actual", early_three),
                 ("Sin agotamiento detectado", not exhausted),
             ]),
             ("TEMPRANA ACELERADA", [
                 ("MACD y momentum a favor", m3*sign>0 and mom*sign>.015),
-                ("Tendencia de 3 minutos compatible", d3 != other),
+                ("Tendencia de 15 minutos compatible", d3 != other),
                 ("Impulso fuerte con volumen y ADX", reliable and strength>=.65 and adx>=20 and vol>=.8),
                 ("Sin agotamiento detectado", not exhausted),
             ]),
             ("GIRO TEMPRANO", [
                 ("MACD y momentum respaldan el giro", m3*sign>0 and mom*sign>.04),
-                ("RSI de 1 y 3 minutos respaldan el giro", (r1>=54 and r3>=50) if up else (r1<=46 and r3<=50)),
+                ("RSI de 1 y 15 minutos respaldan el giro", (r1>=54 and r3>=50) if up else (r1<=46 and r3<=50)),
                 ("VWAP y distancia suficientes", vw*sign>=.08 and abs(cushion)>=.30),
                 ("Impulso y volumen suficientes", reliable and strength>=.70 and vol>=.9),
                 ("Sin agotamiento detectado", not exhausted),
@@ -332,43 +332,43 @@ def _entry_route_checks(sig, seconds_left):
             ("Flujo agresor significativo a favor", flow_ok),
             ("RSI, MACD y precio actuales a favor", (r1>=50 if up else r1<=50) and m1*sign>0 and live_ema*sign>0),
             ("Momentum y VWAP a favor", mom*sign>=.012 and vw*sign>=-.04),
-            ("Tendencia de 3 minutos compatible o momentum reforzado", d3 != other or mom * sign >= .025),
+            ("Tendencia de 15 minutos compatible o momentum reforzado", d3 != other or mom * sign >= .025),
             ("Impulso fiable sin agotamiento", reliable and not exhausted),
         ]))
         target_ok = True
         if sig.get("distance") is not None and seconds_left is not None:
-            remaining = float(np.clip(seconds_left,0,900))
-            weight = .12+.88*(1-remaining/900)**1.6
+            remaining = float(np.clip(seconds_left,0,ROUND_SECONDS))
+            weight = .12+.88*(1-remaining/ROUND_SECONDS)**1.6
             tolerance = 1.8-1.4*weight
             if -sign*cushion>tolerance:
                 target_ok = (reliable and strength>=.75 and mom*sign>.04 and not exhausted
                              and (all(ok for _,ok in current) or d3 == side))
         # El UT cubre un solo indicador, incluso dentro de un requisito combinado.
         technical_indicators = {
-            "Tendencia de 3 minutos a favor": [("structure", "tendencia 3m", d3 == side)],
+            "Tendencia de 15 minutos a favor": [("structure", "tendencia 15m", d3 == side)],
             "Fuerza de tendencia o RSI suficientes": [
-                ("adx_or_rsi", "ADX o RSI 3m", adx >= 20 or (r3 >= 52 if up else r3 <= 48)),
+                ("adx_or_rsi", "ADX o RSI 15m", adx >= 20 or (r3 >= 52 if up else r3 <= 48)),
             ],
-            "MACD de 3 minutos a favor": [("macd", "MACD 3m", m3 * sign > 0)],
-            "Momentum de 3 minutos a favor": [("momentum", "momentum 3m", mom * sign > .015)],
-            "EMA de 1 minuto y precio actual a favor": [
-                ("trend", "EMA 1m", sig.get("ema") == ("BULL" if up else "BEAR")),
+            "MACD de 15 minutos a favor": [("macd", "MACD 15m", m3 * sign > 0)],
+            "Momentum de 15 minutos a favor": [("momentum", "momentum 15m", mom * sign > .015)],
+            "EMA de 5 minutos y precio actual a favor": [
+                ("trend", "EMA 5m", sig.get("ema") == ("BULL" if up else "BEAR")),
                 ("price_ema", "precio respecto a EMA9", live_ema * sign > 0),
             ],
             "RSI y momentum actuales a favor": [
-                ("oscillator", "RSI 1m", r1 >= 53 if up else r1 <= 47),
-                ("momentum", "momentum 3m", mom * sign >= .025),
+                ("oscillator", "RSI 5m", r1 >= 53 if up else r1 <= 47),
+                ("momentum", "momentum 15m", mom * sign >= .025),
             ],
-            "MACD de 1 minuto y VWAP a favor": [
-                ("macd", "MACD 1m", m1 * sign > 0),
+            "MACD de 5 minutos y VWAP a favor": [
+                ("macd", "MACD 5m", m1 * sign > 0),
                 ("vwap", "VWAP", vw * sign >= .03),
             ],
             "VWAP y momentum actual respaldan la tendencia": [
                 ("vwap", "VWAP", vw > -.15 if up else vw < .15),
-                ("momentum", "momentum 3m", mom * sign >= .012),
+                ("momentum", "momentum 15m", mom * sign >= .012),
             ],
-            "RSI de 1 minuto y VWAP a favor": [
-                ("oscillator", "RSI 1m", r1 >= 52 if up else r1 <= 48),
+            "RSI de 5 minutos y VWAP a favor": [
+                ("oscillator", "RSI 5m", r1 >= 52 if up else r1 <= 48),
                 ("vwap", "VWAP", vw * sign >= .05),
             ],
         }
@@ -432,41 +432,56 @@ def _chart_ut_markers(candles, atr_period=10, sensitivity=1.0):
             markers.append({"time": int(candle.time.timestamp()), "direction": "DOWN"})
     return markers
 
-def _round_ut_direction(df, live_price, market):
-    market = market or {}
-    opened = pd.to_datetime(market.get("open_time"), utc=True, errors="coerce")
-    closed = pd.to_datetime(market.get("close_time"), utc=True, errors="coerce")
-    if not market.get("open_time") and not pd.isna(closed):
-        opened = closed - pd.Timedelta(minutes=15)
+def _closed_native_candles(source, minutes):
     now = pd.Timestamp.now(tz="UTC")
-    if pd.isna(opened) or pd.isna(closed) or not opened <= now < closed:
-        return None
-    bucket = now.floor("min")
-    frame = (df.loc[df["time"] <= bucket, ["time", "close", "high", "low"]]
-             .sort_values("time").drop_duplicates("time").reset_index(drop=True))
-    if frame.empty:
-        return None
-    idx = frame.index[-1]
-    if live_price is not None and frame.at[idx, "time"] == bucket:
-        frame.at[idx, "close"] = live_price
-        frame.at[idx, "high"] = max(frame.at[idx, "high"], live_price)
-        frame.at[idx, "low"] = min(frame.at[idx, "low"], live_price)
-    markers = _chart_ut_markers(frame)
-    if not markers:
-        return None
-    marker = markers[-1]
-    # UT conserva su dirección hasta un cruce contrario, incluso entre rondas.
-    return marker["direction"]
+    boundary = now.floor(f"{minutes}min")
+    start = boundary - pd.Timedelta(minutes=minutes*200)
+    if source == "COINBASE":
+        rows = requests.get("https://api.exchange.coinbase.com/products/BTC-USD/candles",
+            params={"granularity":minutes*60,"start":start.isoformat(),"end":boundary.isoformat()},timeout=8).json()
+        frame = pd.DataFrame(rows,columns=["time","low","high","open","close","volume"])
+    elif source == "KRAKEN":
+        data = requests.get("https://api.kraken.com/0/public/OHLC",params={"pair":"XBTUSD","interval":minutes,"since":int(start.timestamp())},timeout=8).json()
+        if data.get("error"): raise ValueError(str(data["error"]))
+        rows = next(v for k,v in data["result"].items() if k != "last")
+        frame = pd.DataFrame(rows,columns=["time","open","high","low","close","vwap","volume","count"])
+    else: raise ValueError("Fuente desconocida")
+    frame["time"] = pd.to_datetime(pd.to_numeric(frame["time"]),unit="s",utc=True)
+    cols = ["open","high","low","close","volume"]
+    frame[cols] = frame[cols].apply(pd.to_numeric)
+    frame = frame[(frame.time >= start)&(frame.time < boundary)].sort_values("time").drop_duplicates("time").reset_index(drop=True)
+    if (len(frame)<100 or frame.time.iloc[-1] != boundary-pd.Timedelta(minutes=minutes)
+        or (frame.time.diff().dropna()!=pd.Timedelta(minutes=minutes)).any()
+        or (frame.time != frame.time.dt.floor(f"{minutes}min")).any()
+        or not np.isfinite(frame[cols].to_numpy()).all()
+        or (frame[cols[:4]]<=0).any().any() or (frame.volume<0).any()
+        or (frame.high<frame[["open","low","close"]].max(axis=1)).any()
+        or (frame.low>frame[["open","high","close"]].min(axis=1)).any()):
+        raise ValueError(f"Historial cerrado {minutes}m incompleto o inválido")
+    return frame
+
+_HOURLY_CANDLES = threading.local()
+def _hourly_frames(source):
+    result=[]
+    cache=getattr(_HOURLY_CANDLES,"cache",{})
+    for minutes in (5,15):
+        key=(source,minutes,pd.Timestamp.now(tz="UTC").floor(f"{minutes}min"))
+        if key not in cache:
+            cache={k:v for k,v in cache.items() if k[:2]!=key[:2]}
+            cache[key]=_closed_native_candles(source,minutes)
+        result.append(cache[key])
+    _HOURLY_CANDLES.cache=cache
+    return result
+
+def _round_ut_direction(df, live_price, market):
+    markers = _chart_ut_markers(df)
+    return markers[-1]["direction"] if markers else None
 
 def _signal_engine_without_trace(df, target, seconds_left, live_price=None, whale=None,
                                  ut_direction=None):
-    df = df.copy()
-    if live_price is not None and df.iloc[-1]["time"] == pd.Timestamp.now(tz="UTC").floor("min"):
-        idx = df.index[-1]
-        df.at[idx,"close"] = float(live_price)
-        df.at[idx,"high"] = max(float(df.at[idx,"high"]),float(live_price))
-        df.at[idx,"low"] = min(float(df.at[idx,"low"]),float(live_price))
-    one=add_indicators(df); three=_resample_indicators(df,3); five=_resample_indicators(df,5)
+    # Legacy field names retained for the UI; actual intervals are 5m/15m.
+    fast, slow = df
+    one=add_indicators(fast); three=_indicator_frame(slow); five=one
     l1,l3,l5=one.iloc[-1],three.iloc[-1],five.iloc[-1]
     candle_price=float(l1["close"]); price=float(live_price) if live_price is not None else candle_price
     def direction(row):
@@ -496,17 +511,14 @@ def _signal_engine_without_trace(df, target, seconds_left, live_price=None, whal
         "price_ema9_atr":(price-float(l1["ema9"]))/atr,
         "ema":"BULL" if l1["ema9"]>l1["ema21"] else "BEAR",
         "trend3":d3,"impulse_internal":impulse,"flow_context_internal":flow_context}
-    # UT + impulso inmediato: sin consenso de velas de 3/5 minutos.
-    previous = float(one.iloc[-2]["close"])
-    recent_atr = (price - previous) / atr
-    fast_macd = float(l1["macd_hist"])
+    # Closed 15m UT + 15m trend + closed 5m confirmation; no 1m entry signal.
     candidate = None
-    if ut_direction in ("UP", "DOWN") and distance is not None:
+    if ut_direction in ("UP", "DOWN") and distance is not None and seconds_left is not None:
         sign = 1 if ut_direction == "UP" else -1
-        if sign * recent_atr > 0.05 and (sign * fast_macd > 0 or sign * target_atr > 0.10):
-            # Evitar confirmar el lado contrario al objetivo si ya está lejos.
-            if sign * target_atr >= -0.35:
-                candidate = ut_direction
+        if (d3 == ut_direction and d5 == ut_direction and adx3 >= 20
+                and sign*(rsi1-50)>=2 and sign*mom3>0
+                and sign*target_atr >= -0.35 and seconds_left > 300):
+            candidate = ut_direction
     selected = None
     quality = "SEÑAL CONFIRMADA" if candidate else "SIN CONFIRMACIÓN"
     flow_support = {"used":quality=="FLUJO + IMPULSO", "direction":flow_side if flow_context["valid"] else None,
@@ -518,8 +530,8 @@ def _signal_engine_without_trace(df, target, seconds_left, live_price=None, whal
     di_evidence = .75 * np.sign(di_spread or 0.0)
     evidence = trend_evidence + macd_evidence + di_evidence + float(np.clip(target_atr, -2, 2))
     # Closing support adapts continuously; it is NOT a calibrated win probability.
-    if seconds_left is not None and 0 < seconds_left <= 180 and distance is not None:
-        weight = .35 + .35 * (180 - seconds_left) / 180
+    if seconds_left is not None and 0 < seconds_left <= 720 and distance is not None:
+        weight = .35 + .35 * (720 - seconds_left) / 720
         evidence = (1-weight)*evidence + weight*float(np.clip(target_atr, -2, 2))*3
     up_probability=float(np.clip(50+evidence*7,5,95)); down_probability=100-up_probability
     momentum="ALCISTA" if d3=="UP" else "BAJISTA" if d3=="DOWN" else "NEUTRAL"
@@ -597,7 +609,7 @@ def _round_opening_crosscheck(state, candidate, signal, market, now):
     end = pd.to_datetime(market.get("close_time"), utc=True, errors="coerce")
     opened = pd.to_datetime(market.get("open_time"), utc=True, errors="coerce")
     if not market.get("open_time") and not pd.isna(end):
-        opened = end - pd.Timedelta(minutes=15)
+        opened = end - pd.Timedelta(seconds=ROUND_SECONDS)
 
     if (signal.get("data_valid") is False or source not in ("COINBASE", "KRAKEN")
             or price is None or price <= 0 or distance is None or observed is None or pd.isna(opened) or pd.isna(end)
@@ -734,8 +746,9 @@ def _confirmation_without_trace(state, candidate, market, seconds_left, now, sig
 
 def _execution_signal(df, target, seconds_left, live_price, source, market=None, ut_live_price=None):
     """Señal oficial de ejecución: cerebro BTC Signal v4.6.1 (rutas técnicas y UT Bot)."""
-    ut_direction = _round_ut_direction(df, ut_live_price, market)
-    sig = _signal_engine_without_trace(df, target, seconds_left, live_price, whale=None,
+    frames = _hourly_frames(source)
+    ut_direction = _round_ut_direction(frames[1], None, market)
+    sig = _signal_engine_without_trace(frames, target, seconds_left, live_price, whale=None,
                                        ut_direction=ut_direction)
     sig.update(price_source=source, data_valid=True, engine_revision=SIGNAL_ENGINE_REVISION)
     sig["price_observed_at"] = (getattr(_PRICE_OBSERVATIONS, "values", {}).get(source)
@@ -805,7 +818,7 @@ def round_price_chart(market, signal, previous):
     if not ticker or pd.isna(close):
         return None
     end = close.timestamp()
-    start = end - 900
+    start = end - ROUND_SECONDS
     source = signal.get('price_source')
     same_series = previous and previous['ticker'] == ticker and previous.get('source') == source
     points = dict(previous['points']) if same_series else {}
@@ -825,7 +838,7 @@ def round_price_chart(market, signal, previous):
 
 GAMMA_URL = 'https://gamma-api.polymarket.com'
 BOOKS_URL = 'https://clob.polymarket.com/books'
-ROUND_SECONDS = 900
+ROUND_SECONDS = 3600
 BTC_TWAP_SOURCE = 'https://data.chain.link/streams/btc-usd-twap-60s-streams'
 FEE_STEP = Decimal('0.00001')
 SHARE_STEP = Decimal('0.01')
@@ -875,9 +888,9 @@ class MarketData:
             raise ValueError('Polymarket todavía no publicó el mercado de esta ronda.')
         start = datetime.fromisoformat((raw.get('eventStartTime') or event['startTime']).replace('Z', '+00:00'))
         end = datetime.fromisoformat((raw.get('endDate') or event['endDate']).replace('Z', '+00:00'))
-        if (ticker != f'btc-updown-15m-{int(start.timestamp())}'
+        if (ticker != f'btc-updown-1h-{int(start.timestamp())}'
                 or (end-start).total_seconds() != ROUND_SECONDS):
-            raise ValueError('Horario BTC de 15 minutos inválido.')
+            raise ValueError('Horario BTC de 60 minutos inválido.')
         outcomes = [str(side).upper() for side in market_list(raw['outcomes'])]
         tokens = dict(zip(outcomes, map(str, market_list(raw['clobTokenIds'])), strict=True))
         if set(tokens) != {'UP', 'DOWN'} or len(set(tokens.values())) != 2:
@@ -911,15 +924,15 @@ class MarketData:
 
     def current(self, observed_markets=None):
         start = int(time.time()) // ROUND_SECONDS * ROUND_SECONDS
-        ticker = f'btc-updown-15m-{start}'
+        ticker = f'btc-updown-1h-{start}'
         market = (observed_markets or {}).get(ticker) or self.market_details(ticker)
         if market['status'] != 'active' or not market['starts_at'] <= time.time() < market['ends_at']:
-            raise ValueError('Esperando que abra la ronda BTC de 15 minutos en Polymarket.')
+            raise ValueError('Esperando que abra la ronda BTC de 60 minutos en Polymarket.')
         if market['target'] is None and market['resolution_source'] == BTC_TWAP_SOURCE:
             # Adjacent TWAP rounds share one boundary: the confirmed close of the
             # previous event is the opening reference of the current event.
             try:
-                previous = self.market_details(f'btc-updown-15m-{start-ROUND_SECONDS}')
+                previous = self.market_details(f'btc-updown-1h-{start-ROUND_SECONDS}')
             except (OSError, ValueError, KeyError, TypeError):
                 return market
             close_price = previous['final_price']
@@ -931,16 +944,15 @@ class MarketData:
     def signal(self, market):
         if market['target'] is None:
             raise ValueError('Esperando el precio objetivo oficial de Polymarket.')
-        if self.candles is None or time.monotonic()-self.candle_at >= 5:
-            self.candles = engine._fetch_current_btc_candles()
-            self.candle_at = time.monotonic()
-        candle_source = self.candles.attrs['candle_source']
-        age = (utcnow()-self.candles.iloc[-1]['time'].to_pydatetime()).total_seconds()
-        if not -5 <= age <= 120:
-            raise ValueError('Velas BTC/USD atrasadas: esperando actualización.')
-        price = self.live_price(candle_source)['price']
-        return engine._execution_signal(self.candles, market['target'], engine.get_seconds_remaining(market),
-                                        price, candle_source, market=market, ut_live_price=price)
+        failures=[]
+        for source in ('COINBASE','KRAKEN'):
+            try:
+                _hourly_frames(source)
+                price=self.live_price(source)['price']
+                return engine._execution_signal(None,market['target'],engine.get_seconds_remaining(market),price,source,market=market)
+            except Exception as exc:
+                failures.append(source+': '+str(exc))
+        raise ValueError('Sin datos válidos de 5m/15m: '+' | '.join(failures))
 
     def live_price(self, source='COINBASE'):
         if source == 'KRAKEN':
@@ -1071,7 +1083,7 @@ class Bot:
         self.lock = threading.RLock()
         self.stop_event = threading.Event()
         self.feed = feed or MarketData()
-        self.db = sqlite3.connect(str(db_path or os.environ.get('POLYMARKET_PAPER_DB', ROOT/'data'/'polymarket_paper.sqlite3')), check_same_thread=False)
+        self.db = sqlite3.connect(str(db_path or os.environ.get('POLYMARKET_HOURLY_V2_PAPER_DB', ROOT/'data'/'polymarket_hourly_v2_paper.sqlite3')), check_same_thread=False)
         self.db.row_factory = sqlite3.Row
         self.db.execute('PRAGMA journal_mode=WAL')
         self.db.executescript('''
@@ -1208,7 +1220,7 @@ class Bot:
 
     def manage(self, position, book, signal, market):
         if (market['ticker'] != position['ticker'] or book['ticker'] != position['ticker']
-                or time.monotonic()-book['at'] >= 5 or not engine.get_seconds_remaining(market)):
+                or time.monotonic()-book['at'] >= 5 or (engine.get_seconds_remaining(market) or 0) <= 300):
             return
         fees = fee_parameters(book)
         if fees is None:
@@ -1244,7 +1256,7 @@ class Bot:
                 or signal.get('ut_direction') != side):
             return 'Esperando señal vigente.'
         if (book['ticker'] != market['ticker'] or time.monotonic()-book['at'] >= 5
-                or not engine.get_seconds_remaining(market)):
+                or (engine.get_seconds_remaining(market) or 0) <= 300):
             return 'Libro atrasado o ronda cerrada; esperando datos actuales.'
         fees = fee_parameters(book)
         if fees is None:
@@ -1777,7 +1789,7 @@ window.addEventListener('DOMContentLoaded',function(){var a=document.querySelect
 </div>
 <svg class="pulse-line" viewBox="0 0 160 22" aria-hidden="true" style="overflow:hidden"><defs><linearGradient id="jcSweepLight" x1="0" x2="1" y1="0" y2="0"><stop offset="0" stop-color="#52e8ae" stop-opacity="0"/><stop offset=".30" stop-color="#52e8ae" stop-opacity=".18"/><stop offset=".65" stop-color="#73efbd" stop-opacity=".95"/><stop offset=".82" stop-color="#91ffd0"/><stop offset="1" stop-color="#52e8ae" stop-opacity="0"/></linearGradient><mask id="jcFixedWave" maskUnits="userSpaceOnUse" x="0" y="0" width="160" height="22"><path d="M0 11 H15 L18 9 L20 12 L23 11 H27 L29 8 L31 15 L33 5 L35 14 L37 9 L40 11 H56 L58 8 L60 15 L62 5 L64 14 L66 9 L69 11 H85 L87 8 L89 15 L91 5 L93 14 L95 9 L98 11 H114 L116 8 L118 15 L120 5 L122 14 L124 9 L127 11 H143 L145 8 L147 15 L149 5 L151 14 L153 9 L156 11 H160" fill="none" stroke="white" stroke-width="1.15" stroke-linejoin="round" stroke-linecap="round"/></mask></defs><path d="M0 11 H15 L18 9 L20 12 L23 11 H27 L29 8 L31 15 L33 5 L35 14 L37 9 L40 11 H56 L58 8 L60 15 L62 5 L64 14 L66 9 L69 11 H85 L87 8 L89 15 L91 5 L93 14 L95 9 L98 11 H114 L116 8 L118 15 L120 5 L122 14 L124 9 L127 11 H143 L145 8 L147 15 L149 5 L151 14 L153 9 L156 11 H160" fill="none" stroke="#5ba69a" stroke-opacity=".22" stroke-width=".85"/><g mask="url(#jcFixedWave)"><rect x="-48" y="0" width="48" height="22" fill="url(#jcSweepLight)"><animate attributeName="x" values="-48;160;160" keyTimes="0;.78;1" dur="2.2s" repeatCount="indefinite"/></rect></g></svg><footer>
 <span class="gold" id="executionFooter">SIMULACIÓN</span>
-<br>BTC · Rondas de 15 minutos<br><span id="accountTypeLabel">Saldo ficticio · Polymarket</span><br>
+<br>BTC · Rondas de 60 minutos<br><span id="accountTypeLabel">Saldo ficticio · Polymarket</span><br>
 <span class="green"><span id="feedStatus">● Esperando datos</span></span>
 </footer>
 </aside>
@@ -1789,7 +1801,7 @@ window.addEventListener('DOMContentLoaded',function(){var a=document.querySelect
 </div>
 <div>
 <small>MERCADO</small>
-<strong>BTC · 15 MINUTOS</strong>
+<strong>BTC · 60 MINUTOS</strong>
 </div>
 <div>
 <small>SESIÓN</small>
@@ -1842,7 +1854,7 @@ window.addEventListener('DOMContentLoaded',function(){var a=document.querySelect
 </span>
 <span class="chip">PRIMERA SEÑAL<b id="firstSignal">—</b>
 </span>
-<span class="chip">RONDA<b id="roundClock">— / 15:00</b>
+<span class="chip">RONDA<b id="roundClock">— / 60:00</b>
 </span>
 </div>
 </article>
@@ -1914,7 +1926,7 @@ window.addEventListener('DOMContentLoaded',function(){var a=document.querySelect
 <h2>Plan de operación</h2>
 <div class="body">
 <div class="top-controls">
-<span>BTC · 15 minutos</span>
+<span>BTC · 60 minutos</span>
 <span class="gold"><span id="savedState">AJUSTES DEL SERVIDOR</span></span>
 </div>
 <div class="strength">
@@ -2460,7 +2472,7 @@ function tick(){
 
   const sec=Number.isFinite(endAt)?Math.max(0,Math.floor((endAt-now)/1000)):null;
   const remaining=sec===null?'—':String(Math.floor(sec/60)).padStart(2,'0')+':'+String(sec%60).padStart(2,'0');
-  setText($('#roundClock'),remaining+' / 15:00');
+  setText($('#roundClock'),remaining+' / 60:00');
   setText($('#chartRoundClock'),remaining);
   if(current?.updated&&now-Date.parse(current.updated)>15000){
     setText($('#marketLabel'),' · DATOS ATRASADOS');
@@ -2549,7 +2561,7 @@ class Controller:
 def _runtime_registry():
     # This module survives Streamlit script reruns and cache invalidation.
     import sys
-    candidate=types.ModuleType('_alpha_edge_polymarket_paper')
+    candidate=types.ModuleType('_alpha_edge_polymarket_hourly_paper')
     candidate.lock=threading.RLock()
     candidate.bots={}
     return sys.modules.setdefault(candidate.__name__,candidate)
@@ -2557,10 +2569,10 @@ def _runtime_registry():
 
 def _shared_runtime_bot(db_path=None):
     if db_path is None:
-        db = Path(os.environ.get('POLYMARKET_PAPER_DB', ROOT/'data'/'polymarket_paper.sqlite3')).resolve()
+        db = Path(os.environ.get('POLYMARKET_HOURLY_V2_PAPER_DB', ROOT/'data'/'polymarket_hourly_v2_paper.sqlite3')).resolve()
     else:
         source = Path(db_path).resolve()
-        db = source.with_name(source.stem+'.polymarket-paper.sqlite3')
+        db = source.with_name(source.stem+'.polymarket-hourly-v2-paper.sqlite3')
     key=str(db)
     registry=_runtime_registry()
     with registry.lock:
