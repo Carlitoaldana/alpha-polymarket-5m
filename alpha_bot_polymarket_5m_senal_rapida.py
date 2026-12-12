@@ -1,9 +1,12 @@
 from __future__ import annotations
+import csv
+import hashlib
+import io
 import types
 import json
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
-from urllib.parse import urlencode
+from urllib.parse import quote, urlencode, urlsplit
 
 class Response:
     def __init__(self, data):
@@ -30,8 +33,9 @@ import os
 import sqlite3
 import time
 from pathlib import Path
-from urllib.parse import quote
 from datetime import datetime, timezone
+from decimal import Decimal, ROUND_HALF_UP
+from zoneinfo import ZoneInfo
 NEW_ROUND_WAIT = 8
 NEW_ENTRY_LOCK = 75
 SIGNAL_CONFIRM_READINGS = 1
@@ -179,50 +183,6 @@ def _fetch_current_btc_candles():
             failures.append(source + ": " + str(error))
     raise ValueError("No hay historial BTC/USD completo y actual. " + " | ".join(failures))
 
-def get_event_ticker_from_market(market):
-    if not market:
-        return None
-    event_ticker = market.get("event_ticker")
-    if event_ticker:
-        return str(event_ticker)
-    ticker = market.get("ticker")
-    if not ticker:
-        return None
-    parts = str(ticker).split("-")
-    return "-".join(parts[:-1]) if len(parts) >= 2 else None
-
-def extract_kalshi_btc_price(data):
-    if not isinstance(data, dict):
-        return None
-
-    live_data = data.get("live_data", data)
-    details = live_data.get("details", {}) if isinstance(live_data, dict) else {}
-    # Prefiere la observación fechada más reciente a un cierre anterior.
-    timed_points = []
-    points = details.get("timeseries", []) if isinstance(details, dict) else []
-    for index, point in enumerate(points if isinstance(points, list) else []):
-        if not isinstance(point, dict):
-            continue
-        try:
-            stamp, value = float(point["t"]), float(point["v"])
-        except (KeyError, TypeError, ValueError):
-            continue
-        if np.isfinite(stamp) and stamp > 0 and np.isfinite(value) and 10000 < value < 1000000:
-            # La serie puede devolver epoch en segundos o milisegundos.
-            stamp = stamp / 1000 if stamp > 100_000_000_000 else stamp
-            timed_points.append((stamp, index, value))
-    if timed_points:
-        stamp, _, value = max(timed_points)
-        try:
-            price = _valid_live_observation(value, pd.to_datetime(stamp, unit="s", utc=True), "KALSHI LIVE")
-            _PRICE_OBSERVATIONS.kalshi_points = [(t, p) for t, _, p in timed_points if stamp - 90 <= t <= stamp]
-            _PRICE_OBSERVATIONS.chart_points = [(t, p) for t, _, p in timed_points if stamp - 900 <= t <= stamp]
-            return price
-        except (ValueError, TypeError, OverflowError):
-            return None
-    # Un precio sin fecha verificable no se anuncia como live.
-    return None
-
 def _indicator_frame(df):
     x = df.copy().sort_values("time").reset_index(drop=True)
     close, high, low = x["close"], x["high"], x["low"]
@@ -259,19 +219,7 @@ def add_indicators(df):
     return x
 
 def get_target_from_market(market):
-    if not market:
-        return None
-
-    for key in ("floor_strike", "cap_strike"):
-        value = market.get(key)
-        if value not in [None, ""]:
-            try:
-                number = float(value)
-                if number > 1000:
-                    return number
-            except Exception:
-                pass
-    return None
+    return market.get('target') if market else None
 
 def get_seconds_remaining(market):
     if not market or not market.get("close_time"):
@@ -286,44 +234,6 @@ def get_seconds_remaining(market):
         return max(0, seconds)
     except Exception:
         return None
-
-def numeric_kalshi_price(dollar_value, cent_value):
-    if dollar_value not in [None, ""]:
-        try:
-            return float(dollar_value)
-        except Exception:
-            pass
-    if cent_value not in [None, ""]:
-        try:
-            return float(cent_value) / 100
-        except Exception:
-            pass
-    return None
-
-def get_yes_ask(market):
-    if not market:
-        return None
-    return numeric_kalshi_price(
-        market.get("yes_ask_dollars"), market.get("yes_ask")
-    )
-
-def get_no_ask(market):
-    if not market:
-        return None
-
-    direct = numeric_kalshi_price(
-        market.get("no_ask_dollars"), market.get("no_ask")
-    )
-    if direct is not None:
-        return direct
-
-    yes_bid = numeric_kalshi_price(
-        market.get("yes_bid_dollars"), market.get("yes_bid")
-    )
-    if yes_bid is not None:
-        return max(0.0, min(1.0, 1.0 - yes_bid))
-    return None
-
 
 # =========================================================
 # CEREBRO DE SEÑALES — portado de BTC Signal v4.6.1 (app_137)
@@ -689,7 +599,7 @@ def _round_opening_crosscheck(state, candidate, signal, market, now):
     if not market.get("open_time") and not pd.isna(end):
         opened = end - pd.Timedelta(minutes=15)
 
-    if (signal.get("data_valid") is False or source not in ("COINBASE", "KALSHI LIVE")
+    if (signal.get("data_valid") is False or source not in ("COINBASE", "KRAKEN")
             or price is None or price <= 0 or distance is None or observed is None or pd.isna(opened) or pd.isna(end)
             or not opened.timestamp() <= observed < end.timestamp()
             or not 0 <= now.timestamp() - observed <= SIGNAL_CONFIRM_MAX_GAP):
@@ -701,7 +611,7 @@ def _round_opening_crosscheck(state, candidate, signal, market, now):
         return None
     return candidate
 
-def _confirmation_without_trace(state, candidate, market, seconds_left, now, signal=None):
+def _confirmation_without_trace(state, candidate, market, seconds_left, now, signal=None, book=None):
     """One confirmation path for foreground and background. Neutral readings
     cancel pending candidates, never erase a confirmed active direction.
     """
@@ -747,7 +657,7 @@ def _confirmation_without_trace(state, candidate, market, seconds_left, now, sig
         state["pending_last_at"] = None
         return
     source = signal.get("price_source") if signal else None
-    if source in ("KALSHI LIVE", "COINBASE", "COINBASE CANDLE"):
+    if source in ("COINBASE", "KRAKEN"):
         if state.get("pending_count", 0) and state.get("pending_price_source") != source:
             # Tres lecturas deben pertenecer a una misma referencia de precio.
             state["pending_direction"] = None
@@ -815,8 +725,8 @@ def _confirmation_without_trace(state, candidate, market, seconds_left, now, sig
         state["first_direction"] = candidate
         state["first_signal_time"] = now
         state["first_signal_seconds"] = seconds_left
-        state["first_signal_price"] = (get_yes_ask(market) if candidate == "UP"
-                                       else get_no_ask(market))
+        asks = (book or {}).get(candidate, {}).get("asks", [])
+        state["first_signal_price"] = asks[0][0]/100 if asks else None
     state["pending_direction"] = None
     state["pending_count"] = 0
     state["pending_since"] = None
@@ -833,33 +743,13 @@ def _execution_signal(df, target, seconds_left, live_price, source, market=None,
     return sig
 
 
-engine=types.SimpleNamespace(**{n:globals()[n] for n in ['_confirmation_without_trace', '_entry_route_checks', '_execution_signal', '_fetch_btc_candle_source', '_fetch_current_btc_candles', '_indicator_frame', '_internal_impulse_context', '_plan_number', '_resample_indicators', '_reset_withdrawal', '_round_opening_crosscheck', '_signal_engine_without_trace', '_round_ut_direction', '_chart_ut_markers', '_direction_consistent', '_direction_evidence', '_valid_live_observation', '_validate_btc_candle_frame', 'add_indicators', 'extract_kalshi_btc_price', 'get_event_ticker_from_market', 'get_no_ask', 'get_seconds_remaining', 'get_target_from_market', 'get_yes_ask', 'new_round_state', 'numeric_kalshi_price']})
-import csv
-import hashlib
-import hmac
-import io
-import json
-import math
-import os
-from pathlib import Path
-import secrets
-import sqlite3
-import threading
-import time
-from contextlib import contextmanager
-from datetime import datetime, timezone
-from decimal import Decimal
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlsplit, quote
-from zoneinfo import ZoneInfo
-
+engine=types.SimpleNamespace(**{n:globals()[n] for n in ['_confirmation_without_trace', '_entry_route_checks', '_execution_signal', '_fetch_btc_candle_source', '_fetch_current_btc_candles', '_indicator_frame', '_internal_impulse_context', '_plan_number', '_resample_indicators', '_reset_withdrawal', '_round_opening_crosscheck', '_signal_engine_without_trace', '_round_ut_direction', '_chart_ut_markers', '_direction_consistent', '_direction_evidence', '_valid_live_observation', '_validate_btc_candle_frame', 'add_indicators', 'get_seconds_remaining', 'get_target_from_market', 'new_round_state']})
 ROOT = Path(__file__).resolve().parent
-API = 'https://external-api.kalshi.com/trade-api/v2'
 DEFAULTS = dict(contracts=1, max_entry_cents=60,
                 take_profit_pct=90, stop_loss_pct=10,
                 max_entries_round=1, daily_goal_dollars=50,
-                max_trade_dollars=10, starting_balance=50,
-                fee_cents_per_contract=2, close_on_reverse=True, risk_pct=10,
+                max_trade_dollars=10, starting_balance=100,
+                close_on_reverse=True, risk_pct=10,
                 martingale_enabled=False, martingale_levels=4, martingale_initial=0.50)
 MARTINGALE_SETTINGS = ('martingale_enabled', 'martingale_levels', 'martingale_initial')
 
@@ -893,7 +783,7 @@ def valid_settings(raw):
               'max_entries_round':(1,100),
               'daily_goal_dollars':(0,100000),
               'max_trade_dollars':(1,100000), 'starting_balance':(1,1000000),
-              'fee_cents_per_contract':(0,20), 'risk_pct':(1,100),
+              'risk_pct':(1,100),
               'martingale_levels':(1,12), 'martingale_initial':(0.01,100000)}
     out = {}
     for key, (low, high) in bounds.items():
@@ -919,12 +809,6 @@ def round_price_chart(market, signal, previous):
     source = signal.get('price_source')
     same_series = previous and previous['ticker'] == ticker and previous.get('source') == source
     points = dict(previous['points']) if same_series else {}
-    if source == 'KALSHI LIVE':
-        points.update((t, p) for t, p in getattr(_PRICE_OBSERVATIONS, 'chart_points', ())
-                      if start <= t < end)
-    # Cada lectura válida deja su punto, sin depender de la serie propia de Kalshi:
-    # al empezar una ronda esa serie puede tardar en traer datos y la gráfica
-    # quedaba vacía aunque el bot ya tuviera precio.
     price = _plan_number(signal.get('price'))
     if price is not None and price > 0:
         observed = signal.get('price_observed_at')
@@ -938,187 +822,213 @@ def round_price_chart(market, signal, previous):
     return {'ticker':ticker, 'start':start, 'end':end, 'source':source, 'points':sorted(points.items())}
 
 
+GAMMA_URL = 'https://gamma-api.polymarket.com'
+BOOKS_URL = 'https://clob.polymarket.com/books'
+ROUND_SECONDS = 900
+FEE_STEP = Decimal('0.00001')
+SHARE_STEP = Decimal('0.01')
+
+
+def market_list(value):
+    return json.loads(value) if isinstance(value, str) else value
+
+
 class MarketData:
     def __init__(self):
         self.candles = None
         self.candle_at = 0
-        self.market = None
-        self.retry_at = 0
+        self.markets = {}
+        self.retry_at = {}
 
-    def get(self, path, params=None):
-        if time.monotonic() < self.retry_at:
-            raise KalshiAPIError(429)
+    def public(self, url, body=None):
+        host = urlsplit(url).netloc
+        if time.monotonic() < self.retry_at.get(host, 0):
+            raise ValueError('Polymarket limita las consultas. Reintentando en unos segundos.')
+        headers = {'User-Agent': 'AlphaEdge/1.0', 'Cache-Control': 'no-cache'}
+        if body is not None:
+            headers['Content-Type'] = 'application/json'
+        request = Request(url, headers=headers, data=body)
         try:
-            result = requests.get(API+path, params=params, timeout=7).json()
+            with urlopen(request, timeout=5) as response:
+                return json.load(response)
         except HTTPError as exc:
             if exc.code == 429:
-                self.retry_at = time.monotonic() + 15
-                raise KalshiAPIError(429) from None
-            raise
-        if not isinstance(result, dict):
-            raise ValueError('Respuesta Kalshi incompleta.')
-        return result
+                self.retry_at[host] = time.monotonic() + 10
+            raise ValueError(f'Polymarket respondió HTTP {exc.code}.') from exc
 
     def market_details(self, ticker):
-        return self.get('/markets/'+quote(ticker,safe=''))['market']
+        now = utcnow()
+        cached = self.markets.get(ticker)
+        if cached:
+            observed, market = cached
+            if (market['status'] == 'finalized'
+                    or (market['status'] == 'active' and market['target'] is not None
+                        and now.timestamp() < market['ends_at'] and time.monotonic()-observed < 8)):
+                return market
+        event = self.public(GAMMA_URL+'/events/slug/'+quote(ticker, safe=''))
+        if not isinstance(event, dict) or event.get('slug') != ticker:
+            raise ValueError('Ronda de Polymarket inválida.')
+        raw = next((m for m in event['markets'] if m.get('slug') == ticker), None)
+        if raw is None:
+            raise ValueError('Polymarket todavía no publicó el mercado de esta ronda.')
+        start = datetime.fromisoformat((raw.get('eventStartTime') or event['startTime']).replace('Z', '+00:00'))
+        end = datetime.fromisoformat((raw.get('endDate') or event['endDate']).replace('Z', '+00:00'))
+        if (ticker != f'btc-updown-15m-{int(start.timestamp())}'
+                or (end-start).total_seconds() != ROUND_SECONDS):
+            raise ValueError('Horario BTC de 15 minutos inválido.')
+        outcomes = [str(side).upper() for side in market_list(raw['outcomes'])]
+        tokens = dict(zip(outcomes, map(str, market_list(raw['clobTokenIds'])), strict=True))
+        if set(tokens) != {'UP', 'DOWN'} or len(set(tokens.values())) != 2:
+            raise ValueError('Faltan los contratos UP y DOWN de la ronda.')
+        result = None
+        closed = raw.get('closed') is True
+        resolved = raw.get('resolutionStatus') == 'resolved' or raw.get('umaResolutionStatus') == 'resolved'
+        if closed and resolved and now >= end:
+            prices = [_plan_number(p) for p in market_list(raw['outcomePrices'])]
+            if len(prices) == 2 and sorted(p for p in prices if p is not None) == [0, 1]:
+                result = outcomes[prices.index(1)]
+        active = (not closed and raw.get('acceptingOrders') is True
+                  and raw.get('active') is True and start <= now < end)
+        fees = raw.get('feeSchedule') or {}
+        rate = _plan_number(fees.get('rate')) if raw.get('feesEnabled') else 0
+        exponent = _plan_number(fees.get('exponent')) if rate else 1
+        target = _plan_number((event.get('eventMetadata') or {}).get('priceToBeat'))
+        market = dict(ticker=ticker, open_time=start.isoformat(), close_time=end.isoformat(),
+                      starts_at=start.timestamp(), ends_at=end.timestamp(), tokens=tokens,
+                      condition_id=raw['conditionId'], target=target if target and target > 0 else None,
+                      fee_rate=rate, fee_exponent=exponent, result=result,
+                      status='finalized' if result else 'active' if active else 'closed')
+        if len(self.markets) >= 16 and ticker not in self.markets:
+            self.markets.pop(next(iter(self.markets)))
+        self.markets[ticker] = (time.monotonic(), market)
+        return market
 
     def current(self, observed_markets=None):
-        now = utcnow()
-        def eligible(m):
-            try:
-                end = datetime.fromisoformat(m['close_time'].replace('Z','+00:00'))
-                start = datetime.fromisoformat(m['open_time'].replace('Z','+00:00'))
-                return (str(m['ticker']).startswith('KXBTC15M-') and
-                        m.get('status') in ('active','open') and start <= now < end and
-                        0 < (end-now).total_seconds() <= 900)
-            except (KeyError,ValueError,TypeError):
-                return False
-        if self.market and eligible(self.market):
-            # Sin cuenta (solo señales) no hacen falta cotizaciones al segundo: se
-            # reutiliza la ronda ya verificada y, si Kalshi limita o falla, la lectura
-            # no se detiene. Con cuenta real siempre se exige la cotización fresca.
-            solo_senales = not isinstance(self, AccountMarketData)
-            if solo_senales and time.monotonic()-getattr(self,'market_at',0) < 10:
-                return self.market
-            try:
-                ticker = self.market['ticker']
-                m = (observed_markets or {}).get(ticker)
-                if m is None:
-                    m = self.market_details(ticker)
-            except Exception:
-                if solo_senales:
-                    return self.market
-                raise
-        else:
-            data = self.get('/markets', {'series_ticker':'KXBTC15M','limit':100,
-                       'min_close_ts':int(now.timestamp()),'max_close_ts':int(now.timestamp())+901})
-            options = sorted([x for x in data.get('markets',[]) if eligible(x)], key=lambda x:x['close_time'])
-            if not options:
-                raise ValueError('No hay ronda BTC 15 min abierta y verificable.')
-            m = self.market_details(options[0]['ticker'])
-        if not eligible(m) or engine.get_target_from_market(m) is None:
-            self.market = None
-            raise ValueError('Ronda sin horario o target verificable; esperando.')
-        self.market = m
-        self.market_at = time.monotonic()
-        return m
+        start = int(time.time()) // ROUND_SECONDS * ROUND_SECONDS
+        ticker = f'btc-updown-15m-{start}'
+        market = (observed_markets or {}).get(ticker) or self.market_details(ticker)
+        if market['status'] != 'active' or not market['starts_at'] <= time.time() < market['ends_at']:
+            raise ValueError('Esperando que abra la ronda BTC de 15 minutos en Polymarket.')
+        return market
 
     def signal(self, market):
-        source = 'KALSHI LIVE'
-        try:
-            event = engine.get_event_ticker_from_market(market)
-            live = self.get('/live_data/events/'+quote(event,safe=''), {'range':'15min'})
-            price = engine.extract_kalshi_btc_price(live)
-            if price is None:
-                raise ValueError('Sin precio fechado.')
-        except Exception:
-            source = 'COINBASE'
-            tick = requests.get('https://api.exchange.coinbase.com/products/BTC-USD/ticker',
-                                params={'_':int(time.time())}, timeout=6).json()
-            price = engine._valid_live_observation(tick.get('price'),tick.get('time'),'COINBASE')
+        if market['target'] is None:
+            raise ValueError('Esperando el precio objetivo oficial de Polymarket.')
         if self.candles is None or time.monotonic()-self.candle_at >= 5:
             self.candles = engine._fetch_current_btc_candles()
             self.candle_at = time.monotonic()
+        candle_source = self.candles.attrs['candle_source']
+        if candle_source == 'KRAKEN':
+            tick = requests.get('https://api.kraken.com/0/public/Trades',
+                                params={'pair':'XBTUSD', 'count':1}, timeout=5).json()
+            items = next(value for key, value in tick['result'].items() if key != 'last')
+            trade = items[-1]
+            price = engine._valid_live_observation(trade[0], pd.to_datetime(trade[2], unit='s', utc=True), 'KRAKEN')
+        else:
+            tick = requests.get('https://api.exchange.coinbase.com/products/BTC-USD/ticker',
+                                params={'_':int(time.time())}, timeout=5).json()
+            price = engine._valid_live_observation(tick['price'], tick['time'], 'COINBASE')
         age = (utcnow()-self.candles.iloc[-1]['time'].to_pydatetime()).total_seconds()
         if not -5 <= age <= 120:
-            raise ValueError('Velas atrasadas: esperando actualización.')
-        remaining = engine.get_seconds_remaining(market)
-        sig = engine._execution_signal(self.candles,engine.get_target_from_market(market),remaining,price,source,
-                                        market=market,ut_live_price=price)
-        return sig
+            raise ValueError('Velas BTC/USD atrasadas: esperando actualización.')
+        return engine._execution_signal(self.candles, market['target'], engine.get_seconds_remaining(market),
+                                        price, candle_source, market=market, ut_live_price=price)
 
-    def book(self, ticker, depth=0):
-        data = self.get('/markets/'+quote(ticker,safe='')+'/orderbook',{'depth':depth})
-        if 'orderbook_fp' in data:
-            b = data['orderbook_fp']
-            yes = self._levels(b.get('yes_dollars'), dollar=True)
-            no = self._levels(b.get('no_dollars'), dollar=True)
-        elif 'orderbook' in data:
-            b = data['orderbook']
-            yes = self._levels(b.get('yes'), dollar=False)
-            no = self._levels(b.get('no'), dollar=False)
-        else:
-            raise ValueError('Libro de órdenes no reconocido.')
-        return self.format_book(ticker, yes, no, time.monotonic())
+    def book(self, ticker):
+        market = self.market_details(ticker)
+        if market['status'] != 'active' or time.time() >= market['ends_at']:
+            raise ValueError('La ronda ya no acepta operaciones.')
+        body = json.dumps([{'token_id': token} for token in market['tokens'].values()]).encode()
+        response = self.public(BOOKS_URL, body)
+        if not isinstance(response, list):
+            raise ValueError('Polymarket no devolvió los dos libros.')
+        by_token = {str(row['asset_id']):row for row in response if row.get('market') == market['condition_id']}
+        now = time.time()
+        ages = []
+        book = {'ticker':ticker, 'fee_rate':market['fee_rate'], 'fee_exponent':market['fee_exponent']}
+        for side, token in market['tokens'].items():
+            if token not in by_token:
+                raise ValueError(f'Falta el libro {side} de esta ronda.')
+            row = by_token[token]
+            age = now - float(row['timestamp'])/1000
+            if not -2 <= age < 5:
+                raise ValueError('Libro de Polymarket atrasado; esperando una cotización reciente.')
+            ages.append(max(0, age))
+            book[side] = {kind:self.levels(row[kind], reverse=kind=='bids') for kind in ('bids', 'asks')}
+        book['at'] = time.monotonic()-max(ages)
+        return book
 
     @staticmethod
-    def format_book(ticker, yes, no, observed_at):
-        return {'UP':{'bids':yes,'asks':sorted([(100-p,q) for p,q in no])},
-                'DOWN':{'bids':no,'asks':sorted([(100-p,q) for p,q in yes])},
-                'at':observed_at, 'ticker':ticker}
+    def levels(rows, reverse):
+        levels = []
+        for row in rows:
+            price = _plan_number(row['price'])
+            size = _plan_number(row['size'])
+            if price is None or not 0 < price < 1 or size is None or size < 0:
+                raise ValueError('Precio o cantidad inválida en el libro de Polymarket.')
+            if size:
+                levels.append((float(Decimal(row['price'])*100), size))
+        return sorted(levels, reverse=reverse)
 
-    @staticmethod
-    def _levels(levels, dollar):
-        if levels is None:
-            return []
-        out = []
-        for price, qty in levels:
-            p = float(Decimal(str(price))*(100 if dollar else 1))
-            q = float(qty)
-            if not math.isfinite(p) or not math.isfinite(q) or not 0 <= p <= 100 or q < 0:
-                raise ValueError('Profundidad inválida.')
-            if q:
-                out.append((p,q))
-        return sorted(out, reverse=True)
 
-def fill_book(levels, quantity, limit=None):
-    left = quantity
-    total = 0.0
-    for price, size in levels:
-        if limit is not None and price > limit:
-            continue
-        take = min(left,size)
-        total += take*price
-        left -= take
-        if left <= 1e-9:
-            return total/quantity
+def simulated_fee(price, rate, exponent):
+    return rate * (price*(1-price)) ** exponent
+
+
+def fill_book(levels, quantity, rate, exponent, minimum=0):
+    remaining = Decimal(str(quantity))
+    value = fees = Decimal(0)
+    for cents, available in levels:
+        if cents < minimum:
+            break
+        price = Decimal(str(cents))/100
+        take = min(remaining, Decimal(str(available)))
+        value += take*price
+        fees += take*simulated_fee(price, rate, exponent)
+        remaining -= take
+        if not remaining:
+            return float(value*100/Decimal(str(quantity))), float(fees.quantize(FEE_STEP, rounding=ROUND_HALF_UP))
     return None
 
-def size_for_budget(levels, dollars, fee_cents, limit):
-    """Calcula contratos disponibles dentro del límite y presupuesto.
-    Devuelve la cantidad parcial realmente disponible; nunca exige agotar el presupuesto.
-    fee_cents se conserva para compatibilidad con el modo de simulación.
-    """
-    remaining = Decimal(str(dollars)) * 100
-    fee = Decimal(str(fee_cents))
-    quantity = 0
-    value = Decimal('0')
-    for raw_price, raw_size in sorted(levels):
-        price = Decimal(str(raw_price))
-        if price > Decimal(str(limit)):
-            continue
-        unit = price + fee
-        if unit <= 0:
-            continue
-        available = int(Decimal(str(raw_size)))
-        if available <= 0:
-            continue
-        affordable = int(remaining // unit)
-        if affordable <= 0:
+
+def size_for_budget(levels, dollars, rate, exponent, limit):
+    remaining = Decimal(str(dollars))
+    quantity = value = fees = Decimal(0)
+    for cents, available in levels:
+        if cents > limit:
             break
-        take = min(available, affordable)
+        price = Decimal(str(cents))/100
+        fee = simulated_fee(price, rate, exponent)
+        unit = price+fee
+        take = min(remaining//(unit*SHARE_STEP), Decimal(str(available))//SHARE_STEP)*SHARE_STEP
         quantity += take
-        value += price * take
-        remaining -= unit * take
-        if take < available:
-            break
-    if quantity <= 0:
+        value += price*take
+        fees += fee*take
+        remaining -= unit*take
+    if quantity:
+        return float(quantity), float(value*100/quantity), float(fees.quantize(FEE_STEP, rounding=ROUND_HALF_UP))
+
+
+def fee_parameters(book):
+    rate, exponent = book.get('fee_rate'), book.get('fee_exponent')
+    if rate is None or exponent is None or rate < 0 or exponent < 0:
         return None
-    return quantity, float(value / quantity)
+    return Decimal(str(rate)), Decimal(str(exponent))
+
 
 class Bot:
     def __init__(self, db_path=None, feed=None):
         self.lock = threading.RLock()
         self.stop_event = threading.Event()
         self.feed = feed or MarketData()
-        self.db = sqlite3.connect(str(db_path or os.environ.get('ALPHA_DB',ROOT/'data'/'alpha.sqlite3')), check_same_thread=False)
+        self.db = sqlite3.connect(str(db_path or os.environ.get('POLYMARKET_PAPER_DB', ROOT/'data'/'polymarket_paper.sqlite3')), check_same_thread=False)
         self.db.row_factory = sqlite3.Row
         self.db.execute('PRAGMA journal_mode=WAL')
         self.db.executescript('''
             CREATE TABLE IF NOT EXISTS kv(key TEXT PRIMARY KEY,value TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS rounds(ticker TEXT PRIMARY KEY,state TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS trades(
-              id INTEGER PRIMARY KEY, ticker TEXT NOT NULL, side TEXT NOT NULL, quantity INTEGER NOT NULL,
+              id INTEGER PRIMARY KEY, ticker TEXT NOT NULL, side TEXT NOT NULL, quantity REAL NOT NULL,
               entry REAL NOT NULL, entry_fee REAL NOT NULL, opened TEXT NOT NULL,
               exit REAL, exit_fee REAL, closed TEXT, reason TEXT, pnl REAL,
               tp INTEGER, sl INTEGER, exit_seconds INTEGER, reverse INTEGER);
@@ -1128,8 +1038,6 @@ class Bot:
         for column in ('tp_pct','sl_pct','entry_evidence'):
             if column not in columns:
                 self.db.execute('ALTER TABLE trades ADD COLUMN '+column+(' TEXT' if column=='entry_evidence' else ' REAL'))
-        if 'tp_triggered' not in columns:
-            self.db.execute('ALTER TABLE trades ADD COLUMN tp_triggered INTEGER NOT NULL DEFAULT 0')
         saved=self.kv('settings') or {}
         self.settings={key:saved.get(key,value) for key,value in DEFAULTS.items()}
         self.put('settings',self.settings)
@@ -1137,7 +1045,7 @@ class Bot:
         self.running = False
         self.pause_reason = "El bot se inició con las entradas pausadas."
         self.close_requested = False
-        self.snapshot = {'status':'INICIANDO','message':'Esperando la primera lectura verificada.', 'mode':'REAL', 'signal':None}
+        self.snapshot = {'status':'INICIANDO','message':'Esperando la primera lectura verificada.', 'mode':'SIMULACIÓN', 'signal':None}
         self.thread = None
         self.event('SISTEMA','Servidor iniciado. Nuevas entradas pausadas; salidas siguen vigiladas.')
 
@@ -1158,7 +1066,7 @@ class Bot:
             merged = dict(self.settings)
             merged.update(raw)
             settings = valid_settings(merged)
-            reset_progression = isinstance(self,ConnectedBot) and any(
+            reset_progression = any(
                 settings[key] != self.settings[key] for key in (*MARTINGALE_SETTINGS, 'starting_balance')
             )
             if reset_progression and (self.running or self.positions()):
@@ -1195,14 +1103,13 @@ class Bot:
             else:
                 raise ValueError('Comando desconocido.')
             self.snapshot.update(status='ACTIVO' if self.running else 'PAUSADO')
-            self.event('CONTROL',{'start':'Operación automática activada en Kalshi.','pause':'Entradas pausadas. Gestión de salidas activa.',
+            self.event('CONTROL',{'start':'Operación simulada activada en Polymarket.','pause':'Entradas pausadas. Gestión de salidas activa.',
                                  'close':'Cierre solicitado; esperando liquidez actual. Entradas pausadas.'}[name])
 
     def positions(self):
-        if not isinstance(self,ConnectedBot):return []
         return [dict(r) for r in self.db.execute('SELECT * FROM trades WHERE closed IS NULL')]
 
-    def totals(self):
+    def totals(self, *, round_cash=True):
         baseline=int(self.kv('account_start_id') or 0)
         rows=[dict(r) for r in self.db.execute('SELECT * FROM trades WHERE id>?',(baseline,))]
         realized=sum(r['pnl'] or 0 for r in rows)
@@ -1211,204 +1118,189 @@ class Bot:
         daily=sum(r['pnl'] or 0 for r in rows if r['closed'] and datetime.fromisoformat(r['closed']).astimezone(ZoneInfo('America/New_York')).date()==day)
         open_fee=sum(r['entry_fee'] for r in rows if not r['closed'] and datetime.fromisoformat(r['opened']).astimezone(ZoneInfo('America/New_York')).date()==day)
         daily-=open_fee
-        return dict(cash=round(cash,4), realized=round(realized,4), daily=round(daily,4),
+        return dict(cash=round(cash,4) if round_cash else cash, realized=round(realized,4), daily=round(daily,4),
                     accumulated=round(realized-sum(r['entry_fee'] for r in rows if not r['closed']),4),
                     account_start_id=baseline, target_balance=round(self.settings['starting_balance']+self.settings['daily_goal_dollars'],4),
                     completed=sum(bool(r['closed']) for r in rows), wins=sum((r['pnl'] or 0)>0 for r in rows),
                     open_cost=round(sum(r['entry']*r['quantity']/100 for r in rows if not r['closed']),4))
 
-    def _close(self, *args, **kwargs):
-        raise ValueError("Conecta la cuenta REAL de Kalshi antes de operar.")
+    def martingale_plan(self):
+        enabled = self.settings['martingale_enabled']
+        maximum = self.settings['martingale_levels']
+        level = min(maximum, max(1, int(self.kv('martingale_level') or 1))) if enabled else 1
+        initial = Decimal(str(self.settings['martingale_initial']))
+        return {'enabled':enabled, 'level':level, 'maximum':maximum,
+                'budget':float(initial * 2 ** (level-1))}
 
-    def _arm_take_profit(self, p, market, book=None):
-        """Dispara automáticamente el Take Profit en cuanto el porcentaje en Kalshi alcanza el objetivo."""
-        if not market or market.get('ticker') != p['ticker']:
-            return
-        target = p.get('tp_pct')
-        if target is None:
-            target = self.settings['take_profit_pct']
-        if target is None or not 0 < float(target) <= 100:
-            return
-        quote = get_yes_ask(market) if p['side'] == 'UP' else get_no_ask(market)
-        pct = 100 * quote if quote is not None and math.isfinite(quote) and 0 <= quote <= 1 else None
-        
-        if pct is not None and pct >= float(target) - 1e-9:
-            cur = self.db.execute('UPDATE trades SET tp_triggered=1 WHERE id=? AND closed IS NULL AND tp_triggered=0', (p['id'],))
-            if cur.rowcount:
-                self.event('TAKE PROFIT AUTOMÁTICO', f"#{p['id']} {p['side']} · Kalshi tocó {pct:.2f}% · Meta era {float(target):.2f}%")
-            p['tp_triggered'] = 1
+    def reset_martingale(self):
+        self.put('martingale_level', 1)
 
-    def manage(self,p,book,signal,remaining):
-        if book.get('ticker') != p['ticker'] or time.monotonic()-book.get('at',0)>5:
+    def _close(self, position, price, reason, exit_fee=0):
+        quantity = position['quantity']
+        pnl = (price-position['entry'])*quantity/100-position['entry_fee']-exit_fee
+        with self.db:
+            row = self.db.execute(
+                'UPDATE trades SET exit=?,exit_fee=?,closed=?,reason=?,pnl=? WHERE id=? AND closed IS NULL',
+                (price, exit_fee, stamp(), reason, pnl, position['id']))
+            if not row.rowcount:
+                return
+            level = json.loads(position['entry_evidence'] or '{}').get('martingale_level')
+            if self.settings['martingale_enabled'] and level:
+                if pnl > 1e-8 or (pnl < -1e-8 and level >= self.settings['martingale_levels']):
+                    self.reset_martingale()
+                elif pnl < -1e-8:
+                    self.put('martingale_level', level+1)
+                if pnl < -1e-8 and level >= self.settings['martingale_levels']:
+                    self.running = False
+                    self.pause_reason = 'Pérdida en el último nivel de la martingala.'
+            self.db.execute('INSERT INTO events(at,kind,message) VALUES (?,?,?)',
+                            (stamp(), reason, f"#{position['id']} {position['side']} · {price:.2f}¢ · {pnl:+.2f} USD ficticios"))
+
+    def manage(self, position, book, signal, market):
+        if (market['ticker'] != position['ticker'] or book['ticker'] != position['ticker']
+                or time.monotonic()-book['at'] >= 5 or not engine.get_seconds_remaining(market)):
             return
-        try:
-            bids=book.get(p['side'],{}).get('bids',[])
-            price=fill_book(bids,p['quantity']) if bids else None
-        except (ValueError,TypeError,KeyError,ZeroDivisionError):
+        fees = fee_parameters(book)
+        if fees is None:
             return
-        # No registrar ventas sin liquidez suficiente para toda la posición.
-        if price is None or not math.isfinite(price):
-            return
-        reason=None
+        bids = book[position['side']]['bids']
+        quantity = position['quantity']
+        target = position['tp_pct']
         if self.close_requested:
-            reason='CIERRE MANUAL'
-        elif p.get('tp_triggered'):
-            reason='TAKE PROFIT AUTOMÁTICO'
-        else:
-            entry_cost=p['entry']*p['quantity']/100+p['entry_fee']
-            exit_fee=self.settings['fee_cents_per_contract']*p['quantity']/100
-            net_pct=(((price-p['entry'])*p['quantity']/100-p['entry_fee']-exit_fee)
-                     /entry_cost*100) if entry_cost>0 else 0
-            if p.get('sl_pct') is not None and p['sl_pct'] and net_pct<=-p['sl_pct']+1e-9:
-                reason='STOP LOSS'
-            elif p.get('sl_pct') is None and p.get('sl') and price<=p['entry']-p['sl']:
-                reason='STOP LOSS'
-            elif p['reverse'] and signal in ('UP','DOWN'):
-                if signal!=p['side']:
-                    reason='CAMBIO DE SEÑAL'
-        if reason:
-            self._close(p,price,reason)
+            fill = fill_book(bids, quantity, *fees)
+            if fill:
+                self._close(position, fill[0], 'CIERRE MANUAL', fill[1])
+            return
+        if target:
+            fill = fill_book(bids, quantity, *fees, minimum=target)
+            if fill:
+                self._close(position, fill[0], 'TAKE PROFIT AUTOMÁTICO', fill[1])
+                return
+        fill = fill_book(bids, quantity, *fees)
+        if fill is None:
+            return
+        price, exit_fee = fill
+        entry_cost = position['entry']*quantity/100+position['entry_fee']
+        net_pct = ((price*quantity/100-exit_fee)/entry_cost-1)*100
+        if position['sl_pct'] and net_pct <= -position['sl_pct']+1e-9:
+            self._close(position, price, 'STOP LOSS', exit_fee)
+        elif position['reverse'] and signal in ('UP', 'DOWN') and signal != position['side']:
+            self._close(position, price, 'CAMBIO DE SEÑAL', exit_fee)
 
-    def enter(self,market,book,side,remaining,signal=None):
-        if not isinstance(self,ConnectedBot):
-            return 'Lectura activa · conecta una cuenta solo para operar en real.'
-        s=self.settings
+    def enter(self, market, book, side, remaining, signal):
         if not self.running or self.close_requested or self.positions() or side not in ('UP','DOWN'):
             return 'Entradas pausadas o posición en gestión.'
-        if not signal or signal.get('data_valid') is not True:
-            return 'Esperando datos válidos del mercado.'
-        if signal.get("candidate") not in (None, side) or signal.get("ut_direction") != side:
-            return "Esperando señal vigente."
-        # Se conservan los controles de datos, precio, liquidez, presupuesto y ronda.
-        routes = None
-        if book['ticker']!=market['ticker'] or time.monotonic()-book['at']>5:
-            return 'Libro atrasado; esperando datos actuales.'
-        actual=engine.get_seconds_remaining(market)
-        if actual is None or actual<=0:return 'Fuera de ventana de entrada.'
-        total=self.totals()
-        if s['daily_goal_dollars'] and total['accumulated']>=s['daily_goal_dollars']:
+        if (signal.get('data_valid') is not True or signal.get('candidate') != side
+                or signal.get('ut_direction') != side):
+            return 'Esperando señal vigente.'
+        if (book['ticker'] != market['ticker'] or time.monotonic()-book['at'] >= 5
+                or not engine.get_seconds_remaining(market)):
+            return 'Libro atrasado o ronda cerrada; esperando datos actuales.'
+        fees = fee_parameters(book)
+        if fees is None:
+            return 'Esperando la comisión publicada por Polymarket.'
+        settings = self.settings
+        total = self.totals(round_cash=False)
+        if settings['daily_goal_dollars'] and total['accumulated'] >= settings['daily_goal_dollars']:
             return 'Meta de ganancia acumulada alcanzada.'
-        count=self.db.execute('SELECT COUNT(*) FROM trades WHERE ticker=?',(market['ticker'],)).fetchone()[0]
-        if count>=s['max_entries_round']:return 'Máximo de entradas de esta ronda alcanzado.'
+        count = self.db.execute('SELECT COUNT(*) FROM trades WHERE ticker=?', (market['ticker'],)).fetchone()[0]
+        if count >= settings['max_entries_round']:
+            return 'Máximo de entradas de esta ronda alcanzado.'
         progression = self.martingale_plan()
-        allocation = progression['budget'] if progression['enabled'] else total['cash']*s['risk_pct']/100
-        budget = min(s['max_trade_dollars'], max(0.0,total['cash']), allocation)
-        if budget<=0:return 'Saldo disponible agotado.'
-        # En cuenta REAL, el presupuesto dimensiona contratos por el ASK real.
-        # Kalshi calcula/cobra sus propias comisiones; no aplicamos la tarifa
-        # configurable del simulador para bloquear la entrada.
-        entry_fee_rate = 0 if isinstance(self, ConnectedBot) else s['fee_cents_per_contract']
-        sized=size_for_budget(book[side]['asks'],budget,entry_fee_rate,s['max_entry_cents'])
-        if sized is None:return 'No hay contratos ASK disponibles dentro de tu límite de precio.'
-        quantity,price=sized
-        fee=quantity*entry_fee_rate/100
-        cost=price*quantity/100+fee
-        if cost>budget+1e-8 or cost>total['cash']+1e-8:return 'La compra supera el importe o el saldo disponible.'
-        return self._execute_entry(market,book,side,quantity,price,fee,cost,signal,routes)
-
-    def _execute_entry(self, *args, **kwargs):
-        raise ValueError("Conecta la cuenta REAL de Kalshi antes de operar.")
+        allocation = progression['budget'] if progression['enabled'] else total['cash']*settings['risk_pct']/100
+        budget = min(settings['max_trade_dollars'], total['cash'], allocation)
+        if budget <= 0:
+            return 'Saldo ficticio disponible agotado.'
+        fill = size_for_budget(book[side]['asks'], budget, *fees, settings['max_entry_cents'])
+        if fill is None:
+            return 'Esperando cotización dentro del límite de compra.'
+        quantity, price, fee = fill
+        evidence = {'martingale_level':progression['level'] if progression['enabled'] else None}
+        with self.db:
+            self.db.execute(
+                'INSERT INTO trades(ticker,side,quantity,entry,entry_fee,opened,tp_pct,sl_pct,reverse,entry_evidence)'
+                ' VALUES (?,?,?,?,?,?,?,?,?,?)',
+                (market['ticker'], side, quantity, price, fee, stamp(), settings['take_profit_pct'],
+                 settings['stop_loss_pct'], settings['close_on_reverse'], dumps(evidence)))
+            self.db.execute('INSERT INTO events(at,kind,message) VALUES (?,?,?)',
+                            (stamp(), 'COMPRA SIMULADA', f'{side} · {quantity:g} contratos · {price:.2f}¢'))
+        return 'Compra simulada registrada.'
 
     def step(self):
         with self.lock:
-            old_positions=self.positions()
+            positions = self.positions()
         observed_markets = {}
         observed_books = {}
-        for p in old_positions:
-            ticker = p['ticker']
+        for position in positions:
+            ticker = position['ticker']
             try:
-                m = observed_markets.get(ticker)
-                if m is None:
-                    m = self.feed.market_details(ticker)
-                    observed_markets[ticker] = m
-                if m.get('status')=='finalized' and m.get('result') in ('yes','no') and not m.get('is_provisional',False):
-                    won = (p['side']=='UP') == (m['result']=='yes')
+                market = self.feed.market_details(ticker)
+                observed_markets[ticker] = market
+                if market['status'] == 'finalized':
                     with self.lock:
-                        self._close(p,100 if won else 0,'LIQUIDACIÓN OFICIAL',True)
-                    continue
-                rem = engine.get_seconds_remaining(m)
-                if m.get('status') in ('active','open') and rem is not None and rem > 0:
-                    b = observed_books.get(ticker)
-                    if b is None or time.monotonic() - b['at'] > 5:
-                        b = self.feed.book(ticker)
-                        observed_books[ticker] = b
+                        self._close(position, 100 if position['side']==market['result'] else 0, 'LIQUIDACIÓN OFICIAL')
+                elif market['status'] == 'active' and engine.get_seconds_remaining(market):
+                    book = self.feed.book(ticker)
+                    observed_books[ticker] = book
                     with self.lock:
-                        self._arm_take_profit(p,m,b)
-                        self.manage(p,b,None,engine.get_seconds_remaining(m))
-            except KalshiAPIError as exc:
-                if exc.code != 429:
-                    with self.lock:
-                        self.event('ERROR DE SALIDA', f"#{p['id']} {p['side']} · {exc}")
+                        self.manage(position, book, None, market)
             except Exception as exc:
                 with self.lock:
-                    self.event('ERROR DE SALIDA', f"#{p['id']} {p['side']} · {type(exc).__name__}: {exc}")
+                    self.snapshot['message'] = f'Posición abierta · {exc}'
         market = self.feed.current(observed_markets)
-        sig = self.feed.signal(market)
-        signal_at = time.monotonic()
-        book = None
-        book_message = None
-        if isinstance(self, ConnectedBot):
-            try:
-                book = observed_books.get(market['ticker'])
-                if book is None or time.monotonic() - book['at'] > 5:
-                    book = self.feed.book(market['ticker'])
-            except KalshiAPIError as exc:
-                if exc.code != 429:
-                    raise
-                book_message = f'Libro de órdenes en espera. {exc}'
-        remaining=engine.get_seconds_remaining(market)
-        if remaining is None or remaining<=0 or (book is not None and time.monotonic()-signal_at>5):
-            raise ValueError('Lectura vencida durante la consulta; esperando ronda actual.')
+        ticker = market['ticker']
+        try:
+            signal = self.feed.signal(market)
+            signal_error = None
+        except Exception as exc:
+            signal = None
+            signal_error = str(exc)
+        book = observed_books.get(ticker)
+        try:
+            if book is None or time.monotonic()-book['at'] >= 4:
+                book = self.feed.book(ticker)
+            book_error = None
+        except Exception as exc:
+            book = None
+            book_error = str(exc)
+        remaining = engine.get_seconds_remaining(market)
+        if not remaining:
+            raise ValueError('Esperando la siguiente ronda de Polymarket.')
+
         with self.lock:
-            row=self.db.execute('SELECT state FROM rounds WHERE ticker=?',(market['ticker'],)).fetchone()
-            state=json.loads(row[0]) if row else engine.new_round_state(market['ticker'],remaining)
+            row = self.db.execute('SELECT state FROM rounds WHERE ticker=?', (ticker,)).fetchone()
+            state = json.loads(row[0]) if row else engine.new_round_state(ticker, remaining)
             if state.get('engine_revision') != SIGNAL_ENGINE_REVISION:
-                # Old strategy confirmations cannot authorize a new-strategy
-                # purchase. Trade counts, open positions and their exits stay intact.
-                state = engine.new_round_state(market['ticker'], remaining)
+                state = engine.new_round_state(ticker, remaining)
                 state['engine_revision'] = SIGNAL_ENGINE_REVISION
-            engine._confirmation_without_trace(state,sig.get('candidate'),market,remaining,utcnow(),sig)
-            self.db.execute('INSERT OR REPLACE INTO rounds VALUES (?,?)',(market['ticker'],dumps(state)))
-            self.db.commit()
-            active=state.get('active_direction')
-            had_position=bool(self.positions())
-            for p in self.positions():
-                if book is not None and p['ticker']==market['ticker']:
-                    self._arm_take_profit(p,market,book)
-                    self.manage(p,book,active,remaining)
-            buy_side=active if active in ('UP','DOWN') and sig.get('ut_direction') == active and sig.get('candidate') in (None, active) else None
-            if buy_side and not engine._round_opening_crosscheck(dict(state),buy_side,sig,market,utcnow()):
-                buy_side=None
-            if book_message:
-                message=book_message
-            elif had_position:
-                message='Gestión de posición abierta.'
-            elif time.monotonic()<getattr(self,'_enter_block_until',0):
-                message=getattr(self,'_enter_block_msg','Entrada en pausa breve tras un error.')
-            else:
-                try:
-                    message=self.enter(market,book,buy_side,remaining,signal=sig)
-                except Exception as exc:
-                    # Un fallo al comprar no debe congelar los datos del mercado.
-                    message=str(exc) if isinstance(exc, KalshiAPIError) else f'{type(exc).__name__}: {exc}'
-                    if not isinstance(exc, KalshiAPIError) or exc.code != 429:
-                        self._enter_block_until=time.monotonic()+20
-                        self._enter_block_msg=message
-                        self.event('ERROR DE ENTRADA',message[:400])
-            if not self.positions() and self.close_requested:
-                self.close_requested=False
-            if buy_side is None and not had_position and not book_message:
-                message=(f'{active} mantenida · esperando condiciones de entrada.' if active in ('UP','DOWN') else (state.get('opening_conflict') or 'Esperando señal vigente.'))
-            if not isinstance(self,ConnectedBot):
-                message=('Señal '+active+' confirmada.') if active in ('UP','DOWN') else message
-            self.snapshot={'status':'ACTIVO' if self.running else 'PAUSADO','message':message,
-                           'mode':'REAL','signal':active,'candidate':sig.get('candidate'),
-                           'first_signal':state.get('first_direction'),'market':market,'seconds_left':remaining,
-                           'price':sig['price'],'source':sig['price_source'],'quality':sig['quality'],
-                           'rsi':sig['rsi'],'ema':sig['ema'],'metrics':clean_json(sig),'updated':stamp(),
-                           'book':book,'target':engine.get_target_from_market(market),
-                           'price_chart':round_price_chart(market,sig,self.snapshot.get('price_chart')),
-                           'retention':state.get('retention_warning')}
+            active = None
+            message = signal_error or book_error or 'Esperando señal vigente.'
+            chart = self.snapshot.get('price_chart')
+            if signal is not None:
+                now = utcnow()
+                engine._confirmation_without_trace(state, signal.get('candidate'), market, remaining, now, signal, book)
+                self.db.execute('INSERT OR REPLACE INTO rounds VALUES (?,?)', (ticker, dumps(state)))
+                self.db.commit()
+                active = state.get('active_direction')
+                chart = round_price_chart(market, signal, chart)
+                if book is not None:
+                    for position in self.positions():
+                        self.manage(position, book, active, market)
+                    if not positions and active == signal.get('candidate') and active and engine._round_opening_crosscheck(
+                            dict(state), active, signal, market, utcnow()):
+                        message = self.enter(market, book, active, remaining, signal)
+                    elif self.positions():
+                        message = 'Gestión de posición simulada.'
+            if not self.positions():
+                self.close_requested = False
+            self.snapshot = {'status':'ACTIVO' if self.running else 'PAUSADO',
+                             'mode':'SIMULACIÓN', 'message':message, 'signal':active,
+                             'first_signal':state.get('first_direction'), 'market':market,
+                             'seconds_left':engine.get_seconds_remaining(market), 'book':book,
+                             'price':signal['price'] if signal else None, 'target':market['target'],
+                             'quality':'SEÑAL CONFIRMADA' if active else 'ANALIZANDO MERCADO',
+                             'updated':stamp(), 'price_chart':chart if chart and chart['ticker']==ticker else None,
+                             'retention':state.get('retention_warning')}
 
     def loop(self):
         while not self.stop_event.is_set():
@@ -1416,8 +1308,8 @@ class Bot:
                 self.step()
             except Exception as e:
                 with self.lock:
-                    message = str(e) if isinstance(e, KalshiAPIError) else f'{type(e).__name__}: {e}'
-                    self.snapshot.update(status='SIN DATOS',message=message,signal=None,book=None)
+                    self.snapshot.update(status='SIN DATOS', message=str(e), signal=None,
+                                         book=None, market=None, target=None, price=None, price_chart=None)
             self.stop_event.wait(2)
 
     def start_worker(self):
@@ -1427,7 +1319,7 @@ class Bot:
                 return
             if self.stop_event.is_set():
                 return
-            self.thread=threading.Thread(target=self.loop,name='alpha-real-worker',daemon=True)
+            self.thread=threading.Thread(target=self.loop,name='alpha-polymarket-paper',daemon=True)
             self.thread.start()
 
     def view(self):
@@ -1440,728 +1332,6 @@ class Bot:
             result['account_note']='Capital inicial configurable con entradas pausadas y sin posición. Operaciones anteriores conservadas en el historial.'
             result['rounds']=[{'ticker':r['ticker'],**json.loads(r['state'])} for r in self.db.execute('SELECT * FROM rounds ORDER BY rowid DESC LIMIT 50')]
             return clean_json(result)
-
-
-class KalshiAPIError(ValueError):
-    def __init__(self, code, where='', detail=''):
-        self.code=code
-        if code in (401, 403):
-            super().__init__(f'Kalshi rechazó la autenticación o los permisos (HTTP {code}). Revisa el API Key ID y su clave privada de producción.')
-            return
-        extra=(' ['+where+']' if where else '')+((' '+detail) if detail else '')
-        super().__init__('Kalshi limita las consultas (HTTP 429). Se esperará antes de reintentar; no necesitas generar otra clave por este error.' if code==429 else f'Kalshi respondió HTTP {code}{extra}. Revisa permisos, entorno y disponibilidad de la API.')
-
-
-class KalshiAccount:
-    BASES={'live':'https://external-api.kalshi.com/trade-api/v2'}
-    def __init__(self,environment,key_id,pem,transport=None):
-        try:
-            from cryptography.hazmat.primitives import serialization
-            from cryptography.hazmat.primitives.asymmetric import rsa,ed25519
-        except ImportError:
-            raise ValueError('Falta la dependencia cryptography en el servidor. Añade cryptography>=43,<47 a requirements.txt y vuelve a desplegar la app.') from None
-        if environment not in self.BASES:raise ValueError('Selecciona REAL para conectar tu cuenta de Kalshi.')
-        if not isinstance(key_id,str) or not key_id.strip() or len(key_id)>200:raise ValueError('API Key ID inválido.')
-        if not isinstance(pem,str) or not pem.strip() or len(pem)>16000:raise ValueError('Clave PEM inválida.')
-        # Accept escaped line breaks in pasted PEMs as well as ordinary multiline text.
-        pem = pem.replace(r'\r\n', '\n').replace(r'\n', '\n').strip()
-        try:self._key=serialization.load_pem_private_key(pem.encode(),password=None)
-        except Exception:raise ValueError('La clave privada no es un PEM válido sin contraseña.') from None
-        if not isinstance(self._key,(rsa.RSAPrivateKey,ed25519.Ed25519PrivateKey)):raise ValueError('La API requiere RSA o Ed25519.')
-        self.environment=environment;self._key_id=key_id.strip();self._transport=transport
-        self._balance_lock=threading.RLock();self._request_lock=threading.RLock()
-        self._balance_value=None;self._balance_time=0
-        self._retry_deadlines = {}
-        self._retry_delays = {}
-        self.identity=hashlib.sha256((environment+':'+self._key_id).encode()).hexdigest()[:24]
-
-    @property
-    def retry_at(self):
-        return self._retry_deadlines.get('balance', 0)
-
-    def request(self,method,path,params=None,body=None):
-        # These are the order-write and balance endpoints used by this client.
-        bucket = {
-            ('GET', '/portfolio/balance'): 'balance',
-            ('POST', '/portfolio/events/orders'): 'write',
-        }.get((method, path), 'read')
-        with self._request_lock:
-            remaining = self._retry_deadlines.get(bucket, 0) - time.monotonic()
-            if remaining > 0:
-                error = KalshiAPIError(429)
-                error.args = (f'Kalshi limitó las consultas (HTTP 429). Reintento en {math.ceil(remaining)} s.',)
-                raise error
-            try:
-                result = self._request_once(method,path,params,body)
-            except KalshiAPIError as exc:
-                if exc.code == 429:
-                    delay = min(30, self._retry_delays.get(bucket, 1) * 2)
-                    self._retry_delays[bucket] = delay
-                    retry_after = getattr(exc, 'retry_after', 0)
-                    if math.isfinite(retry_after):
-                        delay = max(delay, retry_after)
-                    self._retry_deadlines[bucket] = time.monotonic() + delay
-                raise
-            self._retry_delays.pop(bucket, None)
-            self._retry_deadlines.pop(bucket, None)
-            return result
-
-    def signed_headers(self, method, path):
-        import base64
-        from cryptography.hazmat.primitives import hashes
-        from cryptography.hazmat.primitives.asymmetric import padding,ed25519
-        timestamp=str(int(time.time()*1000))
-        message=(timestamp+method+path).encode()
-        signature=(self._key.sign(message) if isinstance(self._key,ed25519.Ed25519PrivateKey) else
-                   self._key.sign(message,padding.PSS(mgf=padding.MGF1(hashes.SHA256()),salt_length=hashes.SHA256().digest_size),hashes.SHA256()))
-        return {'KALSHI-ACCESS-KEY':self._key_id,'KALSHI-ACCESS-TIMESTAMP':timestamp,
-                 'KALSHI-ACCESS-SIGNATURE':base64.b64encode(signature).decode(),
-                 'Content-Type':'application/json','User-Agent':'JCAlphaEdge/connected'}
-    def _request_once(self,method,path,params=None,body=None):
-        if not path.startswith('/') or '..' in path or '?' in path:raise ValueError('Ruta de API inválida.')
-        headers = self.signed_headers(method, '/trade-api/v2' + path)
-        if self._transport:return self._transport(method,path,params,body,headers)
-        url=self.BASES[self.environment]+path
-        if params:url+='?'+urlencode(params)
-        data=None if body is None else dumps(body).encode()
-        try:
-            with urlopen(Request(url,headers=headers,data=data,method=method),timeout=8) as response:
-                result=json.load(response)
-        except HTTPError as exc:
-            try:detail=exc.read().decode('utf-8','replace').replace('\n',' ')[:300]
-            except Exception:detail=''
-            error=KalshiAPIError(exc.code,method+' '+path,detail)
-            try:error.retry_after=float(exc.headers.get('Retry-After',0))
-            except (ValueError,TypeError,AttributeError):error.retry_after=0
-            raise error from None
-        except Exception:raise ValueError('Sin respuesta verificable de Kalshi; se comprobará la orden antes de continuar.') from None
-        if not isinstance(result,dict):raise ValueError('Respuesta de API inválida.')
-        return result
-    def pages(self,path,key,params=None):
-        params=dict(params or {});params['limit']=200;items=[]
-        for _ in range(50):
-            data=self.request('GET',path,params)
-            if not isinstance(data.get(key),list):raise ValueError('Respuesta incompleta de Kalshi.')
-            items.extend(data[key]);cursor=data.get('cursor')
-            if not cursor:return items
-            params['cursor']=cursor
-        raise ValueError('Consulta demasiado extensa; no se supone un resultado incompleto.')
-    def balance(self):
-        with self._balance_lock:
-            if self._balance_value is not None and time.monotonic()-self._balance_time<5:
-                return self._balance_value
-            value=_plan_number(self.request('GET','/portfolio/balance').get('balance'))
-            if value is None or value<0:raise ValueError('Saldo de Kalshi no verificable.')
-            self._balance_value=value/100;self._balance_time=time.monotonic()
-            return self._balance_value
-    def order(self,intent):
-        if intent['order_id']:
-            return self.request('GET','/portfolio/orders/'+quote(intent['order_id'],safe=''))['order']
-        for order in self.pages('/portfolio/orders','orders',{'ticker':intent['ticker']}):
-            if order.get('client_order_id')==intent['client_id']:return order
-        return None
-
-
-class KalshiOrderBookStream:
-    """Maintain one active market per account, using snapshots and ordered deltas."""
-
-    URL = 'wss://external-api-ws.kalshi.com/trade-api/ws/v2'
-    PATH = '/trade-api/ws/v2'
-
-    def __init__(self, account, stop_event):
-        self.account = account
-        self.stop_event = stop_event
-        self.retired = threading.Event()
-        self.lock = threading.Lock()
-        self.ticker = None
-        self.thread = None
-        self.book = None
-
-    def select(self, ticker):
-        with self.lock:
-            if self.ticker != ticker:
-                self.ticker = ticker
-                self.book = None
-            if self.thread is None and not self.stop_event.is_set():
-                self.thread = threading.Thread(target=self._run, name='kalshi-orderbook', daemon=True)
-                self.thread.start()
-
-    def latest(self, ticker):
-        with self.lock:
-            if self.ticker != ticker or self.book is None:
-                return None
-            if time.monotonic() - self.book['at'] > 5:
-                return None
-            return self.book
-
-    def _run(self):
-        from websockets.sync.client import connect
-        from websockets.exceptions import WebSocketException
-
-        delay = 1
-        while not self.stop_event.is_set() and not self.retired.is_set():
-            with self.lock:
-                ticker = self.ticker
-            try:
-                headers = self.account.signed_headers('GET', self.PATH)
-                with connect(self.URL, additional_headers=headers, open_timeout=5,
-                             close_timeout=1, ping_interval=10, ping_timeout=5) as socket:
-                    socket.send(dumps({'id': 1, 'cmd': 'subscribe', 'params': {
-                        'channels': ['orderbook_delta'], 'market_ticker': ticker}}))
-                    for book in self._updates(socket, ticker):
-                        with self.lock:
-                            if self.ticker != ticker:
-                                break
-                            self.book = book
-                        delay = 1
-            except (OSError, WebSocketException, ValueError, ArithmeticError, KeyError, TypeError):
-                with self.lock:
-                    self.book = None
-                    same_market = self.ticker == ticker
-                if same_market:
-                    self.retired.wait(delay)
-                    delay = min(30, delay * 2)
-            finally:
-                with self.lock:
-                    self.book = None
-
-    def _updates(self, socket, ticker):
-        levels = None
-        last_seq = None
-        sid = None
-        started = time.monotonic()
-        while not self.stop_event.is_set() and not self.retired.is_set():
-            with self.lock:
-                if self.ticker != ticker:
-                    return
-            try:
-                update = json.loads(socket.recv(timeout=1))
-            except TimeoutError:
-                if levels is None and time.monotonic() - started > 7:
-                    raise ValueError('Kalshi no envió el libro inicial.')
-                continue
-            if not isinstance(update, dict):
-                raise ValueError('Mensaje WebSocket inválido.')
-            kind = update.get('type')
-            if kind == 'error':
-                raise ValueError('Kalshi rechazó la suscripción al libro.')
-            if kind not in ('orderbook_snapshot', 'orderbook_delta'):
-                continue
-            data = update['msg']
-            seq = update['seq']
-            if data['market_ticker'] != ticker or type(seq) is not int:
-                raise ValueError('Libro de Kalshi fuera de la suscripción.')
-            if kind == 'orderbook_snapshot':
-                sid = update['sid']
-                levels = {
-                    side: dict(MarketData._levels(data.get(side + '_dollars_fp'), dollar=True))
-                    for side in ('yes', 'no')
-                }
-            else:
-                if levels is None or update['sid'] != sid or seq != last_seq + 1:
-                    raise ValueError('Secuencia incompleta en el libro de Kalshi.')
-                side = levels[data['side']]
-                price = float(Decimal(data['price_dollars']) * 100)
-                delta = float(Decimal(data['delta_fp']))
-                size = side.get(price, 0) + delta
-                if not 0 <= price <= 100 or not math.isfinite(size) or size < -1e-8:
-                    raise ValueError('Nivel inválido en el libro de Kalshi.')
-                if size > 1e-8:
-                    side[price] = size
-                else:
-                    side.pop(price, None)
-            last_seq = seq
-            age = time.time() - float(update['sending_ts_ms']) / 1000
-            if not math.isfinite(age) or age < -5:
-                raise ValueError('Hora inválida en el libro de Kalshi.')
-            book = MarketData.format_book(ticker, sorted(levels['yes'].items(), reverse=True),
-                                          sorted(levels['no'].items(), reverse=True),
-                                          time.monotonic() - max(0, age))
-            yield {**book, 'source': 'websocket'}
-
-
-class AccountMarketData(MarketData):
-    def __init__(self, account):
-        super().__init__()
-        self.account = account
-        self.stream = None
-        self.metadata = None
-        self.metadata_at = 0
-
-    def get(self,path,params=None):
-        return self.account.request('GET',path,params)
-
-    def current(self, observed_markets=None):
-        market = super().current(observed_markets)
-        if self.stream:
-            self.stream.select(market['ticker'])
-        return market
-
-    def market_details(self, ticker):
-        book = self.stream.latest(ticker) if self.stream else None
-        if (book is not None and self.metadata and self.metadata['ticker'] == ticker
-                and time.monotonic() - self.metadata_at < 10
-                and engine.get_seconds_remaining(self.metadata)):
-            quote_fields = {}
-            for side, field in (('UP', 'yes'), ('DOWN', 'no')):
-                for kind in ('bid', 'ask'):
-                    prices = book[side][kind + 's']
-                    quote_fields[field + '_' + kind + '_dollars'] = prices[0][0] / 100 if prices else None
-                    quote_fields[field + '_' + kind] = None
-            return {**self.metadata, **quote_fields}
-        result = super().market_details(ticker)
-        self.metadata = result
-        self.metadata_at = time.monotonic()
-        return result
-
-    def book(self, ticker):
-        streamed = self.stream.latest(ticker) if self.stream else None
-        return streamed if streamed is not None else super().book(ticker)
-
-
-class ConnectedBot(Bot):
-    """Separate account ledger. Only confirmed exchange fills create/close trades."""
-    def __init__(self,db_path,account):
-        self.credentials_lock = threading.RLock()
-        self.auth_error = None
-        self.account=account;self.account_cash=account.balance();self.balance_at=time.monotonic()
-        super().__init__(db_path,AccountMarketData(account))
-        self.feed.stream = KalshiOrderBookStream(account, self.stop_event)
-        self.db.execute('''CREATE TABLE IF NOT EXISTS account_orders(
-            client_id TEXT PRIMARY KEY, ticker TEXT NOT NULL, action TEXT NOT NULL,
-            side TEXT NOT NULL, order_id TEXT, status TEXT NOT NULL, plan TEXT NOT NULL,
-            created TEXT NOT NULL)''')
-        self.db.commit()
-    def pending_orders(self):
-        return [dict(r) for r in self.db.execute("SELECT * FROM account_orders WHERE status='pending' ORDER BY rowid")]
-    def totals(self):
-        result=super().totals()
-        result['allocated_cash']=result['cash'];result['account_cash']=self.account_cash
-        result['cash']=max(0,min(result['cash'],self.account_cash))
-        return result
-    def save_settings(self,raw):
-        if self.pending_orders():raise ValueError('Primero se debe confirmar la orden pendiente de Kalshi.')
-        super().save_settings(raw)
-    def command(self, name):
-        with self.credentials_lock, self.lock:
-            if name == 'start':
-                self.reconcile_orders()
-                if self.pending_orders():
-                    raise ValueError('Hay una orden sin confirmar. El bot la comprobará antes de iniciar.')
-                self.account_cash = self.account.balance()
-                self.balance_at = time.monotonic()
-                self.auth_error = None
-                if self.account_cash <= 0:
-                    raise ValueError('Kalshi confirmó un saldo disponible de $0.00.')
-            super().command(name)
-    def _position_check(self,ticker,expected):
-        rows=self.account.pages('/portfolio/positions','market_positions',{'ticker':ticker})
-        actual=sum(float(r.get('position_fp',r.get('position',0))) for r in rows if r.get('ticker')==ticker)
-        if abs(actual-expected)>1e-6:
-            reason = f'Posición distinta en {ticker}. Kalshi: {actual:g} contratos. Bot: {expected:g} contratos.'
-            if self.running or self.pause_reason != reason:
-                self.event('PAUSA DE ENTRADAS', reason)
-            self.running=False
-            self.pause_reason=reason
-            raise ValueError(reason)
-        resting=self.account.pages('/portfolio/orders','orders',{'ticker':ticker,'status':'resting'})
-        if resting:raise ValueError('Hay órdenes abiertas en ese mercado; no se mezclan con las órdenes de JC.')
-    def _intent(self,action,side,ticker,count,limit,plan):
-        import uuid
-        if self.pending_orders():raise ValueError('Esperando confirmación de la orden anterior.')
-        client_id=str(uuid.uuid4());yes_price=limit if side=='UP' else 100-limit
-        book_side=('bid' if side=='UP' else 'ask') if action=='buy' else ('ask' if side=='UP' else 'bid')
-        body={'ticker':ticker,'client_order_id':client_id,'side':book_side,
-              'count':format(Decimal(str(count)),'.2f'),'price':format(Decimal(str(yes_price))/100,'.4f'),
-              'time_in_force':'fill_or_kill' if action=='buy' else 'immediate_or_cancel',
-              'self_trade_prevention_type':'taker_at_cross','reduce_only':action=='sell',
-              'cancel_order_on_pause':True}
-        plan={**plan,'body':body}
-        self.db.execute('INSERT INTO account_orders VALUES (?,?,?,?,?,?,?,?)',
-                        (client_id,ticker,action,side,None,'pending',dumps(plan),stamp()))
-        self.db.commit() # Journal BEFORE the only POST: an ambiguous response is never resubmitted.
-        try:
-            reply=self.account.request('POST','/portfolio/events/orders',body=body)
-            oid=reply.get('order_id') or (reply.get('order') or {}).get('order_id')
-            if oid:
-                self.db.execute('UPDATE account_orders SET order_id=? WHERE client_id=?',(oid,client_id));self.db.commit()
-        except KalshiAPIError as exc:
-            if exc.code in (400,401,403,404,422,429):
-                self.db.execute("UPDATE account_orders SET status='rejected' WHERE client_id=?",(client_id,));self.db.commit()
-            raise
-        self.reconcile_orders()
-    def reconcile_orders(self):
-        with self.lock:
-            return self._reconcile_orders_locked()
-    def _reconcile_orders_locked(self):
-        for intent in self.pending_orders():
-            order=self.account.order(intent)
-            if order is None:continue # Unknown is not zero fills. Never issue another order.
-            oid=order.get('order_id')
-            if oid:
-                self.db.execute('UPDATE account_orders SET order_id=? WHERE client_id=?',(oid,intent['client_id']));self.db.commit()
-            if order.get('status') not in ('executed','canceled','cancelled'):continue
-            count=_plan_number(order.get('fill_count_fp',order.get('fill_count')))
-            if count is None or count<0:raise ValueError('Cantidad ejecutada no verificable.')
-            fills=self.account.pages('/portfolio/fills','fills',{'order_id':oid}) if count else []
-            units=Decimal('0');value=Decimal('0');fees=Decimal('0');seen=set()
-            for fill in fills:
-                if fill.get('order_id')!=oid:continue
-                fid=fill.get('fill_id') or fill.get('trade_id')
-                if not fid or fid in seen:continue
-                seen.add(fid)
-                q=Decimal(str(fill.get('count_fp',fill.get('count'))))
-                yes=Decimal(str(fill['yes_price_dollars']))
-                fee=Decimal(str(fill['fee_cost']))
-                if not q.is_finite() or q<=0 or not yes.is_finite() or not 0<=yes<=1 or not fee.is_finite() or fee<0:
-                    raise ValueError('Detalle de ejecución inválido.')
-                units+=q;value+=q*(yes if intent['side']=='UP' else 1-yes);fees+=fee
-            if abs(float(units)-count)>1e-6:continue # Wait for all fills, including partial IOC fills.
-            plan=json.loads(intent['plan'])
-            with self.lock:
-                try:
-                    if count:
-                        price=float(value/units*100)
-                        if intent['action']=='buy':
-                            cur=self.db.execute('''INSERT INTO trades(ticker,side,quantity,entry,entry_fee,opened,tp,sl,exit_seconds,reverse,tp_pct,sl_pct,entry_evidence)
-                                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)''',
-                                (intent['ticker'],intent['side'],count,price,float(fees),intent['created'],0,0,0,
-                                 plan['reverse'],plan['tp_pct'],plan['sl_pct'],dumps({'order_id':oid,'client_order_id':intent['client_id'],'mode':self.account.environment,'martingale_level':plan.get('martingale_level')})))
-                        else:
-                            p=self.db.execute('SELECT * FROM trades WHERE id=? AND closed IS NULL',(plan['trade_id'],)).fetchone()
-                            if p is None or count>p['quantity']+1e-6:raise ValueError('Salida no coincide con la posición registrada.')
-                            portion=count/p['quantity'];entry_fee=p['entry_fee']*portion
-                            pnl=float(value)-(p['entry']*count/100)-entry_fee-float(fees)
-                            if count<p['quantity']-1e-6:
-                                cols=[r[1] for r in self.db.execute('PRAGMA table_info(trades)') if r[1]!='id']
-                                rest=dict(p);rest.update(quantity=p['quantity']-count,entry_fee=p['entry_fee']-entry_fee)
-                                self.db.execute('INSERT INTO trades('+','.join(cols)+') VALUES ('+','.join('?' for _ in cols)+')',[rest[k] for k in cols])
-                            self.db.execute('UPDATE trades SET quantity=?,entry_fee=?,exit=?,exit_fee=?,closed=?,reason=?,pnl=? WHERE id=?',
-                                            (count,entry_fee,price,float(fees),stamp(),plan['reason'],pnl,p['id']))
-                            self._advance_level(p)
-                        self.db.execute('INSERT INTO events(at,kind,message) VALUES (?,?,?)',
-                                        (stamp(),'KALSHI',f"{intent['action'].upper()} {intent['side']} · {count:g} contrato(s) · {price:.2f}¢ · ejecución confirmada"))
-                    self.db.execute("UPDATE account_orders SET status='confirmed' WHERE client_id=?",(intent['client_id'],))
-                    self.db.commit()
-                except Exception:
-                    self.db.rollback();raise
-    def martingale_plan(self):
-        enabled = self.settings['martingale_enabled']
-        maximum = self.settings['martingale_levels']
-        level = min(maximum, max(1, int(self.kv('martingale_level') or 1))) if enabled else 1
-        initial = Decimal(str(self.settings['martingale_initial']))
-        return {'enabled':enabled, 'level':level, 'maximum':maximum,
-                'initial':float(initial), 'budget':float(initial * 2 ** (level-1))}
-
-    def reset_martingale(self):
-        self.put('martingale_level',1)
-
-    def _advance_level(self, position):
-        evidence=json.loads(position['entry_evidence'] or '{}')
-        level=evidence.get('martingale_level')
-        client_id=evidence.get('client_order_id')
-        if not level or not client_id or not self.settings['martingale_enabled']:
-            return
-        rows=self.db.execute('SELECT closed,pnl FROM trades WHERE entry_evidence=?',
-                             (position['entry_evidence'],)).fetchall()
-        if not rows or any(row['closed'] is None for row in rows):
-            return
-        pnl=sum(row['pnl'] or 0 for row in rows)
-        if pnl > 1e-8:
-            self.reset_martingale()
-        elif pnl < -1e-8:
-            if level >= self.settings['martingale_levels']:
-                self.reset_martingale()
-                self.running=False
-                self.pause_reason='Pérdida en el último nivel de la martingala.'
-                self.event('PAUSA DE ENTRADAS', self.pause_reason)
-            else:
-                self.put('martingale_level',level+1)
-
-    def _execute_entry(self,market,book,side,quantity,price,fee,cost,signal,current_routes):
-        if self.pending_orders():return 'Esperando confirmación de Kalshi; no se repite la compra.'
-        self.account_cash=self.account.balance();self.balance_at=time.monotonic()
-        progression=self.martingale_plan()
-        cash=min(self.totals()['cash'],self.account_cash)
-        allocation=progression['budget'] if progression['enabled'] else cash*self.settings['risk_pct']/100
-        budget=min(self.settings['max_trade_dollars'],cash,allocation)
-        limit=int(self.settings['max_entry_cents'])
-        self._position_check(market['ticker'],0)
-        fresh=self.feed.book(market['ticker'])
-        if engine.get_seconds_remaining(market)<=0 or time.monotonic()-fresh['at']>5:return 'Ronda o libro vencido.'
-        # Recalcular con el libro fresco: el tope es el precio configurado,
-        # y el presupuesto se calcula al ASK real, sin reserva ficticia de fees.
-        fresh_asks=[x for x in fresh[side]['asks'] if x[0]<=limit]
-        sized=size_for_budget(fresh_asks,budget,0,limit)
-        if sized is None:return 'No hay contratos disponibles al precio máximo configurado.'
-        qty,avg_price=sized
-        if fill_book(fresh_asks,qty,limit) is None:return 'La liquidez cambió; se espera el siguiente libro.'
-        plan={'reverse':self.settings['close_on_reverse'],'tp_pct':self.settings['take_profit_pct'],
-              'sl_pct':self.settings['stop_loss_pct'],'budget':budget,
-              'martingale_level':progression['level'] if progression['enabled'] else None}
-        access_allowed = getattr(self, 'access_allowed', None)
-        if access_allowed is not None and not access_allowed():
-            self.running = False
-            return 'Acceso inactivo. Entradas pausadas.'
-        # Revalidar tras las consultas de saldo, posición y libro.
-        latest = self.feed.signal(market)
-        now = utcnow()
-        if (latest.get('candidate') not in (None, side) or latest.get('ut_direction') != side
-                or not engine._round_opening_crosscheck({},side,latest,market,now)
-                or engine.get_seconds_remaining(market)<=0
-                or time.monotonic()-fresh['at']>5):
-            return 'La señal o el libro cambió; esperando lectura vigente.'
-        self._intent('buy',side,market['ticker'],qty,limit,plan)
-        return 'Compra enviada a Kalshi; se registra únicamente lo ejecutado.'
-    def _close(self,p,price,reason,settlement=False):
-        if self.pending_orders():return
-        if settlement:
-            records=self.account.pages('/portfolio/settlements','settlements',{'ticker':p['ticker']})
-            if not any(r.get('ticker')==p['ticker'] for r in records):return
-            # Parent called this only after nonprovisional official yes/no result.
-            pnl=(price-p['entry'])*p['quantity']/100-p['entry_fee']
-            self.db.execute('UPDATE trades SET exit=?,exit_fee=0,closed=?,reason=?,pnl=? WHERE id=? AND closed IS NULL',
-                            (price,stamp(),reason,pnl,p['id']))
-            self._advance_level(p);self.db.commit();return
-        expected=p['quantity']*(1 if p['side']=='UP' else -1)
-        self._position_check(p['ticker'],expected)
-        limit=max(.01,min(99.99,math.floor(price*100)/100))
-        self._intent('sell',p['side'],p['ticker'],p['quantity'],limit,{'trade_id':p['id'],'reason':reason})
-    def step(self):
-        with self.credentials_lock:
-            try:
-                self._step_connected()
-            except KalshiAPIError as exc:
-                if exc.code in (401, 403):
-                    with self.lock:
-                        self.running = False
-                        self.auth_error = str(exc)
-                        self.pause_reason = self.auth_error
-                raise
-
-    def _step_connected(self):
-        with self.lock:
-            access_allowed = getattr(self, 'access_allowed', None)
-            if self.running and access_allowed is not None and not access_allowed():
-                self.running = False
-                self.pause_reason = 'Acceso inactivo. Entradas pausadas.'
-            try:
-                self.reconcile_orders()
-            except KalshiAPIError as exc:
-                if exc.code != 429:
-                    raise
-            try:
-                self.account_cash=self.account.balance();self.balance_at=time.monotonic()
-                self.auth_error = None
-            except KalshiAPIError as exc:
-                if exc.code != 429:
-                    raise
-        super().step()
-    def view(self):
-        result=super().view()
-        if self.pending_orders():result['message']='Orden de Kalshi pendiente de confirmar; no se enviará otra hasta resolverla.'
-        result.update(mode='REAL',
-                      execution_mode=self.account.environment,pending_orders=len(self.pending_orders()),
-                      account_balance=None if self.auth_error else self.account_cash,account_balance_age=max(0,time.monotonic()-self.balance_at))
-        return result
-
-
-
-def _portal_connect(root, client, cash):
-    """Keep the authenticated portal member's ledger when their key changes."""
-    with root.lock:
-        registry = getattr(root, 'connected_accounts', {})
-        root.connected_accounts = registry
-        base = Path(root.db.execute('PRAGMA database_list').fetchone()[2])
-        saved = root.kv('portal_kalshi_ledger')
-        exact = base.with_name(base.stem + '.kalshi-' + client.identity + '.sqlite3')
-        if saved:
-            if Path(saved).name != saved or not saved.startswith(base.stem + '.kalshi-') or not saved.endswith('.sqlite3'):
-                raise ValueError('El historial de Kalshi asignado al usuario es inválido.')
-            path = base.with_name(saved)
-            if not path.is_file():
-                raise ValueError('No se encontró el historial asignado. Comprueba el volumen del portal.')
-        else:
-            existing = sorted(base.parent.glob(base.stem + '.kalshi-*.sqlite3'))
-            if not exact.exists() and len(existing) > 1:
-                raise ValueError('Hay varios historiales anteriores. Conecta primero con la clave de uno de ellos para seleccionar su historial.')
-            path = exact if exact.exists() or not existing else existing[0]
-
-        current = getattr(root, 'portal_connection', None)
-        if current is None and registry:
-            current = next((bot for bot in registry.values()
-                            if Path(bot.db.execute('PRAGMA database_list').fetchone()[2]) == path), None)
-            if current is None or len(registry) > 1:
-                raise ValueError('Hay conexiones anteriores en memoria. Reinicia el servicio antes de cambiar la clave.')
-        old_id = current.account.identity if current else root.kv('portal_kalshi_key')
-        if old_id is None:
-            old_id = path.stem.rsplit('.kalshi-', 1)[-1]
-
-        locks = root.portal_account_locks
-        locks.mkdir(parents=True, exist_ok=True)
-        new_lock = None
-        if current is None or old_id != client.identity:
-            new_lock = _lock_kalshi_file(locks / (client.identity + '.lock'))
-        created = current is None
-        linked = current
-        try:
-            if created:
-                linked = ConnectedBot(path, client)
-            with linked.credentials_lock, linked.lock:
-                if linked.running:
-                    raise ValueError('Pulsa PAUSAR antes de renovar la clave. Las posiciones pueden seguir abiertas.')
-                if old_id != client.identity:
-                    previous_order = linked.db.execute(
-                        'SELECT order_id, client_id, ticker FROM account_orders '
-                        'WHERE order_id IS NOT NULL ORDER BY rowid DESC LIMIT 1'
-                    ).fetchone()
-                    if previous_order:
-                        try:
-                            order = client.order({'order_id': previous_order[0]})
-                        except KalshiAPIError as exc:
-                            if exc.code != 404:
-                                raise
-                            order = None
-                        if not isinstance(order, dict) or (
-                            order.get('order_id'), order.get('client_order_id'), order.get('ticker')
-                        ) != tuple(previous_order):
-                            raise ValueError('Kalshi no pudo verificar que la clave nueva tenga acceso al historial de esta cuenta.')
-                    elif linked.positions() or linked.pending_orders():
-                        raise ValueError('El bot tiene posiciones u órdenes pendientes registradas. Falta una orden previa para verificar la cuenta con esta clave.')
-                if created:
-                    linked.access_allowed = getattr(root, 'access_allowed', None)
-                    if not linked.kv('account_configured'):
-                        linked.settings = dict(root.settings)
-                        linked.put('settings', linked.settings)
-                        linked.put('account_configured', True)
-                        linked.db.commit()
-                with root.db:
-                    for name, value in (('portal_kalshi_ledger', path.name), ('portal_kalshi_key', client.identity)):
-                        root.db.execute('INSERT OR REPLACE INTO kv VALUES (?,?)', (name, dumps(value)))
-                if not created:
-                    linked.feed.stream.retired.set()
-                    linked.account = client
-                    linked.feed = AccountMarketData(client)
-                    linked.feed.stream = KalshiOrderBookStream(client, linked.stop_event)
-                linked.account_cash = cash
-                linked.balance_at = time.monotonic()
-                linked.auth_error = None
-                if new_lock:
-                    previous_lock = getattr(linked, '_process_lock', None)
-                    linked._process_lock = new_lock
-                    new_lock = None
-                    if previous_lock:
-                        previous_lock.close()
-                registry.clear()
-                registry[client.identity] = linked
-                root.portal_connection = linked
-                if created:
-                    linked.start_worker()
-            return linked
-        except Exception:
-            if created and linked is not None and getattr(root, "portal_connection", None) is not linked:
-                linked.db.close()
-            raise
-        finally:
-            if new_lock:
-                new_lock.close()
-
-
-def _lock_kalshi_file(path):
-    held = open(path, 'a+')
-    try:
-        if os.name == 'nt':
-            import msvcrt
-            held.write('0')
-            held.flush()
-            held.seek(0)
-            msvcrt.locking(held.fileno(), msvcrt.LK_NBLCK, 1)
-        else:
-            import fcntl
-            fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
-        held.close()
-        raise ValueError('Esta clave de Kalshi ya está en uso en otra conexión.') from None
-    return held
-
-
-def _connect_kalshi(controller,payload):
-    if time.monotonic()<getattr(controller,'connect_retry_at',0):
-        raise ValueError(f'Espera {math.ceil(controller.connect_retry_at-time.monotonic())} segundos antes de volver a conectar (HTTP 429).')
-    controller.connection_stage='validar el modo y el estado del bot'
-    portal = getattr(controller.connection_root, 'portal_account_locks', None) is not None
-    if not portal and isinstance(controller.bot,ConnectedBot) and (controller.bot.running or controller.bot.positions()):
-        raise ValueError('Pausa las entradas y espera a no tener posiciones antes de reconectar la cuenta.')
-    if not portal and isinstance(controller.bot,ConnectedBot) and controller.bot.pending_orders():raise ValueError('Hay órdenes pendientes; espera a la comprobación automática.')
-    env=payload.get('environment')
-    if env!='live' or payload.get('accept_real') is not True:raise ValueError('Marca la casilla de cuenta real para conectar ese entorno.')
-    controller.connection_stage='cargar las dependencias y la clave privada'
-    client=KalshiAccount(env,payload.get('key_id'),payload.get('pem'))
-    controller.connection_stage='firmar la solicitud y consultar el saldo en Kalshi'
-    try:
-        cash=client.balance() # Read only: connecting never submits an order.
-    except KalshiAPIError as exc:
-        if exc.code==429:controller.connect_retry_at=client.retry_at
-        raise
-    if portal:
-        controller.bot = _portal_connect(controller.connection_root, client, cash)
-        return {'message': f'Claves validadas en Kalshi y conexión actualizada en el servidor · saldo ${cash:.2f}.',
-                'verified_at': stamp(), 'environment': env, 'balance': cash}
-    if isinstance(controller.bot,ConnectedBot) and controller.bot.account.identity!=client.identity:
-        raise ValueError('Esta sesión ya administra otra cuenta REAL.')
-    root=getattr(controller,'connection_root',controller.bot)
-    controller.connection_root=root
-    controller.connection_stage='preparar el historial de la cuenta'
-    with root.lock:
-        registry=getattr(root,'connected_accounts',None)
-        if registry is None:registry={};root.connected_accounts=registry
-        linked=registry.get(client.identity)
-        if linked is None:
-            base=Path(root.db.execute('PRAGMA database_list').fetchone()[2] or ROOT/'data'/'alpha.sqlite3')
-            path=base.with_name(base.stem+'.kalshi-'+client.identity+'.sqlite3');path.parent.mkdir(parents=True,exist_ok=True)
-            lock_directory = getattr(root, 'portal_account_locks', None)
-            lock_path = Path(str(path) + '.lock')
-            if lock_directory is not None:
-                lock_directory.mkdir(parents=True, exist_ok=True)
-                lock_path = lock_directory / (client.identity + '.lock')
-            process_lock=open(lock_path,'a+')
-            try:
-                if os.name=='nt':
-                    import msvcrt
-                    process_lock.write('0');process_lock.flush();process_lock.seek(0);msvcrt.locking(process_lock.fileno(),msvcrt.LK_NBLCK,1)
-                else:
-                    import fcntl
-                    fcntl.flock(process_lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
-            except OSError:
-                process_lock.close();raise ValueError('Otra instancia ya administra esta cuenta.') from None
-            linked=None
-            try:
-                linked=ConnectedBot(path,client);linked._process_lock=process_lock
-                linked.access_allowed = getattr(root, 'access_allowed', None)
-                # Hereda los ajustes; cada cuenta conserva un historial propio.
-                if not linked.kv('account_configured'):
-                    linked.settings=dict(root.settings);linked.put('settings',linked.settings);linked.put('account_configured',True);linked.db.commit()
-                controller.connection_stage='iniciar la vigilancia de la cuenta'
-                linked.start_worker()
-                registry[client.identity]=linked
-            except Exception:
-                if linked is not None:
-                    linked.stop_event.set()
-                    if linked.thread is not None:linked.thread.join(timeout=10)
-                    if linked.thread is None or not linked.thread.is_alive():linked.db.close()
-                process_lock.close()
-                raise
-        elif not linked.running:
-            with linked.lock:
-                if not linked.running:
-                    linked.account=client
-                    linked.feed.account=client
-        controller.bot=linked
-    status='Entradas activas.' if linked.running else 'Entradas pausadas. Pulsa INICIAR cuando quieras operar.'
-    return {'message':f'Cuenta REAL conectada · saldo ${cash:.2f}. {status}',
-            'verified_at':stamp(),'environment':env,'balance':cash}
-
-
 
 
 _TERMINAL_HTML = r"""
@@ -2419,11 +1589,11 @@ th{color:var(--muted);font-size:9px;text-transform:uppercase}
   .sweep,.radar-orbit,.goal-orbit,.mini-radar.goal-reached,.radar.closed-win .radar-close-spark,.radar.closed-win .radar-close-wave{animation:none}
   .ring-progress,.radar-orbit,.radar-lead,.goal-end,.radar-core,.radar-signal,.radar-waiting,.radar-outcome{transition:none}
 }
- .kalshi-probs{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;margin-top:12px}
-.kalshi-probs>div{border:1px solid #40577e;border-radius:13px;background:rgba(15,26,55,.65);text-align:center;padding:10px 6px}
-.kalshi-probs small{display:block;color:var(--muted);font-size:12px;margin-bottom:5px}
-.kalshi-probs strong{font-size:19px;font-variant-numeric:tabular-nums}
-#kalshiUp{color:#34d399}#kalshiDown{color:#f87171}
+ .polymarket-probs{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;margin-top:12px}
+.polymarket-probs>div{border:1px solid #40577e;border-radius:13px;background:rgba(15,26,55,.65);text-align:center;padding:10px 6px}
+.polymarket-probs small{display:block;color:var(--muted);font-size:12px;margin-bottom:5px}
+.polymarket-probs strong{font-size:19px;font-variant-numeric:tabular-nums}
+#polymarketUp{color:#34d399}#polymarketDown{color:#f87171}
 .price-chart{margin-top:12px}
 .price-chart h2{display:flex;justify-content:space-between;gap:10px;align-items:center}
 .price-chart h2 span{color:var(--muted);text-transform:none;letter-spacing:0;font-weight:500}
@@ -2549,8 +1719,8 @@ window.addEventListener('DOMContentLoaded',function(){var a=document.querySelect
 <small id="goalStatus">OBJETIVO ACUMULADO</small>
 </div>
 <svg class="pulse-line" viewBox="0 0 160 22" aria-hidden="true" style="overflow:hidden"><defs><linearGradient id="jcSweepLight" x1="0" x2="1" y1="0" y2="0"><stop offset="0" stop-color="#52e8ae" stop-opacity="0"/><stop offset=".30" stop-color="#52e8ae" stop-opacity=".18"/><stop offset=".65" stop-color="#73efbd" stop-opacity=".95"/><stop offset=".82" stop-color="#91ffd0"/><stop offset="1" stop-color="#52e8ae" stop-opacity="0"/></linearGradient><mask id="jcFixedWave" maskUnits="userSpaceOnUse" x="0" y="0" width="160" height="22"><path d="M0 11 H15 L18 9 L20 12 L23 11 H27 L29 8 L31 15 L33 5 L35 14 L37 9 L40 11 H56 L58 8 L60 15 L62 5 L64 14 L66 9 L69 11 H85 L87 8 L89 15 L91 5 L93 14 L95 9 L98 11 H114 L116 8 L118 15 L120 5 L122 14 L124 9 L127 11 H143 L145 8 L147 15 L149 5 L151 14 L153 9 L156 11 H160" fill="none" stroke="white" stroke-width="1.15" stroke-linejoin="round" stroke-linecap="round"/></mask></defs><path d="M0 11 H15 L18 9 L20 12 L23 11 H27 L29 8 L31 15 L33 5 L35 14 L37 9 L40 11 H56 L58 8 L60 15 L62 5 L64 14 L66 9 L69 11 H85 L87 8 L89 15 L91 5 L93 14 L95 9 L98 11 H114 L116 8 L118 15 L120 5 L122 14 L124 9 L127 11 H143 L145 8 L147 15 L149 5 L151 14 L153 9 L156 11 H160" fill="none" stroke="#5ba69a" stroke-opacity=".22" stroke-width=".85"/><g mask="url(#jcFixedWave)"><rect x="-48" y="0" width="48" height="22" fill="url(#jcSweepLight)"><animate attributeName="x" values="-48;160;160" keyTimes="0;.78;1" dur="2.2s" repeatCount="indefinite"/></rect></g></svg><footer>
-<span class="gold" id="executionFooter">ENTORNO REAL</span>
-<br>BTC · Rondas de 15 minutos<br><span id="accountTypeLabel">Cuenta REAL sin conectar</span><br>
+<span class="gold" id="executionFooter">SIMULACIÓN</span>
+<br>BTC · Rondas de 15 minutos<br><span id="accountTypeLabel">Saldo ficticio · Polymarket</span><br>
 <span class="green"><span id="feedStatus">● Esperando datos</span></span>
 </footer>
 </aside>
@@ -2570,10 +1740,10 @@ window.addEventListener('DOMContentLoaded',function(){var a=document.querySelect
 </div>
 <div>
 <small>MODO</small>
-<strong class="green" id="executionModeLabel">● REAL</strong>
+<strong class="green" id="executionModeLabel">● SIMULACIÓN</strong>
 </div>
 </header>
-<div class="feed-notice"><span id="liveMessage">Conectando el motor con Kalshi y Coinbase…</span></div>
+<div class="feed-notice"><span id="liveMessage">Conectando con el mercado de Polymarket…</span></div>
 <div class="section-title">
 <b id="pageNum">01</b>
 <span id="pageTitle">Resumen</span>
@@ -2661,24 +1831,24 @@ window.addEventListener('DOMContentLoaded',function(){var a=document.querySelect
 </div>
 </article>
 <div class="controls">
-<button class="primary" id="start" disabled>▶ INICIAR REAL</button>
+<button class="primary" id="start" disabled>▶ INICIAR</button>
 <button id="pause">Ⅱ PAUSAR</button>
 <button class="danger" id="close">□ CERRAR TODO</button>
 </div>
 <div class="notice"><span id="radarNotice">El radar sigue las señales confirmadas. Pausar entradas conserva la gestión de salidas.</span></div>
-<div class="kalshi-probs" aria-label="Precios de compra de Kalshi">
-<div><small>UP · Sube</small><strong id="kalshiUp">—</strong></div>
-<div><small>Baja · DOWN</small><strong id="kalshiDown">—</strong></div>
+<div class="polymarket-probs" aria-label="Precios de compra de Polymarket">
+<div><small>UP · Sube</small><strong id="polymarketUp">—</strong></div>
+<div><small>Baja · DOWN</small><strong id="polymarketDown">—</strong></div>
 </div>
 <article class="panel price-chart">
-<h2>BTC · Ronda actual <span id="chartStatus">Esperando precios de Kalshi</span></h2>
+<h2>BTC · Ronda actual <span id="chartStatus">Esperando precios de Polymarket</span></h2>
 <div class="body">
 <div class="chart-quotes">
-<div><small>Target Kalshi</small><strong id="chartTarget">—</strong></div>
+<div><small>Objetivo Polymarket</small><strong id="chartTarget">—</strong></div>
 <div><small id="chartPriceSource">BTC actual</small><strong id="chartPrice">—</strong><span id="chartDistance"></span></div>
 <div class="chart-round-clock"><small>Tiempo restante</small><strong id="chartRoundClock" role="timer">—</strong></div>
 </div>
-<canvas id="roundPriceCanvas" role="img" aria-label="Precio de BTC durante la ronda frente al target de Kalshi"></canvas>
+<canvas id="roundPriceCanvas" role="img" aria-label="Precio de BTC durante la ronda frente al target de Polymarket"></canvas>
 </div>
 </article>
 </section>
@@ -2708,9 +1878,9 @@ window.addEventListener('DOMContentLoaded',function(){var a=document.querySelect
 <h2>Control principal</h2>
 <div class="body">
 <div class="field">
-<label>Capital asignado al bot ($)<small><span id="cashLabel">Capital asignado</span></small>
+<label>Capital ficticio ($)<small><span id="cashLabel">Capital asignado</span></small>
 </label>
-<input type="number" name="balance" value="50" min="1" max="1000000" required>
+<input type="number" name="balance" value="100" min="1" max="1000000" required>
 </div>
 <div class="field">
 <label>Meta de ganancia acumulada ($)</label>
@@ -2752,7 +1922,7 @@ window.addEventListener('DOMContentLoaded',function(){var a=document.querySelect
 <input type="number" name="maxEntry" value="60" min="1" max="99" required>
 </div>
 <div class="field">
-<label>Tomar profit (%)<small>Porcentaje del contrato en Kalshi: 90% = vender a 90¢ o más. Se aplica al guardar, también a posiciones abiertas.</small></label>
+<label>Tomar profit (%)<small>Porcentaje del contrato en Polymarket: 90% = vender a 90¢ o más. Se aplica al guardar, también a posiciones abiertas.</small></label>
 <select name="tp"><option value="0">Desactivado</option><option value="5">5%</option><option value="10">10%</option><option value="15">15%</option><option value="20">20%</option><option value="25">25%</option><option value="30">30%</option><option value="40">40%</option><option value="50">50%</option><option value="60">60%</option><option value="70">70%</option><option value="80">80%</option><option value="85">85%</option><option value="90">90%</option><option value="95">95%</option><option value="100">100%</option></select>
 </div>
 <div class="field">
@@ -2764,7 +1934,6 @@ window.addEventListener('DOMContentLoaded',function(){var a=document.querySelect
 </label>
 <input type="checkbox" name="reverse" checked>
 </div>
-<input type="hidden" name="fee" value="2">
 </div>
 </article>
 </div>
@@ -2840,22 +2009,11 @@ window.addEventListener('DOMContentLoaded',function(){var a=document.querySelect
 </section>
 <section id="conexion" class="page hidden">
 <article class="panel">
-<h2>Conexión Kalshi <span>App 134 · revisión 4</span></h2>
+<h2>Conexión Polymarket <span>BTC · 15 MIN</span></h2>
 <div class="body">
-<p class="muted">Conectar verifica la cuenta y deja las entradas pausadas; INICIAR activa las operaciones.</p>
-<div class="field">
-<label>Cuenta REAL de Kalshi</label>
-</div>
-<div class="field">
-<label>API Key ID</label>
-<input id="apiKey" class="wide" style="max-width:360px" type="text" placeholder="API Key ID de Kalshi" autocomplete="off">
-</div>
-<div class="field">
-<label>Clave privada</label>
-<textarea id="privateKey" class="wide" style="-webkit-text-security:disc;max-width:360px;min-height:100px;background:#090f23;color:white;border:1px solid #a58d52;padding:9px" placeholder="Clave privada PEM de Kalshi" spellcheck="false" autocomplete="off"></textarea>
-</div>
-<p class="muted">Para reconectar tras reinicios, configura KALSHI_API_KEY (o KALSHI_API_KEY_ID) y KALSHI_PRIVATE_KEY en los secretos del servidor. No se requiere contraseña de ALPHA EDGE.</p>
-<div style="display:flex;gap:10px;flex-wrap:wrap;margin-top:15px"><button id="testApi" class="primary">CONECTAR</button></div><div class="notice"><span id="connectionNotice">Cuenta sin conectar.</span></div>
+<p class="muted">El saldo es ficticio. Las cotizaciones UP y DOWN vienen del libro público de Polymarket.</p>
+<div style="display:flex;gap:10px;flex-wrap:wrap;margin-top:15px"><button id="testApi" class="primary">PROBAR CONEXIÓN</button></div>
+<div class="notice"><span id="connectionNotice">Esperando mercado.</span></div>
 </div>
 </article>
 </section>
@@ -2868,7 +2026,7 @@ const $=s=>document.querySelector(s),esc=v=>String(v??'—').replace(/[&<>"']/g,
 $('.radar-emblem').src=$('.jc-brand-logo').src;
 const money=v=>v==null?'—':new Intl.NumberFormat('en-US',{style:'currency',currency:'USD'}).format(v),cents=v=>v==null?'—':Number(v).toFixed(1)+'¢';
 const localtime=v=>v?new Date(v).toLocaleTimeString('es-US',{timeZone:'America/New_York',hour12:true}):'—';
-const names={balance:'starting_balance',goal:'daily_goal_dollars',contracts:'contracts',maxTrade:'max_trade_dollars',riskPct:'risk_pct',martingale:'martingale_enabled',martingaleLevels:'martingale_levels',martingaleInitial:'martingale_initial',entries:'max_entries_round',maxEntry:'max_entry_cents',tp:'take_profit_pct',sl:'stop_loss_pct',reverse:'close_on_reverse',fee:'fee_cents_per_contract'};
+const names={balance:'starting_balance',goal:'daily_goal_dollars',contracts:'contracts',maxTrade:'max_trade_dollars',riskPct:'risk_pct',martingale:'martingale_enabled',martingaleLevels:'martingale_levels',martingaleInitial:'martingale_initial',entries:'max_entries_round',maxEntry:'max_entry_cents',tp:'take_profit_pct',sl:'stop_loss_pct',reverse:'close_on_reverse'};
 const titles={resumen:'Resumen',operacion:'Operación y ajustes',entradas:'Entradas',registro:'Registro',senal:'Señal',conexion:'Conexión'};
 let dirty=false,loaded=false,current=null,pending=null,sequence=0,acknowledged=new Set(),endAt=null;
 function post(type,extra={}){window.parent.postMessage({isStreamlitMessage:true,type,...extra},'*')}
@@ -2886,7 +2044,7 @@ function toast(msg){$('#toast').textContent=msg;$('#toast').classList.remove('hi
 function busy(on){for(const s of ['#start','#pause','#close','#testApi','#exportCSV','#settings button[type=submit]'])$(s).disabled=on}
 function action(action,payload={}){if(pending){toast('Esperando confirmación del servidor.');return}let id=Date.now()+'-'+(++sequence)+'-'+Math.random().toString(36).slice(2);pending=id;busy(true);post('streamlit:setComponentValue',{value:{id,action,payload},dataType:'json'});setTimeout(()=>{if(pending===id){pending=null;busy(false);toast('Sin confirmación del servidor. Revisa Registro antes de repetir.')}},25000)}
 document.querySelectorAll('[data-page]').forEach((b,i)=>b.onclick=()=>{document.querySelectorAll('.page').forEach(p=>p.classList.add('hidden'));$('#'+b.dataset.page).classList.remove('hidden');document.querySelectorAll('[data-page]').forEach(n=>n.classList.remove('active'));b.classList.add('active');$('#pageTitle').textContent=titles[b.dataset.page];$('#pageNum').textContent=String(i+1).padStart(2,'0');height()});
-$('#start').onclick=()=>{if(!(current?.execution_mode==='live')||!confirm('¿Iniciar compras reales en Kalshi con los ajustes actuales?'))return;action('command',{command:'start',accept_real:true})};$('#pause').onclick=()=>action('command',{command:'pause'});$('#close').onclick=()=>{if(confirm('¿Pausar compras y cerrar las posiciones del bot en Kalshi?'))action('command',{command:'close'})};
+$('#start').onclick=()=>action('command',{command:'start'});$('#pause').onclick=()=>action('command',{command:'pause'});$('#close').onclick=()=>{if(confirm('¿Pausar entradas y cerrar la posición simulada?'))action('command',{command:'close'})};
 const form=$('#settings');
 let levelLayout='';
 function martingalePreview(){
@@ -2919,18 +2077,7 @@ form.onsubmit=e=>{
   if(!form.elements.balance.disabled)cfg.starting_balance=Number(form.elements.balance.value);
   action('settings',cfg);
 };
-$('#testApi').onclick=()=>{const key_id=$('#apiKey').value.trim(),pem=$('#privateKey').value;if(!key_id||!pem.trim()){toast('Para REAL completa el API Key ID y la clave privada PEM.');return}if(pending)return;let browser_token;
-try {
-  if(!current?.portal_connection){
-  const saved=localStorage.getItem(kalshiBrowserKey);
-  browser_token=/^[0-9a-f]{64}$/.test(saved||'')?saved:Array.from(crypto.getRandomValues(new Uint8Array(32)),b=>b.toString(16).padStart(2,'0')).join('');
-  localStorage.setItem(kalshiBrowserKey,browser_token);
-  }
-} catch {
-  browser_token=undefined;
-  browserNotice='Este navegador bloqueó guardar la conexión.';
-}
-action('connect_real',{environment:'live',accept_real:true,key_id,pem,browser_token})};
+$('#testApi').onclick=()=>action('public');
 $('#exportCSV').onclick=()=>action('export');
 function setText(el,value){
   const text=String(value??'');
@@ -3013,7 +2160,7 @@ function drawRoundPrice(state,now=Date.now()){
   const key=JSON.stringify([canvas.clientWidth,canvas.clientHeight,window.devicePixelRatio,series,state?.target,!!fresh,nearClose]);
   if(key===chartKey)return;
   chartKey=key;
-  const source=series?.source==='COINBASE'?'Coinbase':'Kalshi';
+  const source=series?.source==='KRAKEN'?'Kraken':'Coinbase';
   setText($('#chartStatus'),fresh?source+' en vivo':latest?'Último dato de '+source:'Esperando precio BTC');
   setText($('#chartPriceSource'),latest?'BTC actual · '+source:'BTC actual');
   setText($('#chartTarget'),money(state?.target));
@@ -3106,7 +2253,7 @@ function paintRoundPrice(state,fresh,frame,nearClose=false){
     const ty=visibleTarget?y(target):target>high?top-9:bottom+5;
     ctx.strokeStyle=gold;ctx.setLineDash(visibleTarget?[5,5]:[]);
     ctx.beginPath();ctx.moveTo(left,ty);ctx.lineTo(right,ty);ctx.stroke();ctx.setLineDash([]);
-    const label=visibleTarget?'Target Kalshi':target>high?'Target Kalshi ↑':'Target Kalshi ↓';
+    const label=visibleTarget?'Objetivo Polymarket':target>high?'Objetivo Polymarket ↑':'Objetivo Polymarket ↓';
     ctx.textAlign=visibleTarget?'left':'center';
     const width=ctx.measureText(label).width+10;
     const labelX=visibleTarget?left+5:(left+right)/2;
@@ -3174,32 +2321,13 @@ function showRadarProgress(progress){
   radar.style.setProperty('--ring-progress',progress+'%');
   radar.style.setProperty('--radar-angle',progress*3.6+'deg');
 }
-function tradeGroup(trade){
-  // Partial fills keep the original entry evidence when the remaining row is split off.
-  try{
-    const entry=JSON.parse(trade.entry_evidence||'{}');
-    const order=entry?.client_order_id||entry?.order_id;
-    if(order)return 'entry:'+order;
-  }catch{}
-  return 'trade:'+trade.id;
-}
 function recentWinningClose(snapshot,now){
-  if(!(snapshot.execution_mode==='live'))return null;
-  const openGroups=new Set(snapshot.positions.map(tradeGroup));
-  const closedGroups=new Map();
-  for(const trade of snapshot.trades){
-    if(!trade.closed)continue;
-    const group=tradeGroup(trade);
-    if(openGroups.has(group))continue;
-    const summary=closedGroups.get(group)||{pnl:0,closedAt:0};
-    summary.pnl+=trade.pnl||0;
-    summary.closedAt=Math.max(summary.closedAt,Date.parse(trade.closed)||0);
-    closedGroups.set(group,summary);
-  }
   let latest=null;
-  for(const [group,{pnl,closedAt}] of closedGroups){
-    if(pnl>0&&now-closedAt>=0&&now-closedAt<8000&&(!latest||closedAt>latest.closedAt)){
-      latest={key:group+'@'+closedAt,closedAt,pnl};
+  for(const trade of snapshot.trades){
+    if(!(trade.pnl>0)||!trade.closed)continue;
+    const closedAt=Date.parse(trade.closed);
+    if(now-closedAt>=0&&now-closedAt<8000&&(!latest||closedAt>latest.closedAt)){
+      latest={key:trade.id+'@'+closedAt,closedAt,pnl:trade.pnl};
     }
   }
   return latest;
@@ -3212,11 +2340,6 @@ function updateRadarPosition(snapshot,net,netAtTarget){
     : 0;
   showRadarProgress(progress);
   const radar=$('#radar');
-  if(!(snapshot.execution_mode==='live')){
-    clearTimeout(radarFlashTimer);
-    radar.classList.remove('closed-win');
-    return null;
-  }
   const close=recentWinningClose(snapshot,Date.now());
   if(close&&close.key!==lastRadarClose){
     lastRadarClose=close.key;
@@ -3233,18 +2356,18 @@ function updateRadarPosition(snapshot,net,netAtTarget){
 }
 let settingsSignature='';
 function update(s){current=s;const fresh=s.updated&&Date.now()-Date.parse(s.updated)<15000&&s.status!=='SIN DATOS',active=fresh?s.signal:null;
-const entryStatus=!(s.execution_mode==='live')?'SIN CONEXIÓN A KALSHI':s.running?'ACTIVO':'ENTRADAS PAUSADAS';
-setText($('#status'),entryStatus);setText($('#sideStatus'),entryStatus);$('#radar').classList.toggle('paused',!fresh);showRadarSignal(active);setText($('#activeSignal'),active||'ESPERANDO');setText($('#firstSignal'),s.first_signal||'—');setText($('#marketLabel'),fresh?(s.book?.source==='websocket'?' · WEBSOCKET ACTIVO':' · DATOS ACTIVOS'):' · SIN DATOS');setText($('#feedStatus'),fresh?'● Mercado conectado':'● Esperando datos');const linked=(s.execution_mode==='live');
-const pauseDetails=linked&&!s.running&&s.pause_reason?s.pause_reason+' · ':'';
-const positionDetails=linked&&!s.running&&s.positions.length?'Posición abierta registrada · ':'';
-setText($('#liveMessage'),((s.mode||'REAL')+' · ')+pauseDetails+positionDetails+s.message);$('#start').disabled=!!pending||!linked;setText($('#executionModeLabel'),'● '+(s.mode||'REAL'));setText($('#executionFooter'),s.mode||'ENTORNO REAL');setText($('#accountTypeLabel'),linked?'Cuenta de Kalshi conectada':'Cuenta REAL sin conectar');$('#positionNote').dataset.connected=String(linked);
+const entryStatus=s.running?'ACTIVO':'ENTRADAS PAUSADAS';
+setText($('#status'),entryStatus);setText($('#sideStatus'),entryStatus);$('#radar').classList.toggle('paused',!fresh);showRadarSignal(active);setText($('#activeSignal'),active||'ESPERANDO');setText($('#firstSignal'),s.first_signal||'—');setText($('#marketLabel'),fresh&&s.book?' · POLYMARKET ACTIVO':' · SIN DATOS');setText($('#feedStatus'),fresh&&s.book?'● Mercado conectado':'● Esperando datos');
+const pauseDetails=!s.running&&s.pause_reason?s.pause_reason+' · ':'';
+const positionDetails=!s.running&&s.positions.length?'Posición abierta registrada · ':'';
+setText($('#liveMessage'),((s.mode||'SIMULACIÓN')+' · ')+pauseDetails+positionDetails+s.message);$('#start').disabled=!!pending;setText($('#executionModeLabel'),'● '+(s.mode||'SIMULACIÓN'));setText($('#executionFooter'),s.mode||'SIMULACIÓN');setText($('#accountTypeLabel'),'Saldo ficticio · Polymarket');$('#positionNote').dataset.connected='true';
 setText($('#radarNotice'),(s.retention||'Pausar entradas mantiene las salidas. Cerrar todo espera liquidez y precios actuales.')+' · '+(s.market?.ticker||'Sin ronda verificada'));setText($('#entryLimit'),s.settings.max_entry_cents+' ¢');setText($('#goalDisplay'),money(s.settings.daily_goal_dollars));setText($('#sessionTime'),'MIAMI · '+localtime(new Date().toISOString()));
 let metrics=document.querySelectorAll('[data-metric]');[s.totals.accumulated,s.totals.realized].forEach((value,i)=>{setText(metrics[i],(value>0?'+':'')+money(value));metrics[i].style.color=value>0?'#34d399':value<0?'#f87171':'inherit'});let progress=s.settings.daily_goal_dollars?Math.max(0,Math.min(100,s.totals.accumulated/s.settings.daily_goal_dollars*100)):0;$('.performance .strength i').style.width=progress+'%';setText($('#progressText'),progress.toFixed(0)+'% · '+s.totals.completed+' cerradas');updateGoalRing(s.totals.realized,s.settings.daily_goal_dollars);
-let count=s.positions.reduce((n,p)=>n+p.quantity,0);setText($('#openContracts'),count+' CONTRATOS');let net=0,netAtTarget=0,hasTarget=true,marked=true;for(const p of s.positions){if(!fresh||p.ticker!==s.market?.ticker){marked=false;break}let left=p.quantity,value=0;for(const [price,n]of s.book?.[p.side]?.bids||[]){let take=Math.min(left,n);left-=take;value+=take*price;if(left<=0)break}if(left>0){marked=false;break}const fees=p.entry_fee+s.settings.fee_cents_per_contract*p.quantity/100;
+let count=s.positions.reduce((n,p)=>n+p.quantity,0);setText($('#openContracts'),Number(count.toFixed(2))+' CONTRATOS');let net=0,netAtTarget=0,hasTarget=true,marked=true;for(const p of s.positions){if(!fresh||p.ticker!==s.market?.ticker){marked=false;break}let left=p.quantity,value=0,fees=p.entry_fee;const rate=s.book?.fee_rate,exponent=s.book?.fee_exponent;if(rate==null||exponent==null){marked=false;break}for(const [price,n]of s.book?.[p.side]?.bids||[]){let take=Math.min(left,n);left-=take;value+=take*price;const prob=price/100;fees+=take*rate*(prob*(1-prob))**exponent;if(left<=1e-9)break}if(left>1e-9){marked=false;break}
   net+=(value-p.entry*p.quantity)/100-fees;
   const target=p.tp_pct??s.settings.take_profit_pct;
   hasTarget=hasTarget&&target>0&&target<=100;
-  netAtTarget+=(target-p.entry)*p.quantity/100-fees;
+  const prob=target/100;netAtTarget+=(target-p.entry)*p.quantity/100-p.entry_fee-p.quantity*rate*(prob*(1-prob))**exponent;
 }
 const recentClose=updateRadarPosition(s,marked?net:null,hasTarget?netAtTarget:null);
 const openPosition=s.positions[0];
@@ -3256,15 +2379,15 @@ setText($('#positionResultLabel'),closedPosition?'GANANCIA REALIZADA':'GANANCIA 
 setText($('#positionPaid'),money(s.positions.reduce((total,p)=>total+p.entry*p.quantity/100+p.entry_fee,0)));
 setText($('#unrealized'),closedPosition?'+'+money(closedPosition.pnl):marked?((net>0?'+':'')+money(net)):'—');
 $('#unrealized').style.color=closedPosition||(marked&&openPosition&&net>0)?'#34d399':marked&&openPosition&&net<0?'#f87171':'inherit';
-setText($('#positionNote'),closedPosition?'Cierre confirmado por Kalshi':openPosition?(marked?'Neto estimado · comisiones de salida estimadas':'Esperando liquidez / liquidación'):'Sin operaciones');
-setText($('#cashLabel'),'Disponible del bot: '+money(s.totals.cash)+(linked?' · Cuenta: '+money(s.account_balance):''));
+setText($('#positionNote'),closedPosition?'Cierre simulado registrado':openPosition?(marked?'Neto estimado · comisiones de salida estimadas':'Esperando liquidez / liquidación'):'Sin operaciones');
+setText($('#cashLabel'),'Saldo ficticio disponible: '+money(s.totals.cash));
 const signature=JSON.stringify(s.settings);
 if(!loaded||(!dirty&&settingsSignature!==signature)){settingsSignature=signature;for(const [name,key]of Object.entries(names)){let el=form.elements[name];if(el.type==='checkbox')el.checked=s.settings[key];else {let raw=s.settings[key];let value=(raw!==undefined&&raw!==null&&Number.isFinite(Number(raw)))?Number(raw):(name==='tp'?90:name==='sl'?10:Number(el.value)||0);if(el.tagName==='SELECT'){for(const o of Array.from(el.options)){if(!Number.isFinite(Number(o.value))||o.textContent.includes('undefined')||o.textContent.includes('NaN'))o.remove()}if(!Array.from(el.options).some(o=>Number(o.value)===value)){let option=document.createElement('option');option.value=String(value);option.textContent=value===0?'Desactivado':(name==='sl'?'−':'+')+value+'%';el.add(option)}}if(el.value!==String(value))el.value=String(value)}}loaded=true;setText($('#savedState'),'AJUSTES DEL SERVIDOR')}form.elements.balance.disabled=s.running||s.positions.length>0;
 martingalePreview();
 setRows($('#entriesRows'),s.trades.map(t=>'<tr><td>'+localtime(t.opened)+'</td><td>'+esc(t.ticker)+'</td><td>'+esc(t.side)+'</td><td>'+t.quantity+'</td><td>'+cents(t.entry)+'</td><td>'+esc(t.reason||'ABIERTA')+(t.closed?' · '+money(t.pnl):'')+'</td></tr>').join(''));$('#entriesEmpty').classList.toggle('hidden',s.trades.length>0);
 setRows($('#logs'),s.events.map(e=>'<tr><td>'+localtime(e.at)+'</td><td>'+esc(e.kind)+'</td><td>'+esc(e.message)+'</td></tr>').join(''));
 setText($('#signalTitle'),active||(!fresh?'ESPERANDO DATOS':'ANALIZANDO'));setText($('#signalDetail'),s.quality||s.message);setText($('#signalDirection'),active||'—');setText($('#signalFirst'),s.first_signal||'—');setText($('#btcPrice'),money(s.price));setText($('#targetPrice'),money(s.target));
-endAt=s.market?.close_time?Date.parse(s.market.close_time):null;setText($('#connectionNotice'),(browserNotice||s.connection?.message||'Cuenta sin conectar.')+(s.pending_orders?' · ÓRDENES PENDIENTES: '+s.pending_orders:''));height();tick()}
+endAt=s.market?.close_time?Date.parse(s.market.close_time):null;setText($('#connectionNotice'),s.connection?.message||'Esperando mercado.');height();tick()}
 function tick(){
   const now=Date.now();
   drawRoundPrice(current,now);
@@ -3275,8 +2398,8 @@ function tick(){
     const n=prices?.[side];
     return quoteFresh && Number.isFinite(n) && n>=0 && n<=100 ? n+'%' : '—';
   };
-  setText($('#kalshiUp'),quote('UP'));
-  setText($('#kalshiDown'),quote('DOWN'));
+  setText($('#polymarketUp'),quote('UP'));
+  setText($('#polymarketDown'),quote('DOWN'));
 
   const sec=Number.isFinite(endAt)?Math.max(0,Math.floor((endAt-now)/1000)):null;
   const remaining=sec===null?'—':String(Math.floor(sec/60)).padStart(2,'0')+':'+String(sec%60).padStart(2,'0');
@@ -3290,31 +2413,7 @@ function tick(){
     showRadarProgress(0);
   }
 }
-const kalshiBrowserKey='alpha-edge-kalshi-connection-v1';
-let restoreAttempted=false;
-let browserNotice='';
-function setBrowserNotice(message){
-  browserNotice=message;
-  setText($('#connectionNotice'),message);
-}
-function restoreKalshiConnection(snapshot){
-  if(restoreAttempted||!snapshot||snapshot.portal_connection||(snapshot.execution_mode==='live')||pending)return;
-  restoreAttempted=true;
-  try {
-    const token=localStorage.getItem(kalshiBrowserKey);
-    if(token)action('restore_connection',{token});
-    else setBrowserNotice('Este navegador todavía no tiene una conexión guardada.');
-  } catch {
-    setBrowserNotice('Este navegador bloqueó recuperar la conexión.');
-  }
-}
-window.addEventListener('message',e=>{if(e.source!==window.parent||e.data?.type!=='streamlit:render')return;window.__lastRender=Date.now();const args=e.data.args||{};let reply=args.reply;if(reply&&acknowledged.has(reply.id))reply=null;if(reply?.ok&&reply.kind==='connect_real'){
-  $('#privateKey').value='';
-  $('#apiKey').value='';
-  if(reply.browser_connection_saved)setBrowserNotice('Conexión guardada en este navegador.');
-}if(reply?.kind==='restore_connection'){
-  setBrowserNotice(reply.message);
-}if(reply&&reply.ok&&reply.kind==='settings'){dirty=false;loaded=false;if(reply.saved_settings){if(args.snapshot)args.snapshot.settings=reply.saved_settings;form.elements.goal.value=String(reply.saved_settings.daily_goal_dollars);$('#goalDisplay').textContent=money(reply.saved_settings.daily_goal_dollars)}}if(args.snapshot)update(args.snapshot);if(reply&&reply.id&&!acknowledged.has(reply.id)){acknowledged.add(reply.id);if(acknowledged.size>100)acknowledged.delete(acknowledged.values().next().value);if(pending===reply.id){pending=null;busy(false)}if(reply.csv){let a=document.createElement('a');a.href=URL.createObjectURL(new Blob(['\ufeff'+reply.csv],{type:'text/csv;charset=utf-8'}));a.download='alpha_historial.csv';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),2000)}toast(reply.message);post('streamlit:setComponentValue',{value:{id:'ack-'+reply.id,action:'ack',payload:{}},dataType:'json'})}restoreKalshiConnection(args.snapshot);});
+window.addEventListener('message',e=>{if(e.source!==window.parent||e.data?.type!=='streamlit:render')return;window.__lastRender=Date.now();const args=e.data.args||{};let reply=args.reply;if(reply&&acknowledged.has(reply.id))reply=null;if(reply&&reply.ok&&reply.kind==='settings'){dirty=false;loaded=false;if(reply.saved_settings){if(args.snapshot)args.snapshot.settings=reply.saved_settings;form.elements.goal.value=String(reply.saved_settings.daily_goal_dollars);$('#goalDisplay').textContent=money(reply.saved_settings.daily_goal_dollars)}}if(args.snapshot)update(args.snapshot);if(reply&&reply.id&&!acknowledged.has(reply.id)){acknowledged.add(reply.id);if(acknowledged.size>100)acknowledged.delete(acknowledged.values().next().value);if(pending===reply.id){pending=null;busy(false)}if(reply.csv){let a=document.createElement('a');a.href=URL.createObjectURL(new Blob(['\ufeff'+reply.csv],{type:'text/csv;charset=utf-8'}));a.download='alpha_historial.csv';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),2000)}toast(reply.message);post('streamlit:setComponentValue',{value:{id:'ack-'+reply.id,action:'ack',payload:{}},dataType:'json'})}});
 window.addEventListener('resize',height);if(typeof ResizeObserver!=='undefined')new ResizeObserver(height).observe(document.body);setInterval(tick,1000);post('streamlit:componentReady',{apiVersion:1});height();requestAnimationFrame(()=>{lastHeight=0;height()});setTimeout(()=>{lastHeight=0;height()},500);
 /* Vigilante de conexión: si el servidor deja de enviar datos (iPhone en segundo plano, red caída), recarga sola. */
 window.__lastRender=Date.now();window.__lastRevive=0;
@@ -3325,293 +2424,93 @@ document.addEventListener('visibilitychange',()=>{if(!document.hidden&&Date.now(
 </script></body></html>
 """
 
-class PanelQuotes:
-    """Solo para las tarjetas. Comparte una consulta pública entre sesiones."""
-    def __init__(self):
-        self.lock = threading.Lock()
-        self.public = MarketData()
-        self.cached = None
-        self.busy = False
-        self.next_read = 0
-
-    def refresh(self, ticker, started):
-        try:
-            book = self.public.book(ticker, depth=1)
-            with self.lock:
-                self.cached = dict(book, at=started)
-        except Exception:
-            # La última lectura caduca aunque Kalshi deje de responder.
-            pass
-        finally:
-            with self.lock:
-                self.busy = False
-                self.next_read = max(self.next_read, self.public.retry_at)
-
-    def read(self, feed, state):
-        market = state.get('market') or {}
-        ticker = market.get('ticker')
-        if not ticker or not engine.get_seconds_remaining(market):
-            return None
-        stream = getattr(feed, 'stream', None)
-        live = stream.latest(ticker) if stream else None
-        now = time.monotonic()
-        with self.lock:
-            candidates = [b for b in (live, self.cached, state.get('book'))
-                          if b and b.get('ticker') == ticker and 0 <= now-b['at'] < 3]
-            if (not live or now-live['at'] >= 1) and not self.busy and now >= self.next_read:
-                self.busy = True
-                self.next_read = now + 0.9
-                threading.Thread(target=self.refresh, args=(ticker, now), daemon=True).start()
-        if not candidates:
-            return None
-        best = max(candidates, key=lambda b: b['at'])
-        result = {'ticker':ticker, 'expires':int((time.time()+3-(now-best['at']))*1000)}
-        for side in ('UP','DOWN'):
-            asks = best[side]['asks']
-            result[side] = round(asks[0][0], 2) if asks else None
-        return result
-
-
-_panel_quotes = PanelQuotes()
-
-
 class Controller:
-    def __init__(self,bot):
-        self.bot=bot
-        self.connection_root=bot
-        self.seen={}
-        self.connection={'message':'Cuenta REAL de Kalshi pendiente de conectar.'}
-    def restore_browser_connection(self, token):
-        if getattr(self.connection_root, 'portal_account_locks', None) is not None:
-            raise ValueError('La conexión del portal se recupera con tu sesión privada.')
-        if not isinstance(token,str) or len(token) not in (43,64) or not token.isascii():
-            raise ValueError('Conecta Kalshi de nuevo.')
-        digest=hashlib.sha256(token.encode()).hexdigest()
-        root=self.connection_root
-        with root.lock:
-            for linked in getattr(root,'connected_accounts',{}).values():
-                stored=getattr(linked,'browser_token_hash','')
-                if not linked.stop_event.is_set() and hmac.compare_digest(stored,digest):
-                    self.bot=linked
-                    self.connection={'message':'Cuenta REAL recuperada en este navegador.',
-                                     'environment':'live'}
-                    return
-        raise ValueError('Conecta Kalshi de nuevo. La conexión anterior ya no está disponible.')
+    def __init__(self, bot):
+        self.bot = bot
+        self.seen = {}
+        self.connection = {}
 
-    def handle(self,event):
-        if not isinstance(event,dict) or event.get('action')=='ack':
+    def handle(self, event):
+        if not isinstance(event, dict) or event.get('action') == 'ack':
             return None
-        action=event.get('action');event_id=event.get('id')
-        if not isinstance(event_id,str) or len(event_id)>160:
+        action, event_id = event.get('action'), event.get('id')
+        if not isinstance(event_id, str) or len(event_id) > 160:
             return None
         if event_id in self.seen:
             return self.seen[event_id]
-        reply={'id':event_id,'ok':True,'kind':action}
+        reply = {'id':event_id, 'ok':True, 'kind':action}
         try:
-            payload=event.get('payload',{})
-            if not isinstance(payload,dict):raise ValueError('Solicitud inválida.')
-            if action=='command':
-                if not isinstance(self.bot,ConnectedBot):raise ValueError('Conecta la cuenta REAL de Kalshi antes de operar.')
-                command=payload.get('command')
-                if command=='start' and payload.get('accept_real') is not True:
-                    raise ValueError('Confirma el inicio de las compras reales.')
+            payload = event.get('payload', {})
+            if not isinstance(payload, dict):
+                raise ValueError('Solicitud inválida.')
+            if action == 'command':
+                command = payload.get('command')
                 self.bot.command(command)
-                reply['message']={'start':'Operaciones en Kalshi activadas.','pause':'Entradas pausadas; salidas vigiladas.',
-                                  'close':'Cierre solicitado; esperando liquidez actual.'}[command]
-            elif action=='settings':
-                self.bot.save_settings(payload);reply['saved_settings']=dict(self.bot.settings);reply['message']='Ajustes guardados. Meta acumulada: $'+str(self.bot.settings['daily_goal_dollars'])+' de ganancia; no se reinicia cada día.'
-            elif action=='public':
-                market=self.bot.feed.current();book=self.bot.feed.book(market['ticker'])
-                reply['message']='Kalshi responde: '+market['ticker']
-                self.connection={'message':'Consulta pública verificada: '+market['ticker'],'verified_at':stamp()}
-            elif action=='connect_real':
-                self.auto_disabled=False
-                self.connection=_connect_kalshi(self,payload)
-                token=payload.get('browser_token')
-                valid_token=getattr(self.connection_root,'portal_account_locks',None) is None and isinstance(token,str) and len(token)==64 and all(c in '0123456789abcdef' for c in token)
-                if valid_token:
-                    with self.connection_root.lock:
-                        self.bot.browser_token_hash=hashlib.sha256(token.encode()).hexdigest()
-                reply.update(message=self.connection['message'], browser_connection_saved=valid_token)
-            elif action=='restore_connection':
-                if not isinstance(self.bot,ConnectedBot):
-                    self.restore_browser_connection(payload.get('token'))
-                reply['message']='Cuenta REAL recuperada.'
-            elif action=='sync_account':
-                if not isinstance(self.bot,ConnectedBot):raise ValueError('Primero conecta una cuenta de Kalshi.')
+                reply['message'] = {'start':'Simulación activada.', 'pause':'Entradas pausadas; salidas vigiladas.',
+                                    'close':'Cierre solicitado; esperando liquidez actual.'}[command]
+            elif action == 'settings':
+                self.bot.save_settings(payload)
+                reply.update(saved_settings=dict(self.bot.settings), message='Ajustes guardados.')
+            elif action == 'public':
+                snapshot = self.bot.view()
+                book = snapshot.get('book')
+                if not book or time.monotonic()-book['at'] >= 5:
+                    raise ValueError('Esperando cotizaciones vigentes de Polymarket.')
+                reply['message'] = 'Cotizaciones verificadas · '+book['ticker']
+                self.connection = {'message':reply['message']}
+            elif action == 'export':
+                stream = io.StringIO()
+                writer = csv.writer(stream)
                 with self.bot.lock:
-                    self.bot.reconcile_orders()
-                    self.bot.account_cash=self.bot.account.balance();self.bot.balance_at=time.monotonic()
-                    unresolved=len(self.bot.pending_orders())
-                reply['message']=f'Sincronizado. Órdenes por confirmar: {unresolved}.'
-            elif action=='export':
-                stream=io.StringIO();writer=csv.writer(stream)
-                with self.bot.lock:
-                    cursor=self.bot.db.execute('SELECT * FROM trades ORDER BY id')
-                    writer.writerow([x[0] for x in cursor.description]);writer.writerows(cursor.fetchall())
-                reply.update(csv=stream.getvalue(),message='Historial completo exportado.')
+                    cursor = self.bot.db.execute('SELECT * FROM trades ORDER BY id')
+                    writer.writerow([x[0] for x in cursor.description])
+                    writer.writerows(cursor.fetchall())
+                reply.update(csv=stream.getvalue(), message='Historial completo exportado.')
             else:
                 raise ValueError('Acción desconocida.')
-        except ValueError as e:
-            reply.update(ok=False,message=str(e))
-        except Exception as exc:
-            if action=='connect_real':
-                stage=getattr(self,'connection_stage','preparar la conexión')
-                if isinstance(exc,ImportError):
-                    message='Falta cryptography en el servidor. Añade cryptography>=43,<47 a requirements.txt y vuelve a desplegar.'
-                elif isinstance(exc,(OSError,sqlite3.Error)):
-                    message=f'No se pudo preparar el historial de Kalshi ({type(exc).__name__}). Comprueba que ALPHA_DB apunte a una carpeta escribible.'
-                else:
-                    # Report type/stage only: raw exceptions may contain credentials.
-                    message=f'No se pudo conectar al {stage} ({type(exc).__name__}). No se activaron compras.'
-                reply.update(ok=False,message=message)
-            else:
-                reply.update(ok=False,message='No se pudo completar la operación. No se confirmó el cambio.')
-        if action=='connect_real':
-            self.connection={**self.connection,'message':reply['message'],
-                             'state':'connected' if reply['ok'] else 'error','checked_at':stamp()}
-        self.seen[event_id]=reply
-        if len(self.seen)>500:self.seen.pop(next(iter(self.seen)))
+        except (ValueError, OSError, sqlite3.Error) as exc:
+            reply.update(ok=False, message=str(exc))
+        self.seen[event_id] = reply
+        if len(self.seen) > 500:
+            self.seen.pop(next(iter(self.seen)))
         return reply
+
     def snapshot(self):
-        result=self.bot.view()
-        result["panel_quotes"] = _panel_quotes.read(self.bot.feed, result)
-        with self.bot.lock:
-            result['has_trades']=bool(self.bot.db.execute('SELECT 1 FROM trades LIMIT 1').fetchone())
-        result['portal_connection'] = getattr(self.connection_root, 'portal_account_locks', None) is not None
-        result['connection']=self.connection.copy()
-        if getattr(self.bot, 'auth_error', None):
-            result['connection'].update(message=self.bot.auth_error, state='error')
-        result['mode']='REAL'
-        if not isinstance(self.bot,ConnectedBot):
-            result.update(running=False,execution_mode=None)
-            if result.get('status') != 'SIN DATOS':
-                result['message']='Modo señales · '+str(result.get('message') or '')+' · conecta una cuenta solo para operar en real.'
-            result['totals']={k:0 for k in result['totals']}
-            result['has_trades']=False
-        # Strategy inputs remain server-side, never sent to the terminal.
-        for key in ('rsi', 'ema', 'metrics', 'candidate'):
-            result.pop(key, None)
-        result['quality'] = 'SEÑAL CONFIRMADA' if result.get('signal') in ('UP', 'DOWN') else 'ANALIZANDO MERCADO'
-        for event in result.get('events', []):
-            if isinstance(event.get('message'), str):
-                event['message'] = event['message'].replace('Esperando señal vigente y UT a favor.', 'Esperando señal vigente.').replace('UT + IMPULSO RÁPIDO', 'SEÑAL CONFIRMADA').replace('esperando UT a favor o datos válidos', 'esperando condiciones de entrada')
+        result = self.bot.view()
+        book = result.get('book')
+        market = result.get('market')
+        age = time.monotonic()-book['at'] if book else math.inf
+        if book and age < 5 and engine.get_seconds_remaining(market):
+            result['panel_quotes'] = {'ticker':book['ticker'], 'expires':int((time.time()+5-age)*1000)}
+            for side in ('UP','DOWN'):
+                asks = book[side]['asks']
+                result['panel_quotes'][side] = round(asks[0][0], 2) if asks else None
+        result['connection'] = self.connection or {'message':'Precios públicos conectados.' if 'panel_quotes' in result
+                                                   else 'Esperando cotizaciones de Polymarket.'}
         return result
-
-
-
-def _saved_kalshi_credentials(secrets_source=None):
-    def read(name):
-        value=os.environ.get(name)
-        if value is None and secrets_source is not None:
-            try:value=secrets_source.get(name,'')
-            except Exception:value=''
-        return value.strip() if isinstance(value,str) else ''
-    # Accept both common names for the Kalshi API key ID.
-    key_id=read('KALSHI_API_KEY') or read('KALSHI_API_KEY_ID')
-    pem=read('KALSHI_PRIVATE_KEY')
-    # Accept multiline secrets as well as escaped newlines in environment values.
-    return key_id,pem.replace('\\n','\n')
-
-def _auto_connect_saved(controller,credentials):
-    if getattr(controller,'auto_disabled',False) or isinstance(controller.bot,ConnectedBot):return
-    key_id,pem=credentials
-    root=controller.connection_root
-    with root.lock:
-        if not key_id and not pem:
-            live_accounts = [bot for bot in getattr(root, 'connected_accounts', {}).values()
-                             if not bot.stop_event.is_set()]
-            if len(live_accounts) == 1:
-                controller.bot = live_accounts[0]
-                controller.connection = {
-                    'message': 'Cuenta REAL recuperada al volver a Streamlit.',
-                    'environment': 'live',
-                }
-            elif len(live_accounts) > 1:
-                controller.connection = {
-                    'message': 'Hay varias cuentas activas en el servidor. Selecciona una al conectar.',
-                }
-            return
-        if time.monotonic()<getattr(root,'saved_retry_at',0):return
-        if not key_id or not pem:
-            controller.connection={'message':'Completa KALSHI_API_KEY_ID y KALSHI_PRIVATE_KEY en los secretos del servidor.'}
-            return
-        if root.running:return
-        identity=hashlib.sha256(('live:'+key_id).encode()).hexdigest()[:24]
-        linked=getattr(root,'connected_accounts',{}).get(identity)
-        if linked is not None and not linked.stop_event.is_set():
-            controller.bot=linked
-            controller.connection={'message':'Cuenta REAL conectada con las claves guardadas en el servidor.','environment':'live'}
-            return
-        try:
-            controller.connection=_connect_kalshi(controller,dict(environment='live',accept_real=True,key_id=key_id,pem=pem))
-            controller.connection['message']='Cuenta REAL conectada automáticamente. Entradas pausadas; pulsa INICIAR para comprar.'
-        except Exception as exc:
-            root.saved_retry_at=max(time.monotonic()+30,getattr(controller,'connect_retry_at',0))
-            message=str(exc) if isinstance(exc,ValueError) else 'No se pudo completar la conexión automática.'
-            controller.connection={'message':message+' Se reintentará automáticamente en al menos 30 segundos.','state':'error'}
-
-
-
-def _refresh_runtime_bot(root):
-    """Rebind cached resources after Streamlit re-executes class definitions."""
-    with root.lock:
-        root.settings={key:root.settings.get(key,value) for key,value in DEFAULTS.items()}
-        root.feed.__class__=MarketData
-        for linked in getattr(root,'connected_accounts',{}).values():
-            with linked.lock:
-                linked.__class__=ConnectedBot
-                linked.account.__class__=KalshiAccount
-                linked.feed.__class__=AccountMarketData
-                if not hasattr(linked, 'credentials_lock'):
-                    linked.credentials_lock = threading.RLock()
-                    linked.auth_error = None
-                if linked.feed.stream and not hasattr(linked.feed.stream, 'retired'):
-                    linked.feed.stream.retired = threading.Event()
-    root.start_worker()
-    return root
-
 
 
 def _runtime_registry():
     # This module survives Streamlit script reruns and cache invalidation.
     import sys
-    candidate=types.ModuleType('_alpha_edge_runtime_real_only')
+    candidate=types.ModuleType('_alpha_edge_polymarket_paper')
     candidate.lock=threading.RLock()
     candidate.bots={}
     return sys.modules.setdefault(candidate.__name__,candidate)
 
 
 def _shared_runtime_bot(db_path=None):
-    db=Path(db_path or os.environ.get('ALPHA_DB',ROOT/'data'/'alpha.sqlite3'))
-    db=db.resolve()
+    if db_path is None:
+        db = Path(os.environ.get('POLYMARKET_PAPER_DB', ROOT/'data'/'polymarket_paper.sqlite3')).resolve()
+    else:
+        source = Path(db_path).resolve()
+        db = source.with_name(source.stem+'.polymarket-paper.sqlite3')
     key=str(db)
     registry=_runtime_registry()
     with registry.lock:
         bot=registry.bots.get(key)
         if bot is not None:
-            return _refresh_runtime_bot(bot)
-        # Recover a worker from the preceding script version in this process.
-        # Keep its ledger and file lock; never bypass a lock held elsewhere.
-        matches={}
-        for worker in threading.enumerate():
-            owner=getattr(getattr(worker,'_target',None),'__self__',None)
-            held=getattr(owner,'_process_lock',None)
-            if (owner is None or held is None or held.closed or
-                    type(owner).__name__ != 'Bot'):
-                continue
-            if Path(held.name).resolve()==Path(key+'.lock'):
-                matches[id(owner)]=owner
-        if len(matches)>1:
-            raise RuntimeError('Hay motores antiguos duplicados. Reinicia la app una vez para cargar esta versión.')
-        if matches:
-            bot=next(iter(matches.values()))
-            workers=[t for t in threading.enumerate()
-                     if getattr(getattr(t,'_target',None),'__self__',None) is bot]
-            if len(workers)>1:
-                raise RuntimeError('Hay motores antiguos duplicados. Reinicia la app una vez para cargar esta versión.')
-            registry.bots[key]=bot
-            return _refresh_runtime_bot(bot)
+            return bot
         db.parent.mkdir(parents=True,exist_ok=True)
         held=open(key+'.lock','a+')
         bot=None
@@ -3647,7 +2546,7 @@ def streamlit_main(*, db_path=None, access_allowed=None, session_allowed=None):
     import streamlit.components.v1 as components
     import tempfile
     if db_path is None:
-        st.set_page_config(page_title='ALPHA EDGE · BTC 15 MIN',layout='wide',initial_sidebar_state='collapsed')
+        st.set_page_config(page_title='ALPHA EDGE · Polymarket BTC 15 MIN',layout='wide',initial_sidebar_state='collapsed')
     st.markdown(
         '''
         <style>
@@ -3665,29 +2564,14 @@ def streamlit_main(*, db_path=None, access_allowed=None, session_allowed=None):
     )
     try:
         bot=_shared_runtime_bot(db_path)
-        bot.access_allowed = access_allowed
-        if db_path is not None:
-            bot.portal_account_locks = Path(db_path).parent.parent / "kalshi-locks"
     except (OSError,RuntimeError):
-        st.error('El motor anterior sigue ocupando el historial. Reinicia la app para cargar esta versión.')
+        st.error('No se pudo abrir el historial de simulación. Comprueba que la carpeta sea escribible y que solo haya una instancia.')
         st.stop()
     controller=st.session_state.get('alpha_controller')
-    if controller is None or controller.connection_root is not bot:
+    if controller is None or getattr(controller, "bot", None) is not bot:
         controller=Controller(bot)
         st.session_state.alpha_controller=controller
         st.session_state.alpha_reply=None
-    controller.__class__=Controller
-    if db_path is not None and controller.bot is bot:
-        with bot.lock:
-            linked = getattr(bot, 'portal_connection', None)
-            if linked is None:
-                accounts = list(getattr(bot, 'connected_accounts', {}).values())
-                linked = accounts[0] if len(accounts) == 1 else None
-            if linked is not None and not linked.stop_event.is_set():
-                controller.bot = linked
-                controller.connection = {'message':'Conexión de Kalshi recuperada para tu usuario.', 'environment':'live'}
-    # Leer las credenciales guardadas al iniciar; ALPHA EDGE no requiere contraseña.
-    credentials = None if db_path is not None else _saved_kalshi_credentials(st.secrets)
     digest=hashlib.sha256(_TERMINAL_HTML.encode()).hexdigest()[:16]
     directory=Path(tempfile.gettempdir())/('alpha_terminal_'+digest)
     directory.mkdir(parents=True,exist_ok=True)
@@ -3701,8 +2585,6 @@ def streamlit_main(*, db_path=None, access_allowed=None, session_allowed=None):
                 or (access_allowed is not None and not access_allowed())):
             st.session_state.pop('portal_bot_open', None)
             st.rerun()
-        if credentials is not None:
-            _auto_connect_saved(controller,credentials)
         event=terminal(snapshot=controller.snapshot(),reply=st.session_state.get('alpha_reply'),key='alpha_terminal',default=None)
         if isinstance(event,dict) and event.get('action')=='ack':
             st.session_state.alpha_reply=None
