@@ -826,6 +826,7 @@ def round_price_chart(market, signal, previous):
 GAMMA_URL = 'https://gamma-api.polymarket.com'
 BOOKS_URL = 'https://clob.polymarket.com/books'
 ROUND_SECONDS = 900
+BTC_TWAP_SOURCE = 'https://data.chain.link/streams/btc-usd-twap-60s-streams'
 FEE_STEP = Decimal('0.00001')
 SHARE_STEP = Decimal('0.01')
 
@@ -863,8 +864,8 @@ class MarketData:
         if cached:
             observed, market = cached
             if (market['status'] == 'finalized'
-                    or (market['status'] == 'active' and market['target'] is not None
-                        and now.timestamp() < market['ends_at'] and time.monotonic()-observed < 8)):
+                    or (market['status'] == 'active' and now.timestamp() < market['ends_at']
+                        and time.monotonic()-observed < (8 if market['target'] is not None else 2))):
                 return market
         event = self.public(GAMMA_URL+'/events/slug/'+quote(ticker, safe=''))
         if not isinstance(event, dict) or event.get('slug') != ticker:
@@ -893,10 +894,13 @@ class MarketData:
         fees = raw.get('feeSchedule') or {}
         rate = _plan_number(fees.get('rate')) if raw.get('feesEnabled') else 0
         exponent = _plan_number(fees.get('exponent')) if rate else 1
-        target = _plan_number((event.get('eventMetadata') or {}).get('priceToBeat'))
+        metadata = event.get('eventMetadata') or {}
+        target = _plan_number(metadata.get('priceToBeat'))
+        final_price = _plan_number(metadata.get('finalPrice'))
         market = dict(ticker=ticker, open_time=start.isoformat(), close_time=end.isoformat(),
                       starts_at=start.timestamp(), ends_at=end.timestamp(), tokens=tokens,
                       condition_id=raw['conditionId'], target=target if target and target > 0 else None,
+                      final_price=final_price, resolution_source=event.get('resolutionSource'),
                       last_trade_price=_plan_number(raw.get('lastTradePrice')), first_outcome=outcomes[0],
                       fee_rate=rate, fee_exponent=exponent, result=result,
                       status='finalized' if result else 'active' if active else 'closed')
@@ -911,6 +915,17 @@ class MarketData:
         market = (observed_markets or {}).get(ticker) or self.market_details(ticker)
         if market['status'] != 'active' or not market['starts_at'] <= time.time() < market['ends_at']:
             raise ValueError('Esperando que abra la ronda BTC de 15 minutos en Polymarket.')
+        if market['target'] is None and market['resolution_source'] == BTC_TWAP_SOURCE:
+            # Adjacent TWAP rounds share one boundary: the confirmed close of the
+            # previous event is the opening reference of the current event.
+            try:
+                previous = self.market_details(f'btc-updown-15m-{start-ROUND_SECONDS}')
+            except (OSError, ValueError, KeyError, TypeError):
+                return market
+            close_price = previous['final_price']
+            if (previous['status'] == 'finalized' and previous['resolution_source'] == BTC_TWAP_SOURCE
+                    and previous['ends_at'] == market['starts_at'] and close_price is not None and close_price > 0):
+                return dict(market, target=close_price)
         return market
 
     def signal(self, market):
@@ -920,7 +935,15 @@ class MarketData:
             self.candles = engine._fetch_current_btc_candles()
             self.candle_at = time.monotonic()
         candle_source = self.candles.attrs['candle_source']
-        if candle_source == 'KRAKEN':
+        age = (utcnow()-self.candles.iloc[-1]['time'].to_pydatetime()).total_seconds()
+        if not -5 <= age <= 120:
+            raise ValueError('Velas BTC/USD atrasadas: esperando actualización.')
+        price = self.live_price(candle_source)['price']
+        return engine._execution_signal(self.candles, market['target'], engine.get_seconds_remaining(market),
+                                        price, candle_source, market=market, ut_live_price=price)
+
+    def live_price(self, source='COINBASE'):
+        if source == 'KRAKEN':
             tick = requests.get('https://api.kraken.com/0/public/Trades',
                                 params={'pair':'XBTUSD', 'count':1}, timeout=5).json()
             items = next(value for key, value in tick['result'].items() if key != 'last')
@@ -930,11 +953,14 @@ class MarketData:
             tick = requests.get('https://api.exchange.coinbase.com/products/BTC-USD/ticker',
                                 params={'_':int(time.time())}, timeout=5).json()
             price = engine._valid_live_observation(tick['price'], tick['time'], 'COINBASE')
-        age = (utcnow()-self.candles.iloc[-1]['time'].to_pydatetime()).total_seconds()
-        if not -5 <= age <= 120:
-            raise ValueError('Velas BTC/USD atrasadas: esperando actualización.')
-        return engine._execution_signal(self.candles, market['target'], engine.get_seconds_remaining(market),
-                                        price, candle_source, market=market, ut_live_price=price)
+        return {'price':price, 'price_source':source,
+                'price_observed_at':_PRICE_OBSERVATIONS.values[source]}
+
+    def chart_price(self):
+        try:
+            return self.live_price()
+        except (OSError, ValueError, KeyError, TypeError):
+            return self.live_price('KRAKEN')
 
     def book(self, ticker):
         market = self.market_details(ticker)
@@ -1279,6 +1305,12 @@ class Bot:
         except Exception as exc:
             signal = None
             signal_error = str(exc)
+        reading = signal
+        if reading is None:
+            try:
+                reading = self.feed.chart_price()
+            except (OSError, ValueError, KeyError, TypeError):
+                pass
         book = observed_books.get(ticker)
         try:
             if book is None or time.monotonic()-book['at'] >= 4:
@@ -1300,13 +1332,14 @@ class Bot:
             active = None
             message = signal_error or book_error or 'Esperando señal vigente.'
             chart = self.snapshot.get('price_chart')
+            if reading is not None:
+                chart = round_price_chart(market, reading, chart)
             if signal is not None:
                 now = utcnow()
                 engine._confirmation_without_trace(state, signal.get('candidate'), market, remaining, now, signal, book)
                 self.db.execute('INSERT OR REPLACE INTO rounds VALUES (?,?)', (ticker, dumps(state)))
                 self.db.commit()
                 active = state.get('active_direction')
-                chart = round_price_chart(market, signal, chart)
                 if book is not None:
                     for position in self.positions():
                         self.manage(position, book, active, market)
@@ -1321,7 +1354,7 @@ class Bot:
                              'mode':'SIMULACIÓN', 'message':message, 'signal':active,
                              'first_signal':state.get('first_direction'), 'market':market,
                              'seconds_left':engine.get_seconds_remaining(market), 'book':book,
-                             'price':signal['price'] if signal else None, 'target':market['target'],
+                             'price':reading['price'] if reading else None, 'target':market['target'],
                              'quality':'SEÑAL CONFIRMADA' if active else 'ANALIZANDO MERCADO',
                              'updated':stamp(), 'price_chart':chart if chart and chart['ticker']==ticker else None,
                              'retention':state.get('retention_warning')}
@@ -2187,7 +2220,7 @@ function drawRoundPrice(state,now=Date.now()){
   const source=series?.source==='KRAKEN'?'Kraken':'Coinbase';
   setText($('#chartStatus'),fresh?source+' en vivo':latest?'Último dato de '+source:'Esperando precio BTC');
   setText($('#chartPriceSource'),latest?'BTC actual · '+source:'BTC actual');
-  setText($('#chartTarget'),money(state?.target));
+  setText($('#chartTarget'),state?.market && state.target==null?'Pendiente':money(state?.target));
   setText($('#chartPrice'),money(latest?.[1]));
   const target=state?.target;
   const distance=latest&&Number.isFinite(target)?latest[1]-target:null;
