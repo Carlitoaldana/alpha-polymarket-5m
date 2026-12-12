@@ -822,6 +822,7 @@ def round_price_chart(market, signal, previous):
     return {'ticker':ticker, 'start':start, 'end':end, 'source':source, 'points':sorted(points.items())}
 
 
+
 GAMMA_URL = 'https://gamma-api.polymarket.com'
 BOOKS_URL = 'https://clob.polymarket.com/books'
 ROUND_SECONDS = 900
@@ -896,6 +897,7 @@ class MarketData:
         market = dict(ticker=ticker, open_time=start.isoformat(), close_time=end.isoformat(),
                       starts_at=start.timestamp(), ends_at=end.timestamp(), tokens=tokens,
                       condition_id=raw['conditionId'], target=target if target and target > 0 else None,
+                      last_trade_price=_plan_number(raw.get('lastTradePrice')), first_outcome=outcomes[0],
                       fee_rate=rate, fee_exponent=exponent, result=result,
                       status='finalized' if result else 'active' if active else 'closed')
         if len(self.markets) >= 16 and ticker not in self.markets:
@@ -955,6 +957,14 @@ class MarketData:
                 raise ValueError('Libro de Polymarket atrasado; esperando una cotización reciente.')
             ages.append(max(0, age))
             book[side] = {kind:self.levels(row[kind], reverse=kind=='bids') for kind in ('bids', 'asks')}
+        # The CLOB book's market-level last trade is quoted for the first outcome.
+        first_token = market['tokens'][market['first_outcome']]
+        last = _plan_number(by_token[first_token].get('last_trade_price'))
+        if last is None or not 0 < last < 1:
+            last = market['last_trade_price']
+        if last is not None and 0 < last < 1:
+            cents = Decimal(str(last))*100
+            book['last_trade_up'] = float(cents if market['first_outcome'] == 'UP' else 100-cents)
         book['at'] = time.monotonic()-max(ages)
         return book
 
@@ -969,6 +979,20 @@ class MarketData:
             if size:
                 levels.append((float(Decimal(row['price'])*100), size))
         return sorted(levels, reverse=reverse)
+
+
+def displayed_probability(book, side):
+    bids = book[side]['bids']
+    asks = book[side]['asks']
+    if bids and asks:
+        bid = Decimal(str(bids[0][0]))
+        ask = Decimal(str(asks[0][0]))
+        if 0 <= ask-bid <= 10:
+            return float((bid+ask)/2)
+    last_up = book.get('last_trade_up')
+    if last_up is not None:
+        return last_up if side == 'UP' else float(100-Decimal(str(last_up)))
+    return None
 
 
 def simulated_fee(price, rate, exponent):
@@ -1836,7 +1860,7 @@ window.addEventListener('DOMContentLoaded',function(){var a=document.querySelect
 <button class="danger" id="close">□ CERRAR TODO</button>
 </div>
 <div class="notice"><span id="radarNotice">El radar sigue las señales confirmadas. Pausar entradas conserva la gestión de salidas.</span></div>
-<div class="polymarket-probs" aria-label="Precios de compra de Polymarket">
+<div class="polymarket-probs" aria-label="Probabilidades de Polymarket">
 <div><small>UP · Sube</small><strong id="polymarketUp">—</strong></div>
 <div><small>Baja · DOWN</small><strong id="polymarketDown">—</strong></div>
 </div>
@@ -2483,8 +2507,7 @@ class Controller:
         if book and age < 5 and engine.get_seconds_remaining(market):
             result['panel_quotes'] = {'ticker':book['ticker'], 'expires':int((time.time()+5-age)*1000)}
             for side in ('UP','DOWN'):
-                asks = book[side]['asks']
-                result['panel_quotes'][side] = round(asks[0][0], 2) if asks else None
+                result['panel_quotes'][side] = displayed_probability(book, side)
         result['connection'] = self.connection or {'message':'Precios públicos conectados.' if 'panel_quotes' in result
                                                    else 'Esperando cotizaciones de Polymarket.'}
         return result
