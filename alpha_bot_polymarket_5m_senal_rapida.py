@@ -864,7 +864,7 @@ API = 'https://external-api.kalshi.com/trade-api/v2'
 DEFAULTS = dict(contracts=1, max_entry_cents=60,
                 take_profit_pct=90, stop_loss_pct=10,
                 max_entries_round=1, daily_goal_dollars=50,
-                max_trade_dollars=10, starting_balance=100,
+                max_trade_dollars=10, starting_balance=300,
                 fee_cents_per_contract=2, close_on_reverse=True, risk_pct=10,
                 martingale_enabled=False, martingale_levels=4, martingale_initial=0.50)
 MARTINGALE_SETTINGS = ('martingale_enabled', 'martingale_levels', 'martingale_initial')
