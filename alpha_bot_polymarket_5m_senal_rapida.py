@@ -3607,6 +3607,7 @@ def _auto_connect_saved(controller,credentials):
 def _refresh_runtime_bot(root):
     """Rebind cached resources after Streamlit re-executes class definitions."""
     with root.lock:
+        root.__class__=Bot
         root.settings={key:root.settings.get(key,value) for key,value in DEFAULTS.items()}
         root.feed.__class__=MarketData
         for linked in getattr(root,'connected_accounts',{}).values():
@@ -3723,7 +3724,7 @@ def streamlit_main(*, db_path=None, access_allowed=None, session_allowed=None):
         st.error('El motor anterior sigue ocupando el historial. Reinicia la app para cargar esta versión.')
         st.stop()
     controller=st.session_state.get('alpha_controller')
-    if controller is None or controller.connection_root is not bot:
+    if controller is None or controller.connection_root is not bot or controller.bot is not bot:
         controller=Controller(bot)
         st.session_state.alpha_controller=controller
         st.session_state.alpha_reply=None
