@@ -1297,7 +1297,7 @@ class Bot:
         if count>=s['max_entries_round']:return 'Máximo de entradas de esta ronda alcanzado.'
         progression = self.martingale_plan() if isinstance(self,ConnectedBot) else {'enabled':False}
         allocation = progression['budget'] if progression['enabled'] else total['cash']*s['risk_pct']/100
-        budget = min(s['max_trade_dollars'], max(0.0,total['cash']), allocation)
+        budget = min(max(0.0,total['cash']), allocation) if progression['enabled'] else min(s['max_trade_dollars'], max(0.0,total['cash']), allocation)
         if budget<=0:return 'Saldo disponible agotado.'
         # En cuenta REAL, el presupuesto dimensiona contratos por el ASK real.
         # Kalshi calcula/cobra sus propias comisiones; no aplicamos la tarifa
@@ -1933,7 +1933,7 @@ class ConnectedBot(Bot):
         progression=self.martingale_plan()
         cash=min(self.totals()['cash'],self.account_cash)
         allocation=progression['budget'] if progression['enabled'] else cash*self.settings['risk_pct']/100
-        budget=min(self.settings['max_trade_dollars'],cash,allocation)
+        budget=min(cash,allocation) if progression['enabled'] else min(self.settings['max_trade_dollars'],cash,allocation)
         limit=int(self.settings['max_entry_cents'])
         self._position_check(market['ticker'],0)
         fresh=self.feed.book(market['ticker'])
