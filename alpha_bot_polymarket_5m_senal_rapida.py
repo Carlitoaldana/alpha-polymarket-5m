@@ -1551,17 +1551,22 @@ class ReversalBot(Bot):
                     self.db.execute('INSERT INTO trades(ticker,side,quantity,entry,entry_fee,opened,tp,sl,exit_seconds,reverse,tp_pct,sl_pct) VALUES(?,?,?,?,?,?,0,0,0,0,0,0)',(ticker,active,qty,float(avg*100),float(fee),stamp()))
                     self.event('ENTRADA DE PRUEBA',f'{active} · {qty} contratos · ${cost+fee:.2f}')
                     message='Entrada registrada · esperando liquidación oficial.'
-            self.snapshot=dict(status='ACTIVO' if self.running else 'PAUSADO',message=message,mode='PRUEBA',signal=active,first_signal=active,market=market,seconds_left=remaining,price=None,source='KALSHI',quality=message,updated=stamp(),book=book,target=engine.get_target_from_market(market),price_chart=None,retention='Mantener hasta el resultado oficial.')
-        # The BTC chart is display-only; no indicator can prevent entry.
+            previous_chart=self.snapshot.get('price_chart')
+            if previous_chart and previous_chart.get('ticker')!=ticker:
+                previous_chart=None
+            previous_price=previous_chart['points'][-1][1] if previous_chart and previous_chart.get('points') else None
+            self.snapshot=dict(status='ACTIVO' if self.running else 'PAUSADO',message=message,mode='PRUEBA',signal=active,first_signal=active,market=market,seconds_left=remaining,price=previous_price,source=previous_chart.get('source') if previous_chart else None,quality=message,updated=stamp(),book=book,target=engine.get_target_from_market(market),price_chart=previous_chart,retention='Mantener hasta el resultado oficial.')
+        # Restore the original validated BTC data pipeline and chart history.
+        # This is display-only: the entry above never depends on its indicators.
         try:
-            event=engine.get_event_ticker_from_market(market)
-            price=engine.extract_kalshi_btc_price(self.feed.get('/live_data/events/'+quote(event,safe=''),{'range':'15min'}))
-            if price is not None:
-                with self.lock:
-                    self.snapshot['price']=price
-                    self.chart=round_price_chart(market,{'price':price,'price_source':'KALSHI LIVE'},getattr(self,'chart',None))
-                    self.snapshot['price_chart']=self.chart
-        except Exception: pass
+            sig=self.feed.signal(market)
+            with self.lock:
+                if self.snapshot.get('market',{}).get('ticker')==ticker:
+                    self.snapshot.update(price=sig['price'],source=sig['price_source'],
+                        price_chart=round_price_chart(market,sig,self.snapshot.get('price_chart')))
+        except Exception:
+            # Keep the last validated points; do not clear the chart on a feed error.
+            pass
 
 
 class KalshiAPIError(ValueError):
