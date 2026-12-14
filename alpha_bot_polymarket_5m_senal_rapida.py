@@ -1410,7 +1410,7 @@ class MarketData:
                 out.append((p,q))
         return sorted(out, reverse=True)
 
-def fill_book(levels, quantity, limit=None):
+def fill_book(levels, quantity, limit=None, with_last_price=False):
     left = quantity
     total = 0.0
     for price, size in levels:
@@ -1420,8 +1420,29 @@ def fill_book(levels, quantity, limit=None):
         total += take*price
         left -= take
         if left <= 1e-9:
-            return total/quantity
+            average = total / quantity
+            return (average, price) if with_last_price else average
     return None
+
+TAKE_PROFIT_REASON = 'TAKE PROFIT AUTOMÁTICO'
+
+
+def realized_close_reason(reason, pnl):
+    if reason != TAKE_PROFIT_REASON or pnl is None:
+        return reason
+    if pnl < -1e-8:
+        return 'CIERRE CON PÉRDIDA'
+    if pnl <= 1e-8:
+        return 'CIERRE SIN GANANCIA'
+    return reason
+
+
+def trade_record(row):
+    trade = dict(row)
+    if trade['closed']:
+        trade['reason'] = realized_close_reason(trade['reason'], trade['pnl'])
+    return trade
+
 
 def entry_price_limit_message(book, ticker, side, limit):
     if not book or book.get('ticker') != ticker or side not in ('UP', 'DOWN'):
@@ -1593,23 +1614,8 @@ class Bot:
     def _close(self, *args, **kwargs):
         raise ValueError("Conecta la cuenta REAL de Kalshi antes de operar.")
 
-    def _arm_take_profit(self, p, market, book=None):
-        """Dispara automáticamente el Take Profit en cuanto el porcentaje en Kalshi alcanza el objetivo."""
-        if not market or market.get('ticker') != p['ticker']:
-            return
-        target = p.get('tp_pct')
-        if target is None:
-            target = self.settings['take_profit_pct']
-        if target is None or not 0 < float(target) <= 100:
-            return
-        quote = get_yes_ask(market) if p['side'] == 'UP' else get_no_ask(market)
-        pct = 100 * quote if quote is not None and math.isfinite(quote) and 0 <= quote <= 1 else None
-        
-        if pct is not None and pct >= float(target) - 1e-9:
-            cur = self.db.execute('UPDATE trades SET tp_triggered=1 WHERE id=? AND closed IS NULL AND tp_triggered=0', (p['id'],))
-            if cur.rowcount:
-                self.event('TAKE PROFIT AUTOMÁTICO', f"#{p['id']} {p['side']} · Kalshi tocó {pct:.2f}% · Meta era {float(target):.2f}%")
-            p['tp_triggered'] = 1
+    def _take_profit_fee_cents(self):
+        return self.settings['fee_cents_per_contract']
 
     def manage(self,p,book,signal,remaining):
         if book.get('ticker') != p['ticker'] or time.monotonic()-book.get('at',0)>5:
@@ -1625,9 +1631,21 @@ class Bot:
         reason=None
         if self.close_requested:
             reason='CIERRE MANUAL'
-        elif p.get('tp_triggered'):
-            reason='TAKE PROFIT AUTOMÁTICO'
         else:
+            target = p.get('tp_pct')
+            if target is None:
+                target = self.settings['take_profit_pct']
+            if target is not None and 0 < target <= 100:
+                # The target is a contract quote in cents. Cover entry cost
+                # and estimated exit fees even at the least favorable fill.
+                cost_per_contract = p['entry'] + p['entry_fee'] * 100 / p['quantity']
+                break_even = cost_per_contract + self._take_profit_fee_cents()
+                qualifying_bids = [level for level in bids if level[0] >= target and level[0] > break_even + 1e-8]
+                take_profit = fill_book(qualifying_bids, p['quantity'], with_last_price=True)
+                if take_profit is not None:
+                    average, last_price = take_profit
+                    self._close(p, average, TAKE_PROFIT_REASON, minimum=last_price)
+                    return
             entry_cost=p['entry']*p['quantity']/100+p['entry_fee']
             exit_fee=self.settings['fee_cents_per_contract']*p['quantity']/100
             net_pct=(((price-p['entry'])*p['quantity']/100-p['entry_fee']-exit_fee)
@@ -1706,7 +1724,6 @@ class Bot:
                         b = self.feed.book(ticker)
                         observed_books[ticker] = b
                     with self.lock:
-                        self._arm_take_profit(p,m,b)
                         self.manage(p,b,None,engine.get_seconds_remaining(m))
             except KalshiAPIError as exc:
                 if exc.code != 429:
@@ -1753,7 +1770,6 @@ class Bot:
             had_position=bool(self.positions())
             for p in self.positions():
                 if book is not None and p['ticker']==market['ticker']:
-                    self._arm_take_profit(p,market,book)
                     self.manage(p,book,active,remaining)
             buy_side=active if _candidate_is_current(active, sig, market, utcnow()) else None
             if book_message:
@@ -1889,7 +1905,7 @@ class Bot:
             result=dict(self.snapshot)
             result.update(running=self.running,pause_reason=self.pause_reason,close_requested=self.close_requested,settings=self.settings.copy(),
                           positions=self.positions(),totals=self.totals(),
-                          trades=[dict(r) for r in self.db.execute('SELECT * FROM trades ORDER BY id DESC LIMIT 200')],
+                          trades=[trade_record(r) for r in self.db.execute('SELECT * FROM trades ORDER BY id DESC LIMIT 200')],
                           events=[dict(r) for r in self.db.execute('SELECT * FROM events ORDER BY id DESC LIMIT 60')])
             result['account_note']='Capital inicial configurable con entradas pausadas y sin posición. Operaciones anteriores conservadas en el historial.'
             result['rounds']=[{'ticker':r['ticker'],**json.loads(r['state'])} for r in self.db.execute('SELECT * FROM rounds ORDER BY rowid DESC LIMIT 50')]
@@ -2295,7 +2311,8 @@ class ConnectedBot(Bot):
                                 rest=dict(p);rest.update(quantity=p['quantity']-count,entry_fee=p['entry_fee']-entry_fee)
                                 self.db.execute('INSERT INTO trades('+','.join(cols)+') VALUES ('+','.join('?' for _ in cols)+')',[rest[k] for k in cols])
                             self.db.execute('UPDATE trades SET quantity=?,entry_fee=?,exit=?,exit_fee=?,closed=?,reason=?,pnl=? WHERE id=?',
-                                            (count,entry_fee,price,float(fees),stamp(),plan['reason'],pnl,p['id']))
+                                            (count,entry_fee,price,float(fees),stamp(),
+                                             realized_close_reason(plan['reason'], pnl),pnl,p['id']))
                             self._advance_level(p)
                         self.db.execute('INSERT INTO events(at,kind,message) VALUES (?,?,?)',
                                         (stamp(),'KALSHI',f"{intent['action'].upper()} {intent['side']} · {count:g} contrato(s) · {price:.2f}¢ · ejecución confirmada"))
@@ -2371,7 +2388,11 @@ class ConnectedBot(Bot):
             return 'La señal o el libro cambió; esperando lectura vigente.'
         self._intent('buy',side,market['ticker'],qty,limit,plan)
         return 'Compra enviada a Kalshi; se registra únicamente lo ejecutado.'
-    def _close(self,p,price,reason,settlement=False):
+    def _take_profit_fee_cents(self):
+        # Estimate up to the standard taker-rate maximum plus centicent rounding.
+        return max(super()._take_profit_fee_cents(), 1.76)
+
+    def _close(self,p,price,reason,settlement=False,minimum=None):
         if self.pending_orders():return
         if settlement:
             records=self.account.pages('/portfolio/settlements','settlements',{'ticker':p['ticker']})
@@ -2386,7 +2407,12 @@ class ConnectedBot(Bot):
             return
         expected=p['quantity']*(1 if p['side']=='UP' else -1)
         self._position_check(p['ticker'],expected)
-        limit=max(.01,min(99.99,math.floor(price*100)/100))
+        if minimum is not None:
+            if not 0 < minimum < 100:
+                return
+            limit = minimum
+        else:
+            limit=max(.01,min(99.99,math.floor(price*100)/100))
         self._intent('sell',p['side'],p['ticker'],p['quantity'],limit,{'trade_id':p['id'],'reason':reason})
     def step(self):
         with self.credentials_lock:
@@ -2464,9 +2490,13 @@ class SimulationBot(ConnectedBot):
         self.db.execute('INSERT INTO trades(ticker,side,quantity,entry,entry_fee,opened,tp_pct,sl_pct,reverse,entry_evidence) VALUES (?,?,?,?,?,?,?,?,?,?)', (market['ticker'],side,qty,price,qty*rate/100,stamp(),st['take_profit_pct'],st['stop_loss_pct'],int(st['close_on_reverse']),evidence))
         self.event('SIMULACIÓN',f'Compra virtual {side}: {qty} a {price:.2f}¢')
         return 'Compra virtual ejecutada.'
-    def _close(self,p,price,reason,settlement=False):
+    def _take_profit_fee_cents(self):
+        return Bot._take_profit_fee_cents(self)
+
+    def _close(self,p,price,reason,settlement=False,minimum=None):
         fee = 0 if settlement else self.settings['fee_cents_per_contract']*p['quantity']/100
         pnl = (price-p['entry'])*p['quantity']/100-p['entry_fee']-fee
+        reason = realized_close_reason(reason, pnl)
         updated = self.db.execute('UPDATE trades SET exit=?,exit_fee=?,closed=?,reason=?,pnl=? WHERE id=? AND closed IS NULL',
                                   (price,fee,stamp(),reason,pnl,p['id']))
         if not updated.rowcount:
@@ -3967,7 +3997,9 @@ class Controller:
                 stream=io.StringIO();writer=csv.writer(stream)
                 with self.bot.lock:
                     cursor=self.bot.db.execute('SELECT * FROM trades ORDER BY id')
-                    writer.writerow([x[0] for x in cursor.description]);writer.writerows(cursor.fetchall())
+                    columns = [x[0] for x in cursor.description]
+                    writer.writerow(columns)
+                    writer.writerows(tuple(trade_record(row).values()) for row in cursor)
                 reply.update(csv=stream.getvalue(),message='Historial completo exportado.')
             else:
                 raise ValueError('Acción desconocida.')
