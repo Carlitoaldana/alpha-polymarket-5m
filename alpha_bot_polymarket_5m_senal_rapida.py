@@ -1368,6 +1368,34 @@ def size_for_budget(levels, dollars, fee_cents, limit):
         return None
     return quantity, float(value / quantity)
 
+def closed_trade_outcomes(rows):
+    """Treat partial fills of an entry as one operation once fully closed."""
+    groups = {}
+    for row in rows:
+        try:
+            evidence = json.loads(row['entry_evidence'] or '{}')
+        except (ValueError, TypeError):
+            evidence = {}
+        entry_id = None
+        if isinstance(evidence, dict):
+            entry_id = evidence.get('client_order_id') or evidence.get('order_id')
+        key = ('entry', entry_id) if isinstance(entry_id, str) and entry_id else ('trade', row['id'])
+        groups.setdefault(key, []).append(row)
+
+    result = dict(wins=0, losses=0, flat=0)
+    for parts in groups.values():
+        if any(not part['closed'] or part['pnl'] is None for part in parts):
+            continue
+        net = math.fsum(part['pnl'] for part in parts)
+        if net > 1e-8:
+            result['wins'] += 1
+        elif net < -1e-8:
+            result['losses'] += 1
+        else:
+            result['flat'] += 1
+    return result
+
+
 class Bot:
     def __init__(self, db_path=None, feed=None):
         self.lock = threading.RLock()
@@ -1477,6 +1505,7 @@ class Bot:
                     accumulated=round(realized-sum(r['entry_fee'] for r in rows if not r['closed']),4),
                     account_start_id=baseline, target_balance=round(self.settings['starting_balance']+self.settings['daily_goal_dollars'],4),
                     completed=sum(bool(r['closed']) for r in rows), wins=sum((r['pnl'] or 0)>0 for r in rows),
+                    outcomes=closed_trade_outcomes(rows),
                     open_cost=round(sum(r['entry']*r['quantity']/100 for r in rows if not r['closed']),4))
 
     def _close(self, *args, **kwargs):
@@ -2530,6 +2559,22 @@ button:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid 
 .mini-radar{position:relative;isolation:isolate;width:112px;max-width:100%;aspect-ratio:1;border-radius:50%;margin:30px auto 10px;padding:11px;display:grid;align-content:center;justify-items:center;gap:3px;text-align:center;background:radial-gradient(circle,#15295a,#08172e);box-shadow:0 0 24px #183a7e;--ring-color:var(--gold)}
 .mini-radar strong{color:var(--ring-color);font-size:24px;line-height:1;font-variant-numeric:tabular-nums}
 .mini-radar small{color:var(--muted);font-size:8px;line-height:1.2}
+.win-loss-widget{width:min(106px,82%);margin:2px auto 10px;text-align:center;color:#e9f1ff;font-variant-numeric:tabular-nums}
+.win-loss-gauge{
+  --win-progress:0%;--loss-end:0%;position:relative;isolation:isolate;aspect-ratio:1;
+  display:grid;align-content:center;justify-items:center;gap:4px;overflow:hidden;border-radius:50%;
+  background:radial-gradient(circle,#213e79,#101a35 74%);box-shadow:0 0 0 2px #3a639b,0 0 14px #569fff55;
+}
+.win-loss-gauge::before{
+  content:"";position:absolute;inset:3px;border-radius:50%;pointer-events:none;
+  background:conic-gradient(#46e6a8 0 var(--win-progress),#ff7889 var(--win-progress) var(--loss-end),#5978a4 var(--loss-end) 100%);
+  -webkit-mask:radial-gradient(farthest-side,transparent calc(100% - 7px),#000 calc(100% - 6px));
+  mask:radial-gradient(farthest-side,transparent calc(100% - 7px),#000 calc(100% - 6px));
+}
+.win-loss-gauge:not([data-has-results])::before{background:#385584}
+.win-loss-gauge strong,.win-loss-gauge b{position:relative;font-size:clamp(10px,1.5vw,14px);line-height:1.1;white-space:nowrap}
+.win-loss-gauge b{color:#ff96a7}
+.win-loss-widget small{display:block;margin-top:9px;font-size:9px;font-weight:700;line-height:1.3;overflow-wrap:anywhere}
 .goal-amount{font-size:10px;font-variant-numeric:tabular-nums;overflow-wrap:anywhere;min-width:0}
 .mini-radar .ring-progress{
   inset:2px;
@@ -2735,7 +2780,7 @@ th{color:var(--muted);font-size:9px;text-transform:uppercase}
 @media(max-width:600px){.app{display:block;min-height:100vh;padding:8px}
 .sidebar{padding:10px;margin-bottom:10px}
 .brand{font-size:19px}
-.side-state,.mini-radar,.sidebar footer{display:none}
+.side-state,.mini-radar,.win-loss-widget,.sidebar footer{display:none}
 .nav{flex-direction:row;overflow-x:auto;margin-top:12px;gap:6px}
 .nav button{flex-shrink:0;padding:10px;font-size:10px}
 .nav button span{width:18px}
@@ -2882,6 +2927,13 @@ window.addEventListener('DOMContentLoaded',function(){var a=document.querySelect
 <strong>0%</strong>
 <span class="goal-amount" id="goalAmount"></span>
 <small id="goalStatus">OBJETIVO ACUMULADO</small>
+</div>
+<div class="win-loss-widget" role="group" aria-label="Resultados de operaciones cerradas">
+  <div class="win-loss-gauge" id="winLossGauge">
+    <strong id="winRate">— WIN</strong>
+    <b id="lossRate">— LOSS</b>
+  </div>
+  <small id="closedOutcomeCount">SIN OPERACIONES CERRADAS</small>
 </div>
 <svg class="pulse-line" viewBox="0 0 160 22" aria-hidden="true" style="overflow:hidden"><defs><linearGradient id="jcSweepLight" x1="0" x2="1" y1="0" y2="0"><stop offset="0" stop-color="#52e8ae" stop-opacity="0"/><stop offset=".30" stop-color="#52e8ae" stop-opacity=".18"/><stop offset=".65" stop-color="#73efbd" stop-opacity=".95"/><stop offset=".82" stop-color="#91ffd0"/><stop offset="1" stop-color="#52e8ae" stop-opacity="0"/></linearGradient><mask id="jcFixedWave" maskUnits="userSpaceOnUse" x="0" y="0" width="160" height="22"><path d="M0 11 H15 L18 9 L20 12 L23 11 H27 L29 8 L31 15 L33 5 L35 14 L37 9 L40 11 H56 L58 8 L60 15 L62 5 L64 14 L66 9 L69 11 H85 L87 8 L89 15 L91 5 L93 14 L95 9 L98 11 H114 L116 8 L118 15 L120 5 L122 14 L124 9 L127 11 H143 L145 8 L147 15 L149 5 L151 14 L153 9 L156 11 H160" fill="none" stroke="white" stroke-width="1.15" stroke-linejoin="round" stroke-linecap="round"/></mask></defs><path d="M0 11 H15 L18 9 L20 12 L23 11 H27 L29 8 L31 15 L33 5 L35 14 L37 9 L40 11 H56 L58 8 L60 15 L62 5 L64 14 L66 9 L69 11 H85 L87 8 L89 15 L91 5 L93 14 L95 9 L98 11 H114 L116 8 L118 15 L120 5 L122 14 L124 9 L127 11 H143 L145 8 L147 15 L149 5 L151 14 L153 9 L156 11 H160" fill="none" stroke="#5ba69a" stroke-opacity=".22" stroke-width=".85"/><g mask="url(#jcFixedWave)"><rect x="-48" y="0" width="48" height="22" fill="url(#jcSweepLight)"><animate attributeName="x" values="-48;160;160" keyTimes="0;.78;1" dur="2.2s" repeatCount="indefinite"/></rect></g></svg><footer>
 <span class="gold" id="executionFooter">ENTORNO REAL</span>
@@ -3511,6 +3563,19 @@ function updateGoalRing(realized,goal){
   setText($('#goalAmount'),goal>0?money(realized)+' de '+money(goal):'');
   setText($('#goalStatus'),progress>=100?'META ALCANZADA':'OBJETIVO ACUMULADO');
 }
+function updateWinLoss(outcomes){
+  const {wins=0,losses=0,flat=0}=outcomes||{};
+  const closed=wins+losses+flat;
+  const gauge=$('#winLossGauge');
+  gauge.toggleAttribute('data-has-results',closed>0);
+  gauge.style.setProperty('--win-progress',(closed?wins/closed*100:0)+'%');
+  gauge.style.setProperty('--loss-end',(closed?(wins+losses)/closed*100:0)+'%');
+  const format=value=>closed?new Intl.NumberFormat('es-US',{style:'percent',maximumFractionDigits:1}).format(value/closed):'—';
+  setText($('#winRate'),format(wins)+' WIN');
+  setText($('#lossRate'),format(losses)+' LOSS');
+  const summary=closed?(closed===1?'1 CERRADA':closed+' CERRADAS'):'SIN OPERACIONES CERRADAS';
+  setText($('#closedOutcomeCount'),summary+(flat?(flat===1?' · 1 EMPATE':' · '+flat+' EMPATES'):''));
+}
 function showRadarSignal(signal){
   $('#radar').classList.toggle('waiting',!signal);
   setText($('#radarSignal'),signal||'');
@@ -3586,7 +3651,7 @@ const pauseDetails=linked&&!s.running&&s.pause_reason?s.pause_reason+' · ':'';
 const positionDetails=linked&&!s.running&&s.positions.length?'Posición abierta registrada · ':'';
 setText($('#liveMessage'),(s.execution_mode==='simulation'?'':(s.mode||'REAL')+' · ')+pauseDetails+positionDetails+s.message);$('#start').disabled=!!pending||!linked;setText($('#executionModeLabel'),s.execution_mode==='simulation'?'':'● '+(s.mode||'REAL'));setText($('#executionFooter'),s.execution_mode==='simulation'?'':s.mode||'ENTORNO REAL');setText($('#accountTypeLabel'),s.execution_mode==='simulation'?'Saldo virtual · sin dinero real':linked?'Cuenta de Kalshi conectada':'Cuenta REAL sin conectar');$('#positionNote').dataset.connected=String(linked);
 setText($('#radarNotice'),(s.retention||'Pausar entradas mantiene las salidas. Cerrar todo espera liquidez y precios actuales.')+' · '+(s.market?.ticker||'Sin ronda verificada'));setText($('#entryLimit'),s.settings.max_entry_cents+' ¢');setText($('#goalDisplay'),money(s.settings.daily_goal_dollars));setText($('#sessionTime'),'MIAMI · '+localtime(new Date().toISOString()));
-let metrics=document.querySelectorAll('[data-metric]');[s.totals.accumulated,s.totals.realized].forEach((value,i)=>{setText(metrics[i],(value>0?'+':'')+money(value));metrics[i].style.color=value>0?'#34d399':value<0?'#f87171':'inherit'});let progress=s.settings.daily_goal_dollars?Math.max(0,Math.min(100,s.totals.accumulated/s.settings.daily_goal_dollars*100)):0;$('.performance .strength i').style.width=progress+'%';setText($('#progressText'),progress.toFixed(0)+'% · '+s.totals.completed+' cerradas');updateGoalRing(s.totals.realized,s.settings.daily_goal_dollars);
+let metrics=document.querySelectorAll('[data-metric]');[s.totals.accumulated,s.totals.realized].forEach((value,i)=>{setText(metrics[i],(value>0?'+':'')+money(value));metrics[i].style.color=value>0?'#34d399':value<0?'#f87171':'inherit'});let progress=s.settings.daily_goal_dollars?Math.max(0,Math.min(100,s.totals.accumulated/s.settings.daily_goal_dollars*100)):0;$('.performance .strength i').style.width=progress+'%';setText($('#progressText'),progress.toFixed(0)+'% · '+s.totals.completed+' cerradas');updateGoalRing(s.totals.realized,s.settings.daily_goal_dollars);updateWinLoss(s.totals.outcomes);
 let count=s.positions.reduce((n,p)=>n+p.quantity,0);setText($('#openContracts'),count+' CONTRATOS');let net=0,netAtTarget=0,hasTarget=true,marked=true;for(const p of s.positions){if(!fresh||p.ticker!==s.market?.ticker){marked=false;break}let left=p.quantity,value=0;for(const [price,n]of s.book?.[p.side]?.bids||[]){let take=Math.min(left,n);left-=take;value+=take*price;if(left<=0)break}if(left>0){marked=false;break}const fees=p.entry_fee+s.settings.fee_cents_per_contract*p.quantity/100;
   net+=(value-p.entry*p.quantity)/100-fees;
   const target=p.tp_pct??s.settings.take_profit_pct;
