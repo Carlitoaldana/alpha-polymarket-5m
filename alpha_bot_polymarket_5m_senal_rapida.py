@@ -33,7 +33,8 @@ from datetime import datetime, timezone
 LIVE_PRICE_MAX_AGE = 30
 ROUND_SECONDS = 900
 MIN_ENTRY_CENTS = 1
-MAX_ENTRY_CENTS = 5
+MAX_ENTRY_CENTS = 99.9
+DEFAULT_ENTRY_CENTS = 5
 DEFAULT_TRADE_DOLLARS = 2.0
 
 def _valid_live_observation(price, observed_at, source):
@@ -163,7 +164,7 @@ from zoneinfo import ZoneInfo
 
 ROOT = Path(__file__).resolve().parent
 API = 'https://external-api.kalshi.com/trade-api/v2'
-DEFAULTS = dict(contracts=1, max_entry_cents=MAX_ENTRY_CENTS,
+DEFAULTS = dict(contracts=1, max_entry_cents=DEFAULT_ENTRY_CENTS,
                 take_profit_pct=90, stop_loss_pct=10,
                 max_entries_round=1, daily_goal_dollars=50,
                 max_trade_dollars=DEFAULT_TRADE_DOLLARS, starting_balance=200,
@@ -1442,7 +1443,7 @@ window.addEventListener('DOMContentLoaded',function(){var a=document.querySelect
 <div class="body">
 <div class="field">
 <label>Precio máximo de compra (¢)<small>Mínimo para detectar una entrada: 1¢.</small></label>
-<input type="number" name="maxEntry" value="5" min="1" max="5" step="0.1" required>
+<input type="number" name="maxEntry" value="5" min="1" max="99.9" step="0.1" required>
 </div>
 <div class="field">
 <label>Tomar profit (%)<small>Porcentaje del contrato en Kalshi: 90% = vender a 90¢ o más. Se aplica al guardar, también a posiciones abiertas.</small></label>
