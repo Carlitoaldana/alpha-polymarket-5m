@@ -39,7 +39,7 @@ SIGNAL_CONFIRM_INTERVAL = 2.0
 SIGNAL_CONFIRM_MAX_GAP = 10.0
 LIVE_PRICE_MAX_AGE = 10.0
 _PRICE_OBSERVATIONS = threading.local()
-SIGNAL_ENGINE_REVISION = "btc_signal_v463_fast_ut_confirm4_1s"
+SIGNAL_ENGINE_REVISION = "btc_signal_v464_live_minute"
 
 def _valid_live_observation(price, observed_at, source):
     value = float(price)
@@ -522,13 +522,45 @@ def _chart_ut_markers(candles, atr_period=10, sensitivity=1.0):
             markers.append({"time": int(candle.time.timestamp()), "direction": "DOWN"})
     return markers
 
-def _round_ut_direction(df, live_price, market):
+def _signal_candles_at_live_tick(df, live_price, observed_at, source, now):
+    """Use a fresh quote in its own minute, even before the candle API publishes it."""
+    candle_price = _plan_number(live_price)
+    observed_at = _plan_number(observed_at)
+    if (df.empty or candle_price is None or candle_price <= 0 or observed_at is None
+            or not 0 <= now.timestamp() - observed_at <= LIVE_PRICE_MAX_AGE):
+        return df
+    bucket = now.floor('min')
+    if pd.Timestamp(observed_at, unit='s', tz='UTC').floor('min') != bucket:
+        return df
+
+    last = df.iloc[-1]
+    if last['time'] == bucket:
+        frame = df.copy()
+        frame.loc[frame.index[-1], ['close', 'high', 'low']] = (
+            candle_price, max(last['high'], candle_price), min(last['low'], candle_price)
+        )
+        return frame
+    if last['time'] != bucket - pd.Timedelta(minutes=1):
+        return df
+
+    observed_prices = [(observed_at, candle_price)]
+    if source == 'KALSHI LIVE':
+        observed_prices = sorted(
+            [(at, price) for at, price in getattr(_PRICE_OBSERVATIONS, 'kalshi_points', ())
+             if bucket.timestamp() <= at < observed_at] + observed_prices
+        )
+    prices = [price for _, price in observed_prices]
+    live_candle = dict(time=bucket, open=prices[0], high=max(prices),
+                       low=min(prices), close=candle_price, volume=0.0)
+    return pd.concat([df, pd.DataFrame([live_candle])], ignore_index=True)
+
+
+def _round_ut_direction(df, market, now):
     market = market or {}
     opened = pd.to_datetime(market.get("open_time"), utc=True, errors="coerce")
     closed = pd.to_datetime(market.get("close_time"), utc=True, errors="coerce")
     if not market.get("open_time") and not pd.isna(closed):
         opened = closed - pd.Timedelta(minutes=15)
-    now = pd.Timestamp.now(tz="UTC")
     if pd.isna(opened) or pd.isna(closed) or not opened <= now < closed:
         return None
     bucket = now.floor("min")
@@ -536,11 +568,6 @@ def _round_ut_direction(df, live_price, market):
              .sort_values("time").drop_duplicates("time").reset_index(drop=True))
     if frame.empty:
         return None
-    idx = frame.index[-1]
-    if live_price is not None and frame.at[idx, "time"] == bucket:
-        frame.at[idx, "close"] = live_price
-        frame.at[idx, "high"] = max(frame.at[idx, "high"], live_price)
-        frame.at[idx, "low"] = min(frame.at[idx, "low"], live_price)
     markers = _chart_ut_markers(frame)
     if not markers:
         return None
@@ -559,12 +586,6 @@ def _btc_candidate(side, distance, recent, macd, target, threshold=0.05):
 
 def _signal_engine_without_trace(df, target, seconds_left, live_price=None, whale=None,
                                  ut_direction=None):
-    df = df.copy()
-    if live_price is not None and df.iloc[-1]["time"] == pd.Timestamp.now(tz="UTC").floor("min"):
-        idx = df.index[-1]
-        df.at[idx,"close"] = float(live_price)
-        df.at[idx,"high"] = max(float(df.at[idx,"high"]),float(live_price))
-        df.at[idx,"low"] = min(float(df.at[idx,"low"]),float(live_price))
     one=add_indicators(df); three=_resample_indicators(df,3); five=_resample_indicators(df,5)
     l1,l3,l5=one.iloc[-1],three.iloc[-1],five.iloc[-1]
     candle_price=float(l1["close"]); price=float(live_price) if live_price is not None else candle_price
@@ -825,14 +846,16 @@ def _confirmation_without_trace(state, candidate, market, seconds_left, now, sig
     state["pending_since"] = None
     state["pending_last_at"] = None
 
-def _execution_signal(df, target, seconds_left, live_price, source, market=None, ut_live_price=None):
-    """Señal oficial de ejecución: cerebro BTC Signal v4.6.1 (rutas técnicas y UT Bot)."""
-    ut_direction = _round_ut_direction(df, ut_live_price, market)
-    sig = _signal_engine_without_trace(df, target, seconds_left, live_price, whale=None,
+def _execution_signal(df, target, seconds_left, live_price, source, market=None):
+    """Calculate UT and momentum from the same candle data."""
+    observed_at = getattr(_PRICE_OBSERVATIONS, 'values', {}).get(source) if live_price is not None else None
+    now = pd.Timestamp.now(tz='UTC')
+    frame = _signal_candles_at_live_tick(df, live_price, observed_at, source, now)
+    ut_direction = _round_ut_direction(frame, market, now)
+    sig = _signal_engine_without_trace(frame, target, seconds_left, live_price, whale=None,
                                        ut_direction=ut_direction)
-    sig.update(price_source=source, data_valid=True, engine_revision=SIGNAL_ENGINE_REVISION)
-    sig["price_observed_at"] = (getattr(_PRICE_OBSERVATIONS, "values", {}).get(source)
-                                if live_price is not None else None)
+    sig.update(price_source=source, data_valid=True, engine_revision=SIGNAL_ENGINE_REVISION,
+               price_observed_at=observed_at)
     return sig
 
 
@@ -943,7 +966,7 @@ def round_price_chart(market, signal, previous):
     return {'ticker':ticker, 'start':start, 'end':end, 'source':source, 'points':sorted(points.items())}
 
 
-BTC_FLOW_REVISION = "btc_signal_v464_fast_ut_flow30"
+BTC_FLOW_REVISION = "btc_signal_v465_flow30_live_minute"
 BTC_FLOW_WINDOW_SECONDS = 30.0
 BTC_FLOW_MAX_AGE_SECONDS = 8.0
 BTC_FLOW_MIN_TRADES = 8
@@ -1046,19 +1069,24 @@ def _confirm_btc_flow(signal, now=None):
     side = signal.get('candidate')
     if not _direction_consistent(side, signal):
         signal['candidate'] = None
+        signal['quality'] = 'Esperando confirmación del movimiento de BTC.'
+        signal['entry_confirmation'] = signal['quality']
         return
     now = time.time() if now is None else now
     flow = signal.get('btc_trade_flow')
     fresh = flow is not None and all(
         0 <= now - flow[key] <= BTC_FLOW_MAX_AGE_SECONDS for key in ('observed_at', 'fetched_at')
     )
-    if not fresh or flow['direction'] != side:
+    if not fresh:
         signal['candidate'] = None
-        signal['entry_confirmation'] = ('Esperando confirmación de BTC.' if fresh
-                                        else 'Esperando datos de confirmación de BTC.')
-        signal['quality'] = signal['entry_confirmation']
+        signal['quality'] = 'Esperando datos recientes de BTC.'
+    elif flow['direction'] != side:
+        signal['candidate'] = None
+        signal['quality'] = 'El movimiento de BTC todavía no tiene respaldo del volumen.'
     else:
         signal['quality'] = 'Dirección confirmada.'
+        return
+    signal['entry_confirmation'] = signal['quality']
 
 
 class MarketData:
@@ -1147,7 +1175,7 @@ class MarketData:
             raise ValueError('Velas atrasadas: esperando actualización.')
         remaining = engine.get_seconds_remaining(market)
         sig = engine._execution_signal(self.candles,engine.get_target_from_market(market),remaining,price,source,
-                                        market=market,ut_live_price=price)
+                                        market=market)
         return sig
 
     def book(self, ticker):
