@@ -2909,6 +2909,8 @@ def _refresh_runtime_bot(root):
 def _runtime_registry():
     # This module survives Streamlit script reruns and cache invalidation.
     import sys
+    import types
+
     candidate=types.ModuleType('_alpha_edge_runtime_real_only')
     candidate.lock=threading.RLock()
     candidate.bots={}
