@@ -41,6 +41,10 @@ LIVE_PRICE_MAX_AGE = 10.0
 _PRICE_OBSERVATIONS = threading.local()
 SIGNAL_ENGINE_REVISION = "app164_multi_indicator_v1"
 OPENING_TAPE_MAX_GAP = 30.0
+REVERSAL_WINDOW_SECONDS = 25.0
+REVERSAL_CONFIRMATION_SECONDS = 10.0
+REVERSAL_FLOW_MIN_DOLLARS = 100_000
+REVERSAL_FLOW_MIN_IMBALANCE = .20
 
 def _valid_live_observation(price, observed_at, source):
     value = float(price)
@@ -822,6 +826,77 @@ def _round_opening_crosscheck(state, candidate, signal, now):
     state["opening_conflict"] = None
     return candidate
 
+def _reversal_flow_supports(signal, side, now):
+    flow = signal.get('reversal_flow') or {}
+    fetched = _plan_number(flow.get('fetched_at'))
+    return (flow.get('direction') == side and fetched is not None
+            and 0 <= now.timestamp() - fetched <= BTC_FLOW_MAX_AGE_SECONDS
+            and flow.get('total', 0) >= REVERSAL_FLOW_MIN_DOLLARS
+            and flow.get('imbalance', 0) >= REVERSAL_FLOW_MIN_IMBALANCE)
+
+
+def _reversal_price_still_broken(evidence, signal, now):
+    if not evidence or evidence['source'] != signal.get('price_source'):
+        return False
+    serial = now.timestamp()
+    observed = _plan_number(signal.get('price_observed_at'))
+    price = _plan_number(signal.get('price'))
+    sign = 1 if evidence['direction'] == 'DOWN' else -1
+    return (observed is not None and price is not None
+            and evidence['confirmed_at'] <= observed <= serial
+            and serial - evidence['confirmed_at'] <= REVERSAL_CONFIRMATION_SECONDS
+            and sign * (price - evidence['level']) < 0)
+
+
+def _early_reversal(state, signal, market, now):
+    """Detect a failed continuation and a break using only observed price ticks."""
+    if not _entry_observation_is_fresh(signal, market, now):
+        state.pop('reversal_tape', None)
+        state.pop('early_reversal', None)
+        return None
+
+    source = signal['price_source']
+    stamp = signal['price_observed_at']
+    price = signal['price']
+    tape = state.get('reversal_tape') or []
+    if (state.get('reversal_source') != source
+            or (tape and stamp - tape[-1][0] > SIGNAL_CONFIRM_MAX_GAP)):
+        tape = []
+    state['reversal_source'] = source
+    tape = [point for point in tape if 0 <= stamp - point[0] <= REVERSAL_WINDOW_SECONDS]
+    new_tick = not tape or stamp > tape[-1][0]
+    if new_tick:
+        tape.append([stamp, price])
+    state['reversal_tape'] = tape
+
+    evidence = state.get('early_reversal')
+    if _reversal_price_still_broken(evidence, signal, now):
+        return evidence
+    state.pop('early_reversal', None)
+
+    active = state.get('active_direction')
+    if not new_tick or active not in ('UP', 'DOWN') or state.get('first_direction') not in ('UP', 'DOWN'):
+        return None
+    direction = 'DOWN' if active == 'UP' else 'UP'
+    atr = _plan_number(signal.get('atr'))
+    if atr is None or atr <= 0 or not _reversal_flow_supports(signal, direction, now):
+        return None
+    moves = [value for i, (_, value) in enumerate(tape) if i == 0 or value != tape[i-1][1]]
+    if len(moves) < 5:
+        return None
+    sign = 1 if active == 'UP' else -1
+    base, peak, pullback, retry, latest = [sign * value for value in moves[-5:]]
+    swing = max(2.0, .10 * atr)
+    if (peak - base < swing or peak - pullback < swing or retry - pullback < .5 * swing
+            or peak - retry < .25 * swing or pullback - latest < .25 * swing
+            or retry - latest < swing):
+        return None
+    evidence = dict(direction=direction, source=source, level=sign * pullback, confirmed_at=stamp)
+    state['early_reversal'] = evidence
+    state['reversal_tape'] = [[stamp, price]]
+    return evidence
+
+
 def _confirmation_without_trace(state, candidate, market, seconds_left, now, signal=None):
     """One confirmation path for foreground and background. Neutral readings
     cancel pending candidates, never erase a confirmed active direction.
@@ -871,6 +946,8 @@ def _confirmation_without_trace(state, candidate, market, seconds_left, now, sig
         state["opening_conflict"] = "Esperando el reloj de la ronda"
         return
     if signal is not None and signal.get("data_valid") is False:
+        state.pop('reversal_tape', None)
+        state.pop('early_reversal', None)
         _reset_withdrawal(state)
         # Una interrupción no demuestra neutralidad ni permite confirmar.
         state["pending_direction"] = None
@@ -881,6 +958,19 @@ def _confirmation_without_trace(state, candidate, market, seconds_left, now, sig
             state["active_direction"] = None
             state["active_since"] = None
         return
+    if signal and seconds_left is not None and seconds_left > 0:
+        evidence = _early_reversal(state, signal, market, now)
+        if evidence is not None:
+            side = evidence['direction']
+            if side != state.get('active_direction'):
+                state.update(active_direction=side, active_since=now, pending_direction=None,
+                             pending_count=0, pending_since=None, pending_last_at=None)
+            if _reversal_flow_supports(signal, side, now):
+                signal['early_reversal'] = evidence
+                signal['candidate'] = side
+                signal['quality'] = 'GIRO TEMPRANO CONFIRMADO'
+            return
+
     source = signal.get("price_source") if signal else None
     if source in ("KALSHI LIVE", "COINBASE", "COINBASE CANDLE"):
         if state.get("pending_count", 0) and state.get("pending_price_source") != source:
@@ -956,6 +1046,7 @@ def _confirmation_without_trace(state, candidate, market, seconds_left, now, sig
 def _execution_signal(df, target, seconds_left, live_price, source, whale=None):
     signal = _signal_engine_without_trace(df, target, seconds_left, live_price, whale=whale)
     observed_at = getattr(_PRICE_OBSERVATIONS, 'values', {}).get(source) if live_price is not None else None
+    signal['reversal_flow'] = (whale or {}).get('reversal_flow')
     signal.update(price_source=source, data_valid=True, engine_revision=SIGNAL_ENGINE_REVISION,
                   price_observed_at=observed_at)
     return signal
@@ -975,9 +1066,13 @@ def _entry_observation_is_fresh(signal, market, now):
             and 0 <= now.timestamp() - observed <= SIGNAL_CONFIRM_MAX_GAP)
 
 
-def _candidate_is_current(side, signal, market, now):
-    return (signal.get('candidate') == side and _direction_consistent(side, signal, side)
-            and _entry_observation_is_fresh(signal, market, now))
+def _candidate_is_current(side, signal, market, now, reversal=None):
+    if side not in ('UP', 'DOWN') or not _entry_observation_is_fresh(signal, market, now):
+        return False
+    evidence = reversal or signal.get('early_reversal')
+    if evidence and evidence['direction'] == side:
+        return _reversal_price_still_broken(evidence, signal, now) and _reversal_flow_supports(signal, side, now)
+    return signal.get('candidate') == side and _direction_consistent(side, signal, side)
 
 
 engine=types.SimpleNamespace(**{n:globals()[n] for n in ['_confirmation_without_trace', '_entry_route_checks', '_execution_signal', '_fetch_btc_candle_source', '_fetch_current_btc_candles', '_indicator_frame', '_internal_impulse_context', '_plan_number', '_resample_indicators', '_reset_withdrawal', '_round_opening_crosscheck', '_signal_engine_without_trace', '_direction_consistent', '_direction_evidence', '_valid_live_observation', '_validate_btc_candle_frame', 'add_indicators', 'extract_kalshi_btc_price', 'get_event_ticker_from_market', 'get_no_ask', 'get_seconds_remaining', 'get_target_from_market', 'get_yes_ask', 'new_round_state', 'numeric_kalshi_price']})
@@ -1138,10 +1233,12 @@ class _BtcTradeFlow:
         recent = [trade for trade in samples if 0 <= now - trade[0] <= BTC_FLOW_WINDOW_SECONDS]
         short = [trade for trade in recent if now - trade[0] <= 10]
         buys30, sells30, strength30, side30 = _flow_totals(recent)
-        _, _, strength10, side10 = _flow_totals(short)
+        buys10, sells10, strength10, side10 = _flow_totals(short)
         same_side = side10 is not None and side10 == side30
         return dict(buy30=buys30, sell30=sells30, flow_direction=side10 if same_side else None,
-                    flow_strength=max(strength10, strength30 if same_side else 0.0))
+                    flow_strength=max(strength10, strength30 if same_side else 0.0),
+                    reversal_flow=dict(direction=side10, total=buys10 + sells10, imbalance=strength10,
+                                       fetched_at=fetched_at))
 
 
     def poll(self):
@@ -1184,7 +1281,8 @@ def _flow_totals(trades):
 
 def _market_trade_flow():
     import sys
-    registry = sys.modules.setdefault('_jc_kalshi_app164_flow', types.ModuleType('_jc_kalshi_app164_flow'))
+    registry = sys.modules.setdefault('_jc_kalshi_app164_reversal_flow',
+                                      types.ModuleType('_jc_kalshi_app164_reversal_flow'))
     return vars(registry).setdefault('feed', _BtcTradeFlow())
 
 
@@ -1368,32 +1466,17 @@ def size_for_budget(levels, dollars, fee_cents, limit):
         return None
     return quantity, float(value / quantity)
 
-def closed_trade_outcomes(rows):
-    """Treat partial fills of an entry as one operation once fully closed."""
-    groups = {}
-    for row in rows:
-        try:
-            evidence = json.loads(row['entry_evidence'] or '{}')
-        except (ValueError, TypeError):
-            evidence = {}
-        entry_id = None
-        if isinstance(evidence, dict):
-            entry_id = evidence.get('client_order_id') or evidence.get('order_id')
-        key = ('entry', entry_id) if isinstance(entry_id, str) and entry_id else ('trade', row['id'])
-        groups.setdefault(key, []).append(row)
-
-    result = dict(wins=0, losses=0, flat=0)
-    for parts in groups.values():
-        if any(not part['closed'] or part['pnl'] is None for part in parts):
-            continue
-        net = math.fsum(part['pnl'] for part in parts)
-        if net > 1e-8:
-            result['wins'] += 1
-        elif net < -1e-8:
-            result['losses'] += 1
-        else:
-            result['flat'] += 1
-    return result
+def official_signal_result(market, ticker, now):
+    if (market.get('ticker') != ticker or market.get('status') not in ('finalized', 'settled')
+            or market.get('is_provisional') not in (None, False)):
+        return None
+    result = market.get('result')
+    if result not in ('yes', 'no'):
+        return None
+    settled = pd.to_datetime(market.get('settlement_ts'), utc=True, errors='coerce')
+    if pd.isna(settled) or settled > now:
+        return None
+    return 'UP' if result == 'yes' else 'DOWN'
 
 
 class Bot:
@@ -1505,7 +1588,6 @@ class Bot:
                     accumulated=round(realized-sum(r['entry_fee'] for r in rows if not r['closed']),4),
                     account_start_id=baseline, target_balance=round(self.settings['starting_balance']+self.settings['daily_goal_dollars'],4),
                     completed=sum(bool(r['closed']) for r in rows), wins=sum((r['pnl'] or 0)>0 for r in rows),
-                    outcomes=closed_trade_outcomes(rows),
                     open_cost=round(sum(r['entry']*r['quantity']/100 for r in rows if not r['closed']),4))
 
     def _close(self, *args, **kwargs):
@@ -1664,6 +1746,7 @@ class Bot:
                 sig.update(data_valid=False, candidate=None)
                 state.pop('opening_live_tapes', None)
             engine._confirmation_without_trace(state, sig.get('candidate'), market, remaining, now, sig)
+            state['round_closes_at'] = market['close_time']
             self.db.execute('INSERT OR REPLACE INTO rounds VALUES (?,?)',(market['ticker'],dumps(state)))
             self.db.commit()
             active=state.get('active_direction')
@@ -1719,19 +1802,84 @@ class Bot:
                 with self.lock:
                     message = str(e) if isinstance(e, KalshiAPIError) else f'{type(e).__name__}: {e}'
                     self._mark_feed_unavailable(message)
+            self.stop_event.wait(2)
 
     def _mark_feed_unavailable(self, message):
         self.snapshot.update(status='SIN DATOS', message=message, candidate=None, book=None)
         if not engine.get_seconds_remaining(self.snapshot.get('market')):
             self.snapshot.update(signal=None, first_signal=None)
-            self.stop_event.wait(2)
+
+    def _verify_first_signal(self, feed):
+        now = utcnow()
+        checked_at = now.timestamp()
+        with self.lock:
+            pending = self.db.execute("""
+                SELECT ticker FROM rounds
+                WHERE ticker GLOB 'KXBTC15M-*'
+                  AND json_extract(state, '$.first_direction') IN ('UP', 'DOWN')
+                  AND json_extract(state, '$.official_result') IS NULL
+                  AND COALESCE(unixepoch(json_extract(state, '$.round_closes_at')),
+                               unixepoch(json_extract(state, '$.first_signal_time'))
+                                   + json_extract(state, '$.first_signal_seconds')) <= ?
+                  AND COALESCE(json_extract(state, '$.result_checked_at'), 0) <= ?
+                ORDER BY COALESCE(json_extract(state, '$.result_checked_at'), 0), rowid DESC
+                LIMIT 1
+            """, (checked_at, checked_at - 45)).fetchone()
+            if pending is None:
+                return
+            ticker = pending['ticker']
+            self.db.execute("UPDATE rounds SET state=json_set(state, '$.result_checked_at', ?) WHERE ticker=?",
+                            (checked_at, ticker))
+            self.db.commit()
+        try:
+            try:
+                market = feed.market_details(ticker)
+            except HTTPError as error:
+                if error.code != 404:
+                    raise
+                market = feed.get('/historical/markets/' + quote(ticker, safe=''))['market']
+            result = official_signal_result(market, ticker, utcnow())
+        except (OSError, ValueError, TypeError, KeyError):
+            return
+        if result is not None:
+            with self.lock:
+                self.db.execute("""
+                    UPDATE rounds SET state=json_set(state, '$.official_result', ?)
+                    WHERE ticker=? AND json_extract(state, '$.official_result') IS NULL
+                """, (result, ticker))
+                self.db.commit()
+
+    def _signal_results_loop(self):
+        feed = MarketData()
+        while not self.stop_event.wait(8):
+            self._verify_first_signal(feed)
+
+    def signal_outcomes(self):
+        row = self.db.execute("""
+            SELECT count(CASE WHEN first = official THEN 1 END) AS wins,
+                   count(CASE WHEN official IN ('UP', 'DOWN') AND official != first THEN 1 END) AS losses,
+                   count(CASE WHEN official IS NULL THEN 1 END) AS pending
+            FROM (
+                SELECT json_extract(state, '$.first_direction') AS first,
+                       json_extract(state, '$.official_result') AS official
+                FROM rounds
+            )
+            WHERE first IN ('UP', 'DOWN')
+        """).fetchone()
+        return dict(row)
 
     def start_worker(self):
         # Reruns and concurrent sessions must share one worker per ledger.
         with self.lock:
-            if self.thread is not None and self.thread.is_alive():
-                return
             if self.stop_event.is_set():
+                return
+            verifier = getattr(self, 'signal_results_worker', None)
+            if verifier is None or not verifier.is_alive():
+                self.signal_results_worker = threading.Thread(
+                    target=self._signal_results_loop, name='kalshi-signal-results', daemon=True
+                )
+                self.signal_results_worker.start()
+            if self.thread is not None and self.thread.is_alive():
                 return
             self.thread=threading.Thread(target=self.loop,name='alpha-real-worker',daemon=True)
             self.thread.start()
@@ -1745,6 +1893,7 @@ class Bot:
                           events=[dict(r) for r in self.db.execute('SELECT * FROM events ORDER BY id DESC LIMIT 60')])
             result['account_note']='Capital inicial configurable con entradas pausadas y sin posición. Operaciones anteriores conservadas en el historial.'
             result['rounds']=[{'ticker':r['ticker'],**json.loads(r['state'])} for r in self.db.execute('SELECT * FROM rounds ORDER BY rowid DESC LIMIT 50')]
+            result['signal_outcomes'] = self.signal_outcomes()
             return clean_json(result)
 
 
@@ -2216,7 +2365,7 @@ class ConnectedBot(Bot):
         # Revalidar tras las consultas de saldo, posición y libro.
         latest = self.feed.signal(market)
         now = utcnow()
-        if (not _candidate_is_current(side, latest, market, now)
+        if (not _candidate_is_current(side, latest, market, now, signal.get('early_reversal'))
                 or engine.get_seconds_remaining(market)<=0
                 or time.monotonic()-fresh['at']>5):
             return 'La señal o el libro cambió; esperando lectura vigente.'
@@ -2299,7 +2448,7 @@ class SimulationBot(ConnectedBot):
     def _execute_entry(self,market,book,side,quantity,price,fee,cost,signal,current_routes):
         fresh = self.feed.book(market['ticker'])
         latest = self.feed.signal(market)
-        if (not _candidate_is_current(side, latest, market, utcnow())
+        if (not _candidate_is_current(side, latest, market, utcnow(), signal.get('early_reversal'))
             or engine.get_seconds_remaining(market)<=0 or time.monotonic()-fresh['at']>5):
             return 'Señal o libro cambiado.'
         st = self.settings; plan = self.martingale_plan()
@@ -2928,12 +3077,12 @@ window.addEventListener('DOMContentLoaded',function(){var a=document.querySelect
 <span class="goal-amount" id="goalAmount"></span>
 <small id="goalStatus">OBJETIVO ACUMULADO</small>
 </div>
-<div class="win-loss-widget" role="group" aria-label="Resultados de operaciones cerradas">
+<div class="win-loss-widget" role="group" aria-label="Aciertos de la primera señal">
   <div class="win-loss-gauge" id="winLossGauge">
     <strong id="winRate">— WIN</strong>
     <b id="lossRate">— LOSS</b>
   </div>
-  <small id="closedOutcomeCount">SIN OPERACIONES CERRADAS</small>
+  <small id="closedOutcomeCount">SIN RONDAS VERIFICADAS</small>
 </div>
 <svg class="pulse-line" viewBox="0 0 160 22" aria-hidden="true" style="overflow:hidden"><defs><linearGradient id="jcSweepLight" x1="0" x2="1" y1="0" y2="0"><stop offset="0" stop-color="#52e8ae" stop-opacity="0"/><stop offset=".30" stop-color="#52e8ae" stop-opacity=".18"/><stop offset=".65" stop-color="#73efbd" stop-opacity=".95"/><stop offset=".82" stop-color="#91ffd0"/><stop offset="1" stop-color="#52e8ae" stop-opacity="0"/></linearGradient><mask id="jcFixedWave" maskUnits="userSpaceOnUse" x="0" y="0" width="160" height="22"><path d="M0 11 H15 L18 9 L20 12 L23 11 H27 L29 8 L31 15 L33 5 L35 14 L37 9 L40 11 H56 L58 8 L60 15 L62 5 L64 14 L66 9 L69 11 H85 L87 8 L89 15 L91 5 L93 14 L95 9 L98 11 H114 L116 8 L118 15 L120 5 L122 14 L124 9 L127 11 H143 L145 8 L147 15 L149 5 L151 14 L153 9 L156 11 H160" fill="none" stroke="white" stroke-width="1.15" stroke-linejoin="round" stroke-linecap="round"/></mask></defs><path d="M0 11 H15 L18 9 L20 12 L23 11 H27 L29 8 L31 15 L33 5 L35 14 L37 9 L40 11 H56 L58 8 L60 15 L62 5 L64 14 L66 9 L69 11 H85 L87 8 L89 15 L91 5 L93 14 L95 9 L98 11 H114 L116 8 L118 15 L120 5 L122 14 L124 9 L127 11 H143 L145 8 L147 15 L149 5 L151 14 L153 9 L156 11 H160" fill="none" stroke="#5ba69a" stroke-opacity=".22" stroke-width=".85"/><g mask="url(#jcFixedWave)"><rect x="-48" y="0" width="48" height="22" fill="url(#jcSweepLight)"><animate attributeName="x" values="-48;160;160" keyTimes="0;.78;1" dur="2.2s" repeatCount="indefinite"/></rect></g></svg><footer>
 <span class="gold" id="executionFooter">ENTORNO REAL</span>
@@ -3564,8 +3713,8 @@ function updateGoalRing(realized,goal){
   setText($('#goalStatus'),progress>=100?'META ALCANZADA':'OBJETIVO ACUMULADO');
 }
 function updateWinLoss(outcomes){
-  const {wins=0,losses=0,flat=0}=outcomes||{};
-  const closed=wins+losses+flat;
+  const {wins=0,losses=0,pending=0}=outcomes||{};
+  const closed=wins+losses;
   const gauge=$('#winLossGauge');
   gauge.toggleAttribute('data-has-results',closed>0);
   gauge.style.setProperty('--win-progress',(closed?wins/closed*100:0)+'%');
@@ -3573,8 +3722,8 @@ function updateWinLoss(outcomes){
   const format=value=>closed?new Intl.NumberFormat('es-US',{style:'percent',maximumFractionDigits:1}).format(value/closed):'—';
   setText($('#winRate'),format(wins)+' WIN');
   setText($('#lossRate'),format(losses)+' LOSS');
-  const summary=closed?(closed===1?'1 CERRADA':closed+' CERRADAS'):'SIN OPERACIONES CERRADAS';
-  setText($('#closedOutcomeCount'),summary+(flat?(flat===1?' · 1 EMPATE':' · '+flat+' EMPATES'):''));
+  const summary=closed?(closed===1?'1 RONDA VERIFICADA':closed+' RONDAS VERIFICADAS'):'SIN RONDAS VERIFICADAS';
+  setText($('#closedOutcomeCount'),summary+(pending?(pending===1?' · 1 PENDIENTE':' · '+pending+' PENDIENTES'):''));
 }
 function showRadarSignal(signal){
   $('#radar').classList.toggle('waiting',!signal);
@@ -3651,7 +3800,7 @@ const pauseDetails=linked&&!s.running&&s.pause_reason?s.pause_reason+' · ':'';
 const positionDetails=linked&&!s.running&&s.positions.length?'Posición abierta registrada · ':'';
 setText($('#liveMessage'),(s.execution_mode==='simulation'?'':(s.mode||'REAL')+' · ')+pauseDetails+positionDetails+s.message);$('#start').disabled=!!pending||!linked;setText($('#executionModeLabel'),s.execution_mode==='simulation'?'':'● '+(s.mode||'REAL'));setText($('#executionFooter'),s.execution_mode==='simulation'?'':s.mode||'ENTORNO REAL');setText($('#accountTypeLabel'),s.execution_mode==='simulation'?'Saldo virtual · sin dinero real':linked?'Cuenta de Kalshi conectada':'Cuenta REAL sin conectar');$('#positionNote').dataset.connected=String(linked);
 setText($('#radarNotice'),(s.retention||'Pausar entradas mantiene las salidas. Cerrar todo espera liquidez y precios actuales.')+' · '+(s.market?.ticker||'Sin ronda verificada'));setText($('#entryLimit'),s.settings.max_entry_cents+' ¢');setText($('#goalDisplay'),money(s.settings.daily_goal_dollars));setText($('#sessionTime'),'MIAMI · '+localtime(new Date().toISOString()));
-let metrics=document.querySelectorAll('[data-metric]');[s.totals.accumulated,s.totals.realized].forEach((value,i)=>{setText(metrics[i],(value>0?'+':'')+money(value));metrics[i].style.color=value>0?'#34d399':value<0?'#f87171':'inherit'});let progress=s.settings.daily_goal_dollars?Math.max(0,Math.min(100,s.totals.accumulated/s.settings.daily_goal_dollars*100)):0;$('.performance .strength i').style.width=progress+'%';setText($('#progressText'),progress.toFixed(0)+'% · '+s.totals.completed+' cerradas');updateGoalRing(s.totals.realized,s.settings.daily_goal_dollars);updateWinLoss(s.totals.outcomes);
+let metrics=document.querySelectorAll('[data-metric]');[s.totals.accumulated,s.totals.realized].forEach((value,i)=>{setText(metrics[i],(value>0?'+':'')+money(value));metrics[i].style.color=value>0?'#34d399':value<0?'#f87171':'inherit'});let progress=s.settings.daily_goal_dollars?Math.max(0,Math.min(100,s.totals.accumulated/s.settings.daily_goal_dollars*100)):0;$('.performance .strength i').style.width=progress+'%';setText($('#progressText'),progress.toFixed(0)+'% · '+s.totals.completed+' cerradas');updateGoalRing(s.totals.realized,s.settings.daily_goal_dollars);updateWinLoss(s.signal_outcomes);
 let count=s.positions.reduce((n,p)=>n+p.quantity,0);setText($('#openContracts'),count+' CONTRATOS');let net=0,netAtTarget=0,hasTarget=true,marked=true;for(const p of s.positions){if(!fresh||p.ticker!==s.market?.ticker){marked=false;break}let left=p.quantity,value=0;for(const [price,n]of s.book?.[p.side]?.bids||[]){let take=Math.min(left,n);left-=take;value+=take*price;if(left<=0)break}if(left>0){marked=false;break}const fees=p.entry_fee+s.settings.fee_cents_per_contract*p.quantity/100;
   net+=(value-p.entry*p.quantity)/100-fees;
   const target=p.tp_pct??s.settings.take_profit_pct;
