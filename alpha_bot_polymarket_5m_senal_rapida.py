@@ -1,5 +1,4 @@
 from __future__ import annotations
-import types
 import json
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
@@ -23,7 +22,6 @@ class requests:
             return Response(json.load(response))
 
 import math
-import numpy as np
 import pandas as pd
 import threading
 import os
@@ -32,26 +30,20 @@ import time
 from pathlib import Path
 from urllib.parse import quote
 from datetime import datetime, timezone
-NEW_ROUND_WAIT = 8
-NEW_ENTRY_LOCK = 75
-SIGNAL_CONFIRM_READINGS = 2
-SIGNAL_CONFIRM_INTERVAL = 2.0
-SIGNAL_CONFIRM_MAX_GAP = 10.0
-LIVE_PRICE_MAX_AGE = 30.0
-_PRICE_OBSERVATIONS = threading.local()
-SIGNAL_ENGINE_REVISION = "btc_signal_v461_no_ai_no_levels"
+LIVE_PRICE_MAX_AGE = 30
+ROUND_SECONDS = 900
+MIN_ENTRY_CENTS = 1
+MAX_ENTRY_CENTS = 5
+DEFAULT_TRADE_DOLLARS = 2.0
 
 def _valid_live_observation(price, observed_at, source):
     value = float(price)
     stamp = pd.to_datetime(observed_at, utc=True, errors="coerce")
-    if not np.isfinite(value) or value <= 0 or pd.isna(stamp):
+    if not math.isfinite(value) or value <= 0 or pd.isna(stamp):
         raise ValueError("Precio o fecha de origen inválidos.")
     age = (pd.Timestamp.now(tz="UTC") - stamp).total_seconds()
-    if age < -5 or age > LIVE_PRICE_MAX_AGE:
+    if not -5 <= age <= LIVE_PRICE_MAX_AGE:
         raise ValueError("Precio de origen atrasado o fechado en el futuro.")
-    observations = getattr(_PRICE_OBSERVATIONS, "values", {})
-    observations[source] = stamp.timestamp()
-    _PRICE_OBSERVATIONS.values = observations
     return value
 
 def _plan_number(value):
@@ -60,124 +52,6 @@ def _plan_number(value):
         result=float(value)
         return result if math.isfinite(result) else None
     except (TypeError,ValueError,OverflowError):return None
-
-def new_round_state(ticker, seconds_left):
-    now = datetime.now(timezone.utc)
-    return {
-        "ticker": ticker,
-        "detected_at": now,
-        "detected_seconds_left": seconds_left,
-        "first_direction": None,
-        "first_signal_time": None,
-        "first_signal_seconds": None,
-        "first_signal_price": None,
-        "active_direction": None,
-        "active_since": None,
-        "last_score": 0.0,
-        "previous_score": 0.0,
-        "opposite_count": 0,
-        "last_live_price": None,
-        "previous_live_price": None,
-        "reversal_warning": False,
-        "reversal_text": "",
-        "fresh_samples": [],
-        "candidate_history": [],
-        "pending_direction": None,
-        "pending_count": 0,
-        "pending_since": None,
-        "pending_last_at": None,
-        "pending_price_source": None,
-    }
-
-def _validate_btc_candle_frame(frame, requested_at, source):
-    """Common contract for a single BTC/USD venue; no filling/interpolation."""
-    columns = ["time", "low", "high", "open", "close", "volume"]
-    frame = frame[columns].copy()
-    frame["time"] = pd.to_numeric(frame["time"], errors="coerce")
-    frame["time"] = pd.to_datetime(frame["time"], unit="s", utc=True, errors="coerce")
-    if frame["time"].isna().any():
-        raise ValueError(source + ": fechas inválidas.")
-    start = requested_at.replace(second=0, microsecond=0) - pd.Timedelta(minutes=299)
-    frame = frame[(frame["time"] >= pd.Timestamp(start)) &
-                  (frame["time"] <= pd.Timestamp(requested_at))]
-    frame = frame.drop_duplicates("time", keep="last").sort_values("time").reset_index(drop=True)
-    if len(frame) < 30:
-        raise ValueError(source + ": menos de 30 velas actuales.")
-    for column in columns[1:]:
-        frame[column] = pd.to_numeric(frame[column], errors="coerce")
-    values = frame[columns[1:]].to_numpy(dtype=float)
-    if not np.isfinite(values).all() or (values[:, :4] <= 0).any() or (values[:, 4] < 0).any():
-        raise ValueError(source + ": precios o volúmenes inválidos.")
-    if ((frame["high"] < frame[["open", "close", "low"]].max(axis=1)).any()
-            or (frame["low"] > frame[["open", "close", "high"]].min(axis=1)).any()):
-        raise ValueError(source + ": máximos/mínimos inconsistentes.")
-    if (frame["time"] != frame["time"].dt.floor("min")).any():
-        raise ValueError(source + ": intervalos distintos de 1 minuto.")
-    gaps = frame["time"].diff().dropna() != pd.Timedelta(minutes=1)
-    if gaps.any():
-        missing = frame.loc[gaps[gaps].index[0], "time"] - pd.Timedelta(minutes=1)
-        raise ValueError(source + ": historial incompleto cerca de " + missing.strftime("%H:%M UTC") + ".")
-    received_at = datetime.now(timezone.utc)
-    latest = frame.iloc[-1]["time"]
-    age = (received_at - latest.to_pydatetime()).total_seconds()
-    if not -5 <= age <= 120:
-        raise ValueError(source + f": última vela atrasada ({age:.0f} s).")
-    frame.attrs.update(received_at=received_at.isoformat(), latest_candle_at=latest.isoformat(),
-                       candle_age_seconds=age, candle_source=source, candle_pair="BTC/USD")
-    return frame
-
-def _fetch_btc_candle_source(source, requested_at):
-    """Normalize real public 1m candles, retaining their original OHLCV."""
-    start = requested_at.replace(second=0, microsecond=0) - pd.Timedelta(minutes=299)
-    headers = {"User-Agent": "MacalyAlphaBot/4.6.1", "Cache-Control": "no-cache"}
-    if source == "COINBASE":
-        response = requests.get(
-            "https://api.exchange.coinbase.com/products/BTC-USD/candles",
-            params={"granularity": 60, "start": start.isoformat(), "end": requested_at.isoformat()},
-            headers=headers, timeout=8)
-        response.raise_for_status()
-        rows = response.json()
-        if (not isinstance(rows, list) or not rows or
-                any(not isinstance(row, (list, tuple)) or len(row) != 6 for row in rows)):
-            raise ValueError("COINBASE: respuesta de velas inválida.")
-        frame = pd.DataFrame(rows, columns=["time", "low", "high", "open", "close", "volume"])
-    elif source == "KRAKEN":
-        response = requests.get("https://api.kraken.com/0/public/OHLC",
-            params={"pair": "XBTUSD", "interval": 1, "since": int(start.timestamp())},
-            headers=headers, timeout=8)
-        response.raise_for_status()
-        data = response.json()
-        if not isinstance(data, dict) or data.get("error"):
-            raise ValueError("KRAKEN: consulta de velas no disponible.")
-        result = data.get("result")
-        # Bind the response to the requested dollar market, never another pair.
-        rows = result.get("XXBTZUSD") if isinstance(result, dict) else None
-        if rows is None and isinstance(result, dict):
-            rows = result.get("XBTUSD")
-        if (not isinstance(rows, list) or not rows or
-                any(not isinstance(row, (list, tuple)) or len(row) != 8 for row in rows)):
-            raise ValueError("KRAKEN: respuesta BTC/USD inválida.")
-        frame = pd.DataFrame(rows, columns=["time", "open", "high", "low", "close", "vwap", "volume", "count"])
-    else:
-        raise ValueError("Fuente de velas desconocida.")
-    return _validate_btc_candle_frame(frame, requested_at, source)
-
-def _fetch_current_btc_candles():
-    """Use one complete venue history, not bars stitched across exchanges.
-
-    Coinbase stays primary. If its response is missing minute buckets, the
-    entire analysis window comes from Kraken BTC/USD and is validated under
-    the same contract. Both failures keep the existing no-signal behavior.
-    """
-    failures = []
-    for source in ("COINBASE", "KRAKEN"):
-        try:
-            frame = _fetch_btc_candle_source(source, datetime.now(timezone.utc))
-            frame.attrs["candle_fallback"] = bool(failures)
-            return frame
-        except Exception as error:
-            failures.append(source + ": " + str(error))
-    raise ValueError("No hay historial BTC/USD completo y actual. " + " | ".join(failures))
 
 def get_event_ticker_from_market(market):
     if not market:
@@ -191,72 +65,18 @@ def get_event_ticker_from_market(market):
     parts = str(ticker).split("-")
     return "-".join(parts[:-1]) if len(parts) >= 2 else None
 
-def extract_kalshi_btc_price(data):
-    if not isinstance(data, dict):
-        return None
-
-    live_data = data.get("live_data", data)
-    details = live_data.get("details", {}) if isinstance(live_data, dict) else {}
-    # Prefiere la observación fechada más reciente a un cierre anterior.
-    timed_points = []
-    points = details.get("timeseries", []) if isinstance(details, dict) else []
-    for index, point in enumerate(points if isinstance(points, list) else []):
-        if not isinstance(point, dict):
-            continue
-        try:
-            stamp, value = float(point["t"]), float(point["v"])
-        except (KeyError, TypeError, ValueError):
-            continue
-        if np.isfinite(stamp) and stamp > 0 and np.isfinite(value) and 10000 < value < 1000000:
-            # La serie puede devolver epoch en segundos o milisegundos.
-            stamp = stamp / 1000 if stamp > 100_000_000_000 else stamp
-            timed_points.append((stamp, index, value))
-    if timed_points:
-        stamp, _, value = max(timed_points)
-        try:
-            price = _valid_live_observation(value, pd.to_datetime(stamp, unit="s", utc=True), "KALSHI LIVE")
-            _PRICE_OBSERVATIONS.kalshi_points = [(t, p) for t, _, p in timed_points if stamp - 90 <= t <= stamp]
-            _PRICE_OBSERVATIONS.chart_points = [(t, p) for t, _, p in timed_points if stamp - 900 <= t <= stamp]
-            return price
-        except (ValueError, TypeError, OverflowError):
-            return None
-    # Un precio sin fecha verificable no se anuncia como live.
-    return None
-
-def _indicator_frame(df):
-    x = df.copy().sort_values("time").reset_index(drop=True)
-    close, high, low = x["close"], x["high"], x["low"]
-    x["ema9"] = close.ewm(span=9, adjust=False).mean()
-    x["ema21"] = close.ewm(span=21, adjust=False).mean()
-    delta = close.diff(); gain = delta.clip(lower=0); loss = -delta.clip(upper=0)
-    ag = gain.ewm(alpha=1/14, adjust=False, min_periods=14).mean()
-    al = loss.ewm(alpha=1/14, adjust=False, min_periods=14).mean()
-    rs = ag / al.replace(0, np.nan)
-    rsi = 100 - 100 / (1 + rs)
-    rsi = rsi.mask((al == 0) & (ag > 0), 100.0)
-    rsi = rsi.mask((ag == 0) & (al > 0), 0.0)
-    x["rsi"] = rsi.fillna(50.0)
-    e12=close.ewm(span=12,adjust=False).mean(); e26=close.ewm(span=26,adjust=False).mean()
-    x["macd"]=e12-e26; x["macd_signal"]=x["macd"].ewm(span=9,adjust=False).mean(); x["macd_hist"]=x["macd"]-x["macd_signal"]
-    prev=close.shift(1); tr=pd.concat([(high-low),(high-prev).abs(),(low-prev).abs()],axis=1).max(axis=1)
-    x["atr"]=tr.ewm(alpha=1/14,adjust=False,min_periods=14).mean()
-    up=high.diff(); dn=-low.diff(); plus=up.where((up>dn)&(up>0),0.0); minus=dn.where((dn>up)&(dn>0),0.0)
-    atr=x["atr"].replace(0,np.nan); pdi=100*plus.ewm(alpha=1/14,adjust=False).mean()/atr; mdi=100*minus.ewm(alpha=1/14,adjust=False).mean()/atr
-    dx=100*(pdi-mdi).abs()/(pdi+mdi).replace(0,np.nan)
-    x["plus_di"]=pdi; x["minus_di"]=mdi; x["adx"]=dx.ewm(alpha=1/14,adjust=False).mean()
-    typical=(high+low+close)/3; vol=x["volume"].fillna(0); x["vwap"]=(typical*vol).rolling(60,min_periods=1).sum()/vol.rolling(60,min_periods=1).sum().replace(0,np.nan)
-    x["vol_ratio"]=vol/vol.rolling(20).mean().replace(0,np.nan)
-    return x
-
-def _resample_indicators(df, minutes):
-    if minutes == 1: return _indicator_frame(df)
-    x=df.set_index("time").resample(f"{minutes}min").agg({"open":"first","high":"max","low":"min","close":"last","volume":"sum"}).dropna().reset_index()
-    return _indicator_frame(x)
-
-def add_indicators(df):
-    x=_indicator_frame(df)
-    x["mom3"]=x["close"].pct_change(3)*100; x["mom5"]=x["close"].pct_change(5)*100; x["mom15"]=x["close"].pct_change(15)*100
-    return x
+def live_index_points(data, event):
+    live = data.get('live_data', {})
+    details = live.get('details', {})
+    if live.get('is_historical') or details.get('event_ticker') != event:
+        return []
+    points = []
+    for point in details.get('timeseries', []):
+        t = _plan_number(point.get('t'))
+        price = _plan_number(point.get('v'))
+        if t is not None and t > 0 and price is not None and price > 0:
+            points.append((t / 1000 if t > 100_000_000_000 else t, price))
+    return sorted(points)
 
 def get_target_from_market(market):
     if not market:
@@ -267,7 +87,7 @@ def get_target_from_market(market):
         if value not in [None, ""]:
             try:
                 number = float(value)
-                if number > 1000:
+                if math.isfinite(number) and number > 0:
                     return number
             except Exception:
                 pass
@@ -325,521 +145,6 @@ def get_no_ask(market):
     return None
 
 
-# =========================================================
-# CEREBRO DE SEÑALES — portado de BTC Signal v4.6.1 (app_137)
-# Rutas de entrada, UT Bot, consistencia de direcciones y confirmación/retención.
-# =========================================================
-def _internal_impulse_context(one, price, atr, mom3, mom15, rvol):
-    """Directional persistence / exhaustion in comparable ATR units.
-
-    Informational internally; never imposes a permanent UP/DOWN lock.
-    Percent momentum is converted to dollars before ATR normalization.
-    Uses completed/current candle history, not fabricated price targets.
-    """
-    if not np.isfinite(price) or price <= 0 or not np.isfinite(atr) or atr <= 0:
-        return {"up": 0.0, "down": 0.0, "exhaust_up": False,
-                "exhaust_down": False, "reliable": False}
-    close = one["close"].astype(float).tail(9).to_numpy()
-    if len(close) < 7 or not np.all(np.isfinite(close)):
-        return {"up": 0.0, "down": 0.0, "exhaust_up": False,
-                "exhaust_down": False, "reliable": False}
-    changes = np.diff(close)
-    # Directional efficiency: net movement divided by total absolute movement.
-    travel = float(np.sum(np.abs(changes[-5:])))
-    efficiency = abs(float(close[-1] - close[-6])) / max(travel, 1e-8)
-    recent = float(np.sum(changes[-2:])) / atr
-    previous = float(np.sum(changes[-5:-2])) / atr
-    m3 = float(np.clip(price * mom3 / 100.0 / atr, -3, 3))
-    m15 = float(np.clip(price * mom15 / 100.0 / atr, -3, 3))
-    volume = float(np.clip(rvol, 0, 3)) if np.isfinite(rvol) else 1.0
-    # No invented dollar target: these are dimensionless internal strengths.
-    trend = .80 * m3 + .20 * m15
-    strength = float(np.clip(trend * (.75 + .25 * efficiency) *
-                             (.90 + .10 * min(volume, 1.5)), -3, 3))
-    exhaust_up = (previous > .35 and recent < -.10) or (m3 > .35 and recent < -.12)
-    exhaust_down = (previous < -.35 and recent > .10) or (m3 < -.35 and recent > .12)
-    return {"up": max(0., strength), "down": max(0., -strength),
-            "exhaust_up": bool(exhaust_up), "exhaust_down": bool(exhaust_down),
-            "reliable": True, "efficiency": round(float(efficiency), 3),
-            "recent_atr": round(recent, 3)}
-
-def _entry_route_checks(sig, seconds_left):
-    """Evaluate both sides from the same evidence; shared by engine and UI."""
-    required = ("rsi", "rsi3", "adx3", "vwap_atr", "macd1", "macd3",
-                "vol_ratio", "mom3", "target_atr", "price_ema9_atr")
-    if sig.get("data_valid") is False or any(_plan_number(sig.get(k)) is None for k in required):
-        return {"valid":False, "sides":{}, "noise_ok":False}
-    r1,r3,adx,vw,m1,m3,vol,mom,cushion,live_ema = (float(sig[k]) for k in required)
-    d3 = sig.get("trend3")
-    impulse = sig.get("impulse_internal") or {}
-    noise_ok = not (abs(vw)<.18 and (sig.get("distance") is None or abs(cushion)<.22) and adx<20)
-    sides = {}
-    for side,sign,other in (("UP",1,"DOWN"),("DOWN",-1,"UP")):
-        up = sign == 1
-        exhausted = bool(impulse.get("exhaust_up" if up else "exhaust_down"))
-        strength = float(impulse.get("up" if up else "down", 0))
-        reliable = bool(impulse.get("reliable"))
-        current = [
-            ("EMA de 1 minuto y precio actual a favor", sig.get("ema") == ("BULL" if up else "BEAR") and live_ema*sign>0),
-            ("RSI y momentum actuales a favor", (r1>=53 if up else r1<=47) and mom*sign>=.025),
-            ("MACD de 1 minuto y VWAP a favor", m1*sign>0 and vw*sign>=.03),
-            ("Impulso actual sin agotamiento detectado", not exhausted),
-        ]
-        early_three = d3 != other or (reliable and strength>=.75 and mom*sign>.04 and vol>=.9)
-        rsi_vwap = (r1>=52 and vw>=.05) if up else (r1<=48 and vw<=-.05)
-        routes = [
-            ("IMPULSO ACTUAL", current),
-            ("TENDENCIA ALINEADA", [
-                ("Tendencia de 3 minutos a favor", d3 == side),
-                ("Fuerza de tendencia o RSI suficientes", adx >= 20 or (r3 >= 52 if up else r3 <= 48)),
-                ("VWAP y momentum actual respaldan la tendencia", (vw>-.15 if up else vw<.15) and mom*sign>=.012),
-                ("Sin agotamiento detectado", not exhausted),
-            ]),
-            ("TEMPRANA", [
-                ("MACD de 3 minutos a favor", m3*sign>0),
-                ("RSI de 1 minuto y VWAP a favor", rsi_vwap),
-                ("Momentum de 3 minutos a favor", mom*sign>.015),
-                ("Tendencia de 3 minutos compatible o superada por fuerza actual", early_three),
-                ("Sin agotamiento detectado", not exhausted),
-            ]),
-            ("TEMPRANA ACELERADA", [
-                ("MACD y momentum a favor", m3*sign>0 and mom*sign>.015),
-                ("Tendencia de 3 minutos compatible", d3 != other),
-                ("Impulso fuerte con volumen y ADX", reliable and strength>=.65 and adx>=20 and vol>=.8),
-                ("Sin agotamiento detectado", not exhausted),
-            ]),
-            ("GIRO TEMPRANO", [
-                ("MACD y momentum respaldan el giro", m3*sign>0 and mom*sign>.04),
-                ("RSI de 1 y 3 minutos respaldan el giro", (r1>=54 and r3>=50) if up else (r1<=46 and r3<=50)),
-                ("VWAP y distancia suficientes", vw*sign>=.08 and abs(cushion)>=.30),
-                ("Impulso y volumen suficientes", reliable and strength>=.70 and vol>=.9),
-                ("Sin agotamiento detectado", not exhausted),
-            ]),
-        ]
-        flow = sig.get("flow_context_internal") or {}
-        flow_ok = flow.get("direction")==side and flow.get("valid",False)
-        routes.append(("FLUJO + IMPULSO", [
-            ("Flujo agresor significativo a favor", flow_ok),
-            ("RSI, MACD y precio actuales a favor", (r1>=50 if up else r1<=50) and m1*sign>0 and live_ema*sign>0),
-            ("Momentum y VWAP a favor", mom*sign>=.012 and vw*sign>=-.04),
-            ("Tendencia de 3 minutos compatible o momentum reforzado", d3 != other or mom * sign >= .025),
-            ("Impulso fiable sin agotamiento", reliable and not exhausted),
-        ]))
-        target_ok = True
-        if sig.get("distance") is not None and seconds_left is not None:
-            remaining = float(np.clip(seconds_left,0,900))
-            weight = .12+.88*(1-remaining/900)**1.6
-            tolerance = 1.8-1.4*weight
-            if -sign*cushion>tolerance:
-                target_ok = (reliable and strength>=.75 and mom*sign>.04 and not exhausted
-                             and (all(ok for _,ok in current) or d3 == side))
-        # El UT cubre un solo indicador, incluso dentro de un requisito combinado.
-        technical_indicators = {
-            "Tendencia de 3 minutos a favor": [("structure", "tendencia 3m", d3 == side)],
-            "Fuerza de tendencia o RSI suficientes": [
-                ("adx_or_rsi", "ADX o RSI 3m", adx >= 20 or (r3 >= 52 if up else r3 <= 48)),
-            ],
-            "MACD de 3 minutos a favor": [("macd", "MACD 3m", m3 * sign > 0)],
-            "Momentum de 3 minutos a favor": [("momentum", "momentum 3m", mom * sign > .015)],
-            "EMA de 1 minuto y precio actual a favor": [
-                ("trend", "EMA 1m", sig.get("ema") == ("BULL" if up else "BEAR")),
-                ("price_ema", "precio respecto a EMA9", live_ema * sign > 0),
-            ],
-            "RSI y momentum actuales a favor": [
-                ("oscillator", "RSI 1m", r1 >= 53 if up else r1 <= 47),
-                ("momentum", "momentum 3m", mom * sign >= .025),
-            ],
-            "MACD de 1 minuto y VWAP a favor": [
-                ("macd", "MACD 1m", m1 * sign > 0),
-                ("vwap", "VWAP", vw * sign >= .03),
-            ],
-            "VWAP y momentum actual respaldan la tendencia": [
-                ("vwap", "VWAP", vw > -.15 if up else vw < .15),
-                ("momentum", "momentum 3m", mom * sign >= .012),
-            ],
-            "RSI de 1 minuto y VWAP a favor": [
-                ("oscillator", "RSI 1m", r1 >= 52 if up else r1 <= 48),
-                ("vwap", "VWAP", vw * sign >= .05),
-            ],
-        }
-        sides[side] = []
-        for name,checks in routes:
-            missing = [label for label, ok in checks if not ok]
-            ut_replaced = None
-            if sig.get("ut_direction") == side and len(missing) == 1:
-                unmet = [(key, indicator) for key, indicator, ok
-                         in technical_indicators.get(missing[0], ()) if not ok]
-                if len(unmet) == 1:
-                    ut_replaced, indicator = unmet[0]
-                    checks = [(f"UT cubre {indicator}", True) if label == missing[0]
-                              else (label, ok) for label, ok in checks]
-                    name += " + UT"
-            checks = checks+[("Fuera de la zona de ruido",noise_ok),
-                            ("Distancia al target y tiempo respaldan la dirección",target_ok)]
-            sides[side].append({"name":name,"checks":checks,"ut_replaced":ut_replaced,"met":sum(bool(ok) for _,ok in checks),
-                                "total":len(checks),"complete":all(bool(ok) for _,ok in checks)})
-    return {"valid":True,"sides":sides,"noise_ok":noise_ok}
-
-def _chart_ut_markers(candles, atr_period=10, sensitivity=1.0):
-    """UT Bot Alerts by QuantNomad, using regular candles and Wilder's ATR."""
-    ranges = []
-    markers = []
-    previous_close = None
-    atr = None
-    stop = None
-    for candle in candles.itertuples(index=False):
-        close = float(candle.close)
-        high = float(candle.high)
-        low = float(candle.low)
-        true_range = high - low
-        if previous_close is not None:
-            true_range = max(true_range, abs(high - previous_close), abs(low - previous_close))
-        prior_close, previous_close = previous_close, close
-
-        if atr is None:
-            ranges.append(true_range)
-            if len(ranges) < atr_period:
-                continue
-            atr = sum(ranges) / atr_period
-        else:
-            atr += (true_range - atr) / atr_period
-        gap = sensitivity * atr
-        prior_stop = stop
-        reference = 0.0 if prior_stop is None else prior_stop
-        if close > reference and prior_close is not None and prior_close > reference:
-            stop = max(reference, close - gap)
-        elif close < reference and prior_close is not None and prior_close < reference:
-            stop = min(reference, close + gap)
-        else:
-            stop = close - gap if close > reference else close + gap
-
-        if prior_stop is None:
-            continue
-        if prior_close <= prior_stop and close > stop:
-            markers.append({"time": int(candle.time.timestamp()), "direction": "UP"})
-        elif prior_close >= prior_stop and close < stop:
-            markers.append({"time": int(candle.time.timestamp()), "direction": "DOWN"})
-    return markers
-
-def _round_ut_direction(df, live_price, market):
-    market = market or {}
-    opened = pd.to_datetime(market.get("open_time"), utc=True, errors="coerce")
-    closed = pd.to_datetime(market.get("close_time"), utc=True, errors="coerce")
-    if not market.get("open_time") and not pd.isna(closed):
-        opened = closed - pd.Timedelta(minutes=15)
-    now = pd.Timestamp.now(tz="UTC")
-    if pd.isna(opened) or pd.isna(closed) or not opened <= now < closed:
-        return None
-    bucket = now.floor("min")
-    frame = (df.loc[df["time"] <= bucket, ["time", "close", "high", "low"]]
-             .sort_values("time").drop_duplicates("time").reset_index(drop=True))
-    if frame.empty:
-        return None
-    idx = frame.index[-1]
-    if live_price is not None and frame.at[idx, "time"] == bucket:
-        frame.at[idx, "close"] = live_price
-        frame.at[idx, "high"] = max(frame.at[idx, "high"], live_price)
-        frame.at[idx, "low"] = min(frame.at[idx, "low"], live_price)
-    markers = _chart_ut_markers(frame)
-    if not markers:
-        return None
-    marker = markers[-1]
-    if marker["time"] >= opened.timestamp():
-        return marker["direction"]
-    return None
-
-def _signal_engine_without_trace(df, target, seconds_left, live_price=None, whale=None,
-                                 ut_direction=None):
-    one=add_indicators(df); three=_resample_indicators(df,3); five=_resample_indicators(df,5)
-    l1,l3,l5=one.iloc[-1],three.iloc[-1],five.iloc[-1]
-    candle_price=float(l1["close"]); price=float(live_price) if live_price is not None else candle_price
-    def direction(row):
-        bull=(row["ema9"]>row["ema21"] and row["macd_hist"]>=0 and row["plus_di"]>=row["minus_di"])
-        bear=(row["ema9"]<row["ema21"] and row["macd_hist"]<=0 and row["minus_di"]>=row["plus_di"])
-        return "UP" if bull else "DOWN" if bear else "NEUTRAL"
-    d3,d5=direction(l3),direction(l5)
-    atr=float(l1["atr"]) if pd.notna(l1["atr"]) and l1["atr"]>0 else max(price*.0005,1)
-    distance=(price-target) if target is not None else None; distance_pct=(distance/target*100) if target else None
-    target_atr=(distance/atr) if distance is not None else 0.0
-    vwap=float(l1["vwap"]) if pd.notna(l1["vwap"]) else price; vwap_atr=(price-vwap)/atr
-    adx3 = float(l3["adx"]) if pd.notna(l3["adx"]) else 0.0
-    adx5=float(l5["adx"]) if pd.notna(l5["adx"]) else 0.0; rsi1=float(l1["rsi"]); rsi3=float(l3["rsi"]); rsi5=float(l5["rsi"])
-    rvol=float(l1["vol_ratio"]) if pd.notna(l1["vol_ratio"]) else 1.0
-    mom3=float(l1["mom3"]) if pd.notna(l1["mom3"]) else 0.0; mom5=float(l1["mom5"]) if pd.notna(l1["mom5"]) else 0.0; mom15=float(l1["mom15"]) if pd.notna(l1["mom15"]) else 0.0
-    impulse = _internal_impulse_context(one, price, atr, mom3, mom15, rvol)
-    # Evaluate all routes for both directions before choosing any candidate.
-    flow_side = (whale or {}).get("flow_direction") if isinstance(whale,dict) else None
-    flow_context = {"direction":flow_side, "valid":False}
-    if isinstance(whale,dict):
-        flow_context["valid"] = (flow_side in ("UP","DOWN") and
-            float(whale.get("buy30") or 0)+float(whale.get("sell30") or 0)>=500_000 and
-            float(whale.get("flow_strength") or 0)>=.20)
-    route_input = {"ut_direction":ut_direction,"rsi":rsi1,"rsi3":rsi3,"adx3":adx3,"vwap_atr":vwap_atr,
-        "macd1":float(l1["macd_hist"]),"macd3":float(l3["macd_hist"]),"vol_ratio":rvol,
-        "mom3":mom3,"target_atr":target_atr,"distance":distance,
-        "price_ema9_atr":(price-float(l1["ema9"]))/atr,
-        "ema":"BULL" if l1["ema9"]>l1["ema21"] else "BEAR",
-        "trend3":d3,"impulse_internal":impulse,"flow_context_internal":flow_context}
-    route_view = _entry_route_checks(route_input, seconds_left)
-    eligible = {side:[route for route in route_view["sides"].get(side,[]) if route["complete"]]
-                for side in ("UP","DOWN")}
-    choices = [side for side in ("UP","DOWN") if eligible[side]]
-    candidate = choices[0] if len(choices)==1 else None
-    selected = min(eligible[candidate], key=lambda route: bool(route.get("ut_replaced"))) if candidate else None
-    quality = selected["name"] if selected else "SIN CONFIRMACIÓN" if not choices else "EVIDENCIA CONTRADICTORIA"
-    flow_support = {"used":quality=="FLUJO + IMPULSO", "direction":flow_side if flow_context["valid"] else None,
-                    "reason":"FLUJO CORROBORADO" if quality=="FLUJO + IMPULSO" else "CONTEXTO"}
-    # Compatibility score: descriptive evidence for existing UI/closing reader; no longer gates entries at +/-4.
-    trend_evidence = 2.5 if d3 == "UP" else -2.5 if d3 == "DOWN" else 0
-    macd_evidence = .75 * np.sign(l3["macd_hist"])
-    di_spread = _plan_number(l3["plus_di"] - l3["minus_di"])
-    di_evidence = .75 * np.sign(di_spread or 0.0)
-    evidence = trend_evidence + macd_evidence + di_evidence + float(np.clip(target_atr, -2, 2))
-    # Closing support adapts continuously; it is NOT a calibrated win probability.
-    if seconds_left is not None and 0 < seconds_left <= 180 and distance is not None:
-        weight = .35 + .35 * (180 - seconds_left) / 180
-        evidence = (1-weight)*evidence + weight*float(np.clip(target_atr, -2, 2))*3
-    up_probability=float(np.clip(50+evidence*7,5,95)); down_probability=100-up_probability
-    momentum="ALCISTA" if d3=="UP" else "BAJISTA" if d3=="DOWN" else "NEUTRAL"
-    return {"price":price,"candle_price":candle_price,"rsi":rsi1,"rsi3":rsi3,"rsi5":rsi5,"mom3":mom3,"mom5":mom5,"mom15":mom15,"vol_ratio":rvol,"ema":"BULL" if l1["ema9"]>l1["ema21"] else "BEAR","technical_score":evidence,"target_score":target_atr,"final_score":evidence,"distance":distance,"distance_pct":distance_pct,"momentum":momentum,"up_probability":round(up_probability),"down_probability":round(down_probability),"candidate":candidate,"quality":quality,"trend3":d3,"trend5":d5,"adx":adx5,"adx3":adx3,"plus_di":float(l5["plus_di"]),"minus_di":float(l5["minus_di"]),"macd3":float(l3["macd_hist"]),"macd5":float(l5["macd_hist"]),"atr":atr,"vwap":vwap,"vwap_atr":vwap_atr,"target_atr":target_atr,"impulse_internal":impulse,"entry_route_internal":quality,"flow_support_internal":flow_support,"flow_context_internal":flow_context,"ut_direction":ut_direction,"ut_replaced":selected.get("ut_replaced") if selected else None,"macd1":float(l1["macd_hist"]),"price_ema9_atr":(price-float(l1["ema9"]))/atr}
-
-def _retention_assessment(state, signal):
-    """Use the same evidence families as entry/reversal decisions."""
-    side = state.get("active_direction")
-    if side not in ("UP", "DOWN"):
-        return 0, 0
-    families = _direction_evidence(signal)
-    return (sum(v == side for v in families.values()),
-            sum(v != side for v in families.values()))
-
-def _retention_supported(state, signal, seconds_left):
-    """Partial weakening is not sufficient to withdraw an existing signal."""
-    if seconds_left is None or seconds_left <= 0:
-        return False
-    support, _ = _retention_assessment(state, signal)
-    return support >= 2
-
-def _reset_withdrawal(state):
-    state.update(withdraw_direction=None, withdraw_source=None, withdraw_count=0,
-                 withdraw_since=None, withdraw_last_at=None, retention_warning=None)
-
-def _review_active_retention(state, signal, seconds_left, now):
-    """Report weakening without silently withdrawing a confirmed direction.
-
-    Direction changes are handled by the same confirmation path as entries.
-    """
-    side = state.get("active_direction")
-    if side not in ("UP", "DOWN"):
-        _reset_withdrawal(state)
-        return
-    support, contrary = _retention_assessment(state, signal)
-    _reset_withdrawal(state)
-    if contrary > support and contrary >= 2:
-        state["retention_warning"] = side + " PERDIENDO FUERZA • REEVALUANDO RESPALDO"
-
-def _direction_evidence(signal):
-    """Independent evidence families; price relative to target is NOT a trend vote."""
-    if not isinstance(signal, dict) or signal.get("data_valid") is False:
-        return {}
-    families = {}
-    ema = signal.get("ema")
-    if ema in ("BULL", "BEAR"):
-        families["trend"] = "UP" if ema == "BULL" else "DOWN"
-    trend = signal.get("trend3")
-    if trend in ("UP", "DOWN"):
-        families["structure"] = trend
-    rsi = _plan_number(signal.get("rsi"))
-    if rsi is not None and abs(rsi - 50) >= 3:
-        families["oscillator"] = "UP" if rsi > 50 else "DOWN"
-    momentum = _plan_number(signal.get("mom3"))
-    if momentum is not None and momentum != 0:
-        families["momentum"] = "UP" if momentum > 0 else "DOWN"
-    return families
-
-def _direction_consistent(candidate, signal, active=None):
-    """Single policy for entry and reversal, using nonduplicated families.
-
-    Reversal requires stronger consensus than first entry; a transient
-    oscillation cannot override a previously confirmed signal.
-    """
-    if candidate not in ("UP", "DOWN"):
-        return False
-    families = _direction_evidence(signal)
-    if (signal or {}).get("ut_direction") == candidate:
-        # When UT substitutes a directional family, count it once in its place.
-        replaced = signal.get("ut_replaced")
-        if replaced in ("trend", "structure", "oscillator", "momentum"):
-            families.pop(replaced, None)
-        families["ut"] = candidate
-    agree = sum(v == candidate for v in families.values())
-    oppose = len(families) - agree
-    if active in ("UP", "DOWN") and active != candidate:
-        return agree >= 3 and oppose == 0
-    return agree >= 3 and agree > oppose
-
-def _round_opening_crosscheck(state, candidate, signal, market, now):
-    """Validate the live price used for this round’s first signal."""
-    state["opening_conflict"] = None
-    if state.get("first_direction") in ("UP", "DOWN"):
-        return candidate
-
-    signal = signal or {}
-    market = market or {}
-    price = _plan_number(signal.get("price"))
-    distance = _plan_number(signal.get("distance"))
-    observed = _plan_number(signal.get("price_observed_at"))
-    source = signal.get("price_source")
-    end = pd.to_datetime(market.get("close_time"), utc=True, errors="coerce")
-    opened = pd.to_datetime(market.get("open_time"), utc=True, errors="coerce")
-    if not market.get("open_time") and not pd.isna(end):
-        opened = end - pd.Timedelta(minutes=15)
-
-    if (signal.get("data_valid") is False or source not in ("COINBASE", "KALSHI LIVE")
-            or price is None or price <= 0 or distance is None or observed is None or pd.isna(opened) or pd.isna(end)
-            or not opened.timestamp() <= observed < end.timestamp()
-            or not 0 <= now.timestamp() - observed <= SIGNAL_CONFIRM_MAX_GAP):
-        state["opening_conflict"] = "Esperando lecturas en vivo de esta ronda"
-        return None
-
-    if candidate not in ("UP", "DOWN"):
-        state["opening_conflict"] = "Esperando una dirección clara"
-        return None
-    return candidate
-
-def _confirmation_without_trace(state, candidate, market, seconds_left, now, signal=None):
-    """One confirmation path for foreground and background. Neutral readings
-    cancel pending candidates, never erase a confirmed active direction.
-    """
-    # A candidate is not a confirmation when the available directional
-    # evidence contradicts it. Keep the active signal while reassessing.
-    if candidate in ("UP", "DOWN") and not _direction_consistent(candidate, signal, state.get("active_direction")):
-        candidate = None
-    candidate = _round_opening_crosscheck(state, candidate, signal, market, now)
-
-    # Recalcular el cierre aquí: las consultas de red pueden agotar el contador.
-    closed = seconds_left is not None and seconds_left <= 0
-    close_time = (market or {}).get("close_time")
-    if close_time:
-        end = pd.to_datetime(close_time, utc=True, errors="coerce")
-        if pd.isna(end):
-            candidate = None
-        else:
-            actual_left = (end - pd.Timestamp(now)).total_seconds()
-            seconds_left = actual_left if seconds_left is None else min(seconds_left, actual_left)
-            closed = seconds_left <= 0
-    if closed:
-        _reset_withdrawal(state)
-        for key in ("pending_direction", "pending_since", "pending_last_at", "pending_price_source",
-                    "active_direction", "active_since"):
-            state[key] = None
-        state["pending_count"] = 0
-        return
-    # La primera señal requiere una lectura actual de la ronda y un reloj válido.
-    if state.get("first_direction") is None and seconds_left is None:
-        state["pending_direction"] = None
-        state["pending_count"] = 0
-        state["pending_since"] = None
-        state["pending_last_at"] = None
-        state["pending_price_source"] = None
-        state["opening_conflict"] = "Esperando el reloj de la ronda"
-        return
-    if signal is not None and signal.get("data_valid") is False:
-        _reset_withdrawal(state)
-        # Una interrupción no demuestra neutralidad ni permite confirmar.
-        state["pending_direction"] = None
-        state["pending_count"] = 0
-        state["pending_since"] = None
-        state["pending_last_at"] = None
-        if seconds_left is not None and seconds_left <= 0:
-            state["active_direction"] = None
-            state["active_since"] = None
-        return
-    source = signal.get("price_source") if signal else None
-    if source in ("KALSHI LIVE", "COINBASE", "COINBASE CANDLE"):
-        if state.get("pending_count", 0) and state.get("pending_price_source") != source:
-            # Tres lecturas deben pertenecer a una misma referencia de precio.
-            state["pending_direction"] = None
-            state["pending_count"] = 0
-            state["pending_since"] = None
-            state["pending_last_at"] = None
-        state["pending_price_source"] = source
-    if candidate not in ("UP", "DOWN"):
-        state["pending_direction"] = None
-        state["pending_count"] = 0
-        state["pending_since"] = None
-        state["pending_last_at"] = None
-        _review_active_retention(state, signal, seconds_left, now)
-        return
-
-    _review_active_retention(state, signal, seconds_left, now)
-    if candidate == state.get("active_direction"):
-        state["pending_direction"] = None
-        state["pending_count"] = 0
-        state["pending_since"] = None
-        state["pending_last_at"] = None
-        return
-
-    if state.get("first_direction") in ("UP", "DOWN"):
-        last = state.get("pending_last_at")
-        if isinstance(last, str):
-            try:
-                last = datetime.fromisoformat(last)
-            except ValueError:
-                last = None
-        since = state.get("pending_since")
-        if isinstance(since, str):
-            try:
-                since = datetime.fromisoformat(since)
-            except ValueError:
-                since = None
-
-        if (last is not None and ((now - last).total_seconds() > SIGNAL_CONFIRM_MAX_GAP
-                                  or (now - last).total_seconds() < 0)):
-            state["pending_direction"] = None
-            state["pending_count"] = 0
-            state["pending_since"] = None
-            state["pending_last_at"] = None
-            last = since = None
-        if state.get("pending_direction") != candidate:
-            state["pending_direction"] = candidate
-            state["pending_count"] = 1
-            state["pending_since"] = now.isoformat()
-            state["pending_last_at"] = now.isoformat()
-            return
-
-        if last is None or (now - last).total_seconds() >= SIGNAL_CONFIRM_INTERVAL:
-            state["pending_count"] = int(state.get("pending_count", 0)) + 1
-            state["pending_last_at"] = now.isoformat()
-
-        elapsed = (now - since).total_seconds() if since else 0
-        if (state["pending_count"] < SIGNAL_CONFIRM_READINGS
-                or elapsed < SIGNAL_CONFIRM_INTERVAL * (SIGNAL_CONFIRM_READINGS - 1)):
-            return
-    state["active_direction"] = candidate
-    state["active_since"] = now
-    if state.get("first_direction") is None:
-        state["first_direction"] = candidate
-        state["first_signal_time"] = now
-        state["first_signal_seconds"] = seconds_left
-        state["first_signal_price"] = (get_yes_ask(market) if candidate == "UP"
-                                       else get_no_ask(market))
-    state["pending_direction"] = None
-    state["pending_count"] = 0
-    state["pending_since"] = None
-    state["pending_last_at"] = None
-
-def _execution_signal(df, target, seconds_left, live_price, source, market=None, ut_live_price=None):
-    """Señal oficial de ejecución: cerebro BTC Signal v4.6.1 (rutas técnicas y UT Bot)."""
-    ut_direction = _round_ut_direction(df, ut_live_price, market)
-    sig = _signal_engine_without_trace(df, target, seconds_left, live_price, whale=None,
-                                       ut_direction=ut_direction)
-    sig.update(price_source=source, data_valid=True, engine_revision=SIGNAL_ENGINE_REVISION)
-    sig["price_observed_at"] = (getattr(_PRICE_OBSERVATIONS, "values", {}).get(source)
-                                if live_price is not None else None)
-    return sig
-
-
-engine=types.SimpleNamespace(**{n:globals()[n] for n in ['_confirmation_without_trace', '_entry_route_checks', '_execution_signal', '_fetch_btc_candle_source', '_fetch_current_btc_candles', '_indicator_frame', '_internal_impulse_context', '_plan_number', '_resample_indicators', '_reset_withdrawal', '_round_opening_crosscheck', '_signal_engine_without_trace', '_round_ut_direction', '_chart_ut_markers', '_direction_consistent', '_direction_evidence', '_valid_live_observation', '_validate_btc_candle_frame', 'add_indicators', 'extract_kalshi_btc_price', 'get_event_ticker_from_market', 'get_no_ask', 'get_seconds_remaining', 'get_target_from_market', 'get_yes_ask', 'new_round_state', 'numeric_kalshi_price']})
 import csv
 import hashlib
 import hmac
@@ -852,6 +157,7 @@ import secrets
 import sqlite3
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from decimal import Decimal
@@ -861,13 +167,46 @@ from zoneinfo import ZoneInfo
 
 ROOT = Path(__file__).resolve().parent
 API = 'https://external-api.kalshi.com/trade-api/v2'
-DEFAULTS = dict(contracts=1, max_entry_cents=5,
-                take_profit_pct=0, stop_loss_pct=0,
-                max_entries_round=1, daily_goal_dollars=0,
-                max_trade_dollars=2, starting_balance=300,
-                fee_cents_per_contract=0, close_on_reverse=False, risk_pct=100,
+DEFAULTS = dict(contracts=1, max_entry_cents=MAX_ENTRY_CENTS,
+                take_profit_pct=90, stop_loss_pct=10,
+                max_entries_round=1, daily_goal_dollars=50,
+                max_trade_dollars=DEFAULT_TRADE_DOLLARS, starting_balance=50,
+                fee_cents_per_contract=2, close_on_reverse=False, risk_pct=10,
                 martingale_enabled=False, martingale_levels=4, martingale_initial=0.50)
-MARTINGALE_SETTINGS = ('martingale_enabled', 'martingale_levels', 'martingale_initial')
+FIXED_SETTINGS = dict(max_entries_round=1, martingale_enabled=False, close_on_reverse=False)
+
+def round_close_timestamp(market):
+    return datetime.fromisoformat(market['close_time'].replace('Z', '+00:00')).timestamp()
+
+def majority_candidates(markets, readings, limit):
+    up, down = 0, 0
+    sides = {}
+    for market in markets:
+        ticker = market['ticker']
+        reading = readings.get(ticker)
+        if reading is None:
+            continue
+        price = reading['price']
+        target = get_target_from_market(market)
+        if price == target:
+            continue
+        direction = 'UP' if price > target else 'DOWN'
+        sides[ticker] = direction
+        up += direction == 'UP'
+        down += direction == 'DOWN'
+    # Missing readings and ties do not create a majority.
+    majority = 'UP' if up * 2 > len(markets) else 'DOWN' if down * 2 > len(markets) else None
+    candidates = []
+    if majority:
+        for market in markets:
+            side = sides.get(market['ticker'])
+            if side is None or side == majority:
+                continue
+            ask = get_yes_ask(market) if majority == 'UP' else get_no_ask(market)
+            if ask is not None and MIN_ENTRY_CENTS <= ask * 100 <= limit + 1e-9:
+                candidates.append((ask, market['ticker'], market))
+    return majority, [row[2] for row in sorted(candidates)], up, down
+
 
 def utcnow():
     return datetime.now(timezone.utc)
@@ -894,20 +233,21 @@ def dumps(value):
 def valid_settings(raw):
     if not isinstance(raw, dict) or set(raw) != set(DEFAULTS):
         raise ValueError('Envía todos los ajustes; hay campos desconocidos o ausentes.')
-    bounds = {'contracts':(1,1000), 'max_entry_cents':(1,5),
+    bounds = {'contracts':(1,1000), 'max_entry_cents':(MIN_ENTRY_CENTS,MAX_ENTRY_CENTS),
               'take_profit_pct':(0,100), 'stop_loss_pct':(0,100),
-              'max_entries_round':(1,100),
+              'max_entries_round':(1,1),
               'daily_goal_dollars':(0,100000),
-              'max_trade_dollars':(1,100000), 'starting_balance':(1,1000000),
+              'max_trade_dollars':(0.01,100000), 'starting_balance':(1,1000000),
               'fee_cents_per_contract':(0,20), 'risk_pct':(1,100),
               'martingale_levels':(1,12), 'martingale_initial':(0.01,100000)}
     out = {}
     for key, (low, high) in bounds.items():
         v = raw[key]
-        money_setting = key in ('max_trade_dollars', 'martingale_initial')
-        if isinstance(v, bool) or not isinstance(v, (int,float)) or not math.isfinite(v) or (not money_setting and int(v) != v) or not low <= v <= high:
-            raise ValueError(f'Valor inválido para {key}: {low}–{high}.')
-        out[key] = round(float(v), 2) if money_setting else int(v)
+        decimal_places = {'max_entry_cents': 1, 'max_trade_dollars': 2, 'martingale_initial': 2}.get(key, 0)
+        if (isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v)
+                or not low <= v <= high or round(v, decimal_places) != v):
+            raise ValueError(f'Valor inválido para {key}: {low}–{high}, máximo {decimal_places} decimales.')
+        out[key] = float(v) if decimal_places else int(v)
     for key in ('close_on_reverse', 'martingale_enabled'):
         if not isinstance(raw[key], bool):
             raise ValueError(f'El ajuste {key} debe ser sí o no.')
@@ -926,7 +266,7 @@ def round_price_chart(market, signal, previous):
     same_series = previous and previous['ticker'] == ticker and previous.get('source') == source
     points = dict(previous['points']) if same_series else {}
     if source == 'KALSHI LIVE':
-        points.update((t, p) for t, p in getattr(_PRICE_OBSERVATIONS, 'chart_points', ())
+        points.update((t, p) for t, p in signal.get('chart_points', ())
                       if start <= t < end)
     # Cada lectura válida deja su punto, sin depender de la serie propia de Kalshi:
     # al empezar una ronda esa serie puede tardar en traer datos y la gráfica
@@ -934,8 +274,6 @@ def round_price_chart(market, signal, previous):
     price = _plan_number(signal.get('price'))
     if price is not None and price > 0:
         observed = signal.get('price_observed_at')
-        if observed is None:
-            observed = getattr(_PRICE_OBSERVATIONS, 'values', {}).get(source)
         stamp_now = time.time()
         point_time = observed if (observed is not None and start <= observed < end
                                   and -5 <= stamp_now-observed <= 60) else stamp_now
@@ -946,9 +284,11 @@ def round_price_chart(market, signal, previous):
 
 class MarketData:
     def __init__(self):
-        self.candles = None
-        self.candle_at = 0
-        self.market = None
+        self.crypto_series = ()
+        self.series_at = 0
+        self.round_markets = {}
+        self.discovery_at = 0
+        self.discovered_close = None
         self.retry_at = 0
 
     def get(self, path, params=None):
@@ -968,70 +308,114 @@ class MarketData:
     def market_details(self, ticker):
         return self.get('/markets/'+quote(ticker,safe=''))['market']
 
-    def current(self, observed_markets=None):
-        now = utcnow()
-        def eligible(m):
-            try:
-                end = datetime.fromisoformat(m['close_time'].replace('Z','+00:00'))
-                start = datetime.fromisoformat(m['open_time'].replace('Z','+00:00'))
-                return (str(m['ticker']).startswith('KXBTC15M-') and
-                        m.get('status') in ('active','open') and start <= now < end and
-                        0 < (end-now).total_seconds() <= 900)
-            except (KeyError,ValueError,TypeError):
-                return False
-        if self.market and eligible(self.market):
-            # Sin cuenta (solo señales) no hacen falta cotizaciones al segundo: se
-            # reutiliza la ronda ya verificada y, si Kalshi limita o falla, la lectura
-            # no se detiene. Con cuenta real siempre se exige la cotización fresca.
-            solo_senales = not isinstance(self, AccountMarketData)
-            if solo_senales and time.monotonic()-getattr(self,'market_at',0) < 10:
-                return self.market
-            try:
-                ticker = self.market['ticker']
-                m = (observed_markets or {}).get(ticker)
-                if m is None:
-                    m = self.market_details(ticker)
-            except Exception:
-                if solo_senales:
-                    return self.market
-                raise
-        else:
-            data = self.get('/markets', {'series_ticker':'KXBTC15M','limit':100,
-                       'min_close_ts':int(now.timestamp()),'max_close_ts':int(now.timestamp())+901})
-            options = sorted([x for x in data.get('markets',[]) if eligible(x)], key=lambda x:x['close_time'])
-            if not options:
-                raise ValueError('No hay ronda BTC 15 min abierta y verificable.')
-            m = self.market_details(options[0]['ticker'])
-        if not eligible(m) or engine.get_target_from_market(m) is None:
-            self.market = None
-            raise ValueError('Ronda sin horario o target verificable; esperando.')
-        self.market = m
-        self.market_at = time.monotonic()
-        return m
-
-    def signal(self, market):
-        source = 'KALSHI LIVE'
+    @staticmethod
+    def is_crypto_round(market, close):
         try:
-            event = engine.get_event_ticker_from_market(market)
-            live = self.get('/live_data/events/'+quote(event,safe=''), {'range':'15min'})
-            price = engine.extract_kalshi_btc_price(live)
-            if price is None:
-                raise ValueError('Sin precio fechado.')
-        except Exception:
-            source = 'COINBASE'
+            return (
+                market.get('market_type') == 'binary'
+                and market.get('strike_type') in ('greater', 'greater_or_equal')
+                and market.get('status') in ('active', 'open')
+                and round_close_timestamp(market) == close
+                and datetime.fromisoformat(market['open_time'].replace('Z', '+00:00')).timestamp()
+                == close - ROUND_SECONDS
+                and get_target_from_market(market) is not None
+            )
+        except (KeyError, TypeError, ValueError, AttributeError):
+            return False
+
+    def _discover_series(self):
+        if not self.crypto_series or time.monotonic() - self.series_at >= 900:
+            result = MarketData.get(self, '/series', {'category': 'Crypto'})
+            series = {
+                item['ticker'] for item in result['series']
+                if item.get('frequency') == 'fifteen_min'
+                and item['ticker'].startswith('KX') and item['ticker'].endswith('15M')
+                and item['ticker'] not in ('KXCRYPTOCOMP15M', 'KXCRYPTOLEAD15M')
+            }
+            if not series:
+                raise ValueError('Kalshi no devolvió series de criptomonedas de 15 minutos.')
+            self.crypto_series = tuple(sorted(series))
+            self.series_at = time.monotonic()
+
+    def _round_options(self, series, close):
+        data = MarketData.get(self, '/markets', {
+            'series_ticker': series, 'status': 'open', 'limit': 100,
+            'min_close_ts': close - 1, 'max_close_ts': close + 1,
+        })
+        return [m for m in data.get('markets', [])
+                if m['ticker'].startswith(series + '-') and self.is_crypto_round(m, close)]
+
+    def _index(self, market, close):
+        event = get_event_ticker_from_market(market)
+        live = MarketData.get(self, '/live_data/events/' + quote(event, safe=''), {'range': '15min'})
+        points = [(t, p) for t, p in live_index_points(live, event) if close - ROUND_SECONDS <= t < close]
+        if not points:
+            return None
+        stamp, price = points[-1]
+        _valid_live_observation(price, pd.to_datetime(stamp, unit='s', utc=True), 'KALSHI LIVE')
+        return {'price': price, 'price_observed_at': stamp, 'price_source': 'KALSHI LIVE',
+                'chart_points': points if market['ticker'].startswith('KXBTC15M-') else []}
+
+    def crypto_round(self):
+        close = (int(time.time()) // ROUND_SECONDS + 1) * ROUND_SECONDS
+        self._discover_series()
+        with ThreadPoolExecutor(max_workers=12) as pool:
+            new_round = close != self.discovered_close
+            if new_round or time.monotonic() - self.discovery_at >= 30:
+                if new_round:
+                    self.round_markets = {}
+                    self.discovered_close = close
+                checks = {pool.submit(self._round_options, series, close): series for series in self.crypto_series
+                          if series not in self.round_markets}
+                for future, series in checks.items():
+                    try:
+                        options = future.result()
+                        if len(options) == 1:
+                            self.round_markets[series] = options[0]
+                    except (OSError, ValueError, KeyError):
+                        continue
+                self.discovery_at = time.monotonic()
+                markets = list(self.round_markets.values())
+            else:
+                if not self.round_markets:
+                    raise ValueError('Buscando la ronda de criptomonedas abierta en Kalshi.')
+                tickers = ','.join(m['ticker'] for m in self.round_markets.values())
+                response = MarketData.get(self, '/markets', {'tickers': tickers, 'limit': 100})
+                markets = [m for m in response.get('markets', []) if self.is_crypto_round(m, close)]
+            futures = {m['ticker']: pool.submit(self._index, m, close) for m in markets}
+            readings = {}
+            for ticker, future in futures.items():
+                try:
+                    reading = future.result()
+                    if reading is not None:
+                        readings[ticker] = reading
+                except (OSError, ValueError, KeyError, TypeError):
+                    continue
+        # When some series are known but their refreshed quotes are missing, count
+        # them as unavailable votes instead of shrinking the majority denominator.
+        returned = {m['ticker'] for m in markets}
+        for m in self.round_markets.values():
+            if m['ticker'] not in returned:
+                markets.append({**m, 'yes_ask_dollars': None, 'yes_ask': None,
+                                'no_ask_dollars': None, 'no_ask': None, 'yes_bid_dollars': None, 'yes_bid': None})
+        if time.time() >= close or not markets:
+            raise ValueError('Esperando la próxima lectura de la ronda de 15 minutos.')
+        cutoff = time.time() - LIVE_PRICE_MAX_AGE
+        readings = {ticker: r for ticker, r in readings.items() if r['price_observed_at'] >= cutoff}
+        return close, markets, readings
+
+    def bitcoin_chart_reading(self, market, readings):
+        reading = readings.get(market['ticker'])
+        if reading is not None:
+            return reading
+        try:
             tick = requests.get('https://api.exchange.coinbase.com/products/BTC-USD/ticker',
-                                params={'_':int(time.time())}, timeout=6).json()
-            price = engine._valid_live_observation(tick.get('price'),tick.get('time'),'COINBASE')
-        if self.candles is None or time.monotonic()-self.candle_at >= 5:
-            self.candles = engine._fetch_current_btc_candles()
-            self.candle_at = time.monotonic()
-        age = (utcnow()-self.candles.iloc[-1]['time'].to_pydatetime()).total_seconds()
-        if not -5 <= age <= 120:
-            raise ValueError('Velas atrasadas: esperando actualización.')
-        remaining = engine.get_seconds_remaining(market)
-        sig = engine._execution_signal(self.candles,engine.get_target_from_market(market),remaining,price,source,
-                                        market=market,ut_live_price=price if source=='COINBASE' else None)
-        return sig
+                                params={'_': int(time.time())}, timeout=4).json()
+            price = _valid_live_observation(tick['price'], tick['time'], 'COINBASE')
+            return {'price': price, 'price_source': 'COINBASE',
+                    'price_observed_at': pd.to_datetime(tick['time'], utc=True).timestamp()}
+        except (OSError, ValueError, KeyError, TypeError):
+            return {}
 
     def book(self, ticker, depth=0):
         data = self.get('/markets/'+quote(ticker,safe='')+'/orderbook',{'depth':depth})
@@ -1049,8 +433,8 @@ class MarketData:
 
     @staticmethod
     def format_book(ticker, yes, no, observed_at):
-        return {'UP':{'bids':yes,'asks':sorted([(100-p,q) for p,q in no])},
-                'DOWN':{'bids':no,'asks':sorted([(100-p,q) for p,q in yes])},
+        return {'UP':{'bids':yes,'asks':sorted([(round(100-p, 4),q) for p,q in no])},
+                'DOWN':{'bids':no,'asks':sorted([(round(100-p, 4),q) for p,q in yes])},
                 'at':observed_at, 'ticker':ticker}
 
     @staticmethod
@@ -1080,37 +464,20 @@ def fill_book(levels, quantity, limit=None):
             return total/quantity
     return None
 
-def size_for_budget(levels, dollars, fee_cents, limit):
-    """Calcula contratos disponibles dentro del límite y presupuesto.
-    Devuelve la cantidad parcial realmente disponible; nunca exige agotar el presupuesto.
-    fee_cents se conserva para compatibilidad con el modo de simulación.
-    """
-    remaining = Decimal(str(dollars)) * 100
-    fee = Decimal(str(fee_cents))
-    quantity = 0
-    value = Decimal('0')
-    for raw_price, raw_size in sorted(levels):
-        price = Decimal(str(raw_price))
-        if price > Decimal(str(limit)):
-            continue
-        unit = price + fee
-        if unit <= 0:
-            continue
-        available = int(Decimal(str(raw_size)))
-        if available <= 0:
-            continue
-        affordable = int(remaining // unit)
-        if affordable <= 0:
-            break
-        take = min(available, affordable)
-        quantity += take
-        value += price * take
-        remaining -= unit * take
-        if take < available:
-            break
-    if quantity <= 0:
+def affordable_entry(asks, dollars, ceiling):
+    if not asks or not MIN_ENTRY_CENTS <= asks[0][0] <= ceiling:
         return None
-    return quantity, float(value / quantity)
+    budget_cents = Decimal(str(dollars)) * 100
+    available = Decimal('0')
+    best = None
+    for price, depth in asks:
+        if price > ceiling:
+            break
+        available += Decimal(str(depth))
+        quantity = min(int(available), int(budget_cents // Decimal(str(price))))
+        if quantity and (best is None or quantity > best[0]):
+            best = quantity, price
+    return best
 
 class Bot:
     def __init__(self, db_path=None, feed=None):
@@ -1138,6 +505,11 @@ class Bot:
             self.db.execute('ALTER TABLE trades ADD COLUMN tp_triggered INTEGER NOT NULL DEFAULT 0')
         saved=self.kv('settings') or {}
         self.settings={key:saved.get(key,value) for key,value in DEFAULTS.items()}
+        self.settings.update(FIXED_SETTINGS)
+        self.settings['max_entry_cents'] = min(MAX_ENTRY_CENTS, self.settings['max_entry_cents'])
+        if not self.kv('crypto_entry_settings_initialized'):
+            self.settings['max_trade_dollars'] = DEFAULT_TRADE_DOLLARS
+            self.put('crypto_entry_settings_initialized', True)
         self.put('settings',self.settings)
         self.db.commit()
         self.running = False
@@ -1164,13 +536,7 @@ class Bot:
             merged = dict(self.settings)
             merged.update(raw)
             settings = valid_settings(merged)
-            reset_progression = isinstance(self,ConnectedBot) and any(
-                settings[key] != self.settings[key] for key in (*MARTINGALE_SETTINGS, 'starting_balance')
-            )
-            if reset_progression and (self.running or self.positions()):
-                raise ValueError('Pausa las entradas y espera a no tener posiciones antes de cambiar la martingala.')
-            if reset_progression:
-                self.reset_martingale()
+            settings.update(FIXED_SETTINGS)
             account_message=''
             if settings['starting_balance'] != self.settings['starting_balance']:
                 if self.running or self.positions():
@@ -1275,64 +641,39 @@ class Bot:
         if reason:
             self._close(p,price,reason)
 
-    def enter(self,market,book,side,remaining,signal=None):
-        if not isinstance(self,ConnectedBot):
-            return 'Lectura activa · conecta una cuenta solo para operar en real.'
-        s=self.settings
-        if not self.running or self.close_requested or self.positions() or side not in ('UP','DOWN'):
-            return 'Entradas pausadas o posición en gestión.'
-        if not signal or signal.get('data_valid') is not True:
-            return 'Esperando datos válidos del mercado.'
-        # La dirección de compra es la señal confirmada vigente de la ronda.
-        routes = None
-        if book['ticker']!=market['ticker'] or time.monotonic()-book['at']>5:
-            return 'Libro atrasado; esperando datos actuales.'
-        actual=engine.get_seconds_remaining(market)
-        if actual is None or actual<=0:return 'Fuera de ventana de entrada.'
-        total=self.totals()
-        if s['daily_goal_dollars'] and total['accumulated']>=s['daily_goal_dollars']:
-            return 'Meta de ganancia acumulada alcanzada.'
-        count=self.db.execute('SELECT COUNT(*) FROM trades WHERE ticker=?',(market['ticker'],)).fetchone()[0]
-        if count>=s['max_entries_round']:return 'Máximo de entradas de esta ronda alcanzado.'
-        progression = self.martingale_plan()
-        allocation = progression['budget'] if progression['enabled'] else total['cash']*s['risk_pct']/100
-        budget = min(s['max_trade_dollars'], max(0.0,total['cash']), allocation)
-        if budget<=0:return 'Saldo disponible agotado.'
-        # En cuenta REAL, el presupuesto dimensiona contratos por el ASK real.
-        # Kalshi calcula/cobra sus propias comisiones; no aplicamos la tarifa
-        # configurable del simulador para bloquear la entrada.
-        entry_fee_rate = 0 if isinstance(self, ConnectedBot) else s['fee_cents_per_contract']
-        sized=size_for_budget(book[side]['asks'],budget,entry_fee_rate,s['max_entry_cents'])
-        if sized is None:return 'No hay contratos ASK disponibles dentro de tu límite de precio.'
-        quantity,price=sized
-        fee=quantity*entry_fee_rate/100
-        cost=price*quantity/100+fee
-        if cost>budget+1e-8 or cost>total['cash']+1e-8:return 'La compra supera el importe o el saldo disponible.'
-        return self._execute_entry(market,book,side,quantity,price,fee,cost,signal,routes)
+    def round_already_traded(self, close):
+        start = datetime.fromtimestamp(close - ROUND_SECONDS, timezone.utc).isoformat()
+        end = datetime.fromtimestamp(close, timezone.utc).isoformat()
+        return self.db.execute(
+            '''SELECT 1 FROM trades
+               WHERE (opened >= ? AND opened < ?)
+                  OR (json_valid(entry_evidence) AND json_extract(entry_evidence, '$.round_close') = ?)
+               LIMIT 1''', (start, end, close)
+        ).fetchone() is not None
 
-    def _execute_entry(self, *args, **kwargs):
-        raise ValueError("Conecta la cuenta REAL de Kalshi antes de operar.")
+    def enter(self, market, side, close, readings):
+        return 'Lectura activa · conecta una cuenta solo para operar en real.'
 
     def _signal_stats_init(self):
-        self.db.execute("""CREATE TABLE IF NOT EXISTS signal_results (
+        self.db.execute("""CREATE TABLE IF NOT EXISTS crypto_candidate_results (
             ticker TEXT PRIMARY KEY, direction TEXT NOT NULL, close_at REAL NOT NULL,
             result TEXT, checked_at REAL NOT NULL DEFAULT 0)""")
 
-    def _resolve_signal_results(self):
+    def _resolve_crypto_candidate_results(self):
         # Poll only expired rounds, without affecting the trading path on API errors.
         now=time.time()
         with self.lock:
             self._signal_stats_init()
-            row=self.db.execute("SELECT ticker FROM signal_results WHERE result IS NULL AND close_at<=? AND checked_at<=? ORDER BY checked_at,close_at LIMIT 1",(now,now-60)).fetchone()
+            row=self.db.execute("SELECT ticker FROM crypto_candidate_results WHERE result IS NULL AND close_at<=? AND checked_at<=? ORDER BY checked_at,close_at LIMIT 1",(now,now-60)).fetchone()
             if not row: return
             ticker=row[0]
-            self.db.execute('UPDATE signal_results SET checked_at=? WHERE ticker=?',(now,ticker))
+            self.db.execute('UPDATE crypto_candidate_results SET checked_at=? WHERE ticker=?',(now,ticker))
             self.db.commit()
         try:
             m=self.feed.market_details(ticker)
             if m.get('ticker')==ticker and m.get('status')=='finalized' and m.get('result') in ('yes','no') and not m.get('is_provisional',False):
                 with self.lock:
-                    self.db.execute('UPDATE signal_results SET result=? WHERE ticker=? AND result IS NULL',(m['result'],ticker))
+                    self.db.execute('UPDATE crypto_candidate_results SET result=? WHERE ticker=? AND result IS NULL',(m['result'],ticker))
                     self.db.commit()
         except Exception:
             pass  # Pending until the next successful official query.
@@ -1342,7 +683,7 @@ class Bot:
         wins,losses,pending=self.db.execute("""SELECT
             COALESCE(SUM(CASE WHEN (direction='UP' AND result='yes') OR (direction='DOWN' AND result='no') THEN 1 ELSE 0 END),0),
             COALESCE(SUM(CASE WHEN (direction='UP' AND result='no') OR (direction='DOWN' AND result='yes') THEN 1 ELSE 0 END),0),
-            COALESCE(SUM(CASE WHEN result IS NULL THEN 1 ELSE 0 END),0) FROM signal_results""").fetchone()
+            COALESCE(SUM(CASE WHEN result IS NULL THEN 1 ELSE 0 END),0) FROM crypto_candidate_results""").fetchone()
         return dict(wins=wins,losses=losses,pending=pending)
 
     def step(self):
@@ -1362,7 +703,7 @@ class Bot:
                     with self.lock:
                         self._close(p,100 if won else 0,'LIQUIDACIÓN OFICIAL',True)
                     continue
-                rem = engine.get_seconds_remaining(m)
+                rem = get_seconds_remaining(m)
                 if m.get('status') in ('active','open') and rem is not None and rem > 0:
                     b = observed_books.get(ticker)
                     if b is None or time.monotonic() - b['at'] > 5:
@@ -1370,7 +711,7 @@ class Bot:
                         observed_books[ticker] = b
                     with self.lock:
                         self._arm_take_profit(p,m,b)
-                        self.manage(p,b,None,engine.get_seconds_remaining(m))
+                        self.manage(p,b,None,get_seconds_remaining(m))
             except KalshiAPIError as exc:
                 if exc.code != 429:
                     with self.lock:
@@ -1378,76 +719,68 @@ class Bot:
             except Exception as exc:
                 with self.lock:
                     self.event('ERROR DE SALIDA', f"#{p['id']} {p['side']} · {type(exc).__name__}: {exc}")
-        market = self.feed.current(observed_markets)
-        sig = self.feed.signal(market)
-        signal_at = time.monotonic()
-        book = None
-        book_message = None
-        if isinstance(self, ConnectedBot):
-            try:
-                book = observed_books.get(market['ticker'])
-                if book is None or time.monotonic() - book['at'] > 5:
-                    book = self.feed.book(market['ticker'])
-            except KalshiAPIError as exc:
-                if exc.code != 429:
-                    raise
-                book_message = f'Libro de órdenes en espera. {exc}'
-        remaining=engine.get_seconds_remaining(market)
-        if remaining is None or remaining<=0 or (book is not None and time.monotonic()-signal_at>5):
-            raise ValueError('Lectura vencida durante la consulta; esperando ronda actual.')
+        close, markets, readings = self.feed.crypto_round()
+        bitcoin = next((m for m in markets if m['ticker'].startswith('KXBTC15M-')), None)
         with self.lock:
-            row=self.db.execute('SELECT state FROM rounds WHERE ticker=?',(market['ticker'],)).fetchone()
-            state=json.loads(row[0]) if row else engine.new_round_state(market['ticker'],remaining)
-            if state.get('engine_revision') != SIGNAL_ENGINE_REVISION:
-                # Old strategy confirmations cannot authorize a new-strategy
-                # purchase. Trade counts, open positions and their exits stay intact.
-                state = engine.new_round_state(market['ticker'], remaining)
-                state['engine_revision'] = SIGNAL_ENGINE_REVISION
-            engine._confirmation_without_trace(state,sig.get('candidate'),market,remaining,utcnow(),sig)
-            self.db.execute('INSERT OR REPLACE INTO rounds VALUES (?,?)',(market['ticker'],dumps(state)))
-            self._signal_stats_init()
-            if state.get('first_direction') in ('UP','DOWN'):
-                close_at=pd.to_datetime(market.get('close_time'),utc=True,errors='coerce')
-                if not pd.isna(close_at):
-                    self.db.execute('INSERT OR IGNORE INTO signal_results(ticker,direction,close_at) VALUES (?,?,?)',
-                                    (market['ticker'],state['first_direction'],close_at.timestamp()))
-            self.db.commit()
-            active=state.get('active_direction')
-            had_position=bool(self.positions())
-            for p in self.positions():
-                if book is not None and p['ticker']==market['ticker']:
-                    self._arm_take_profit(p,market,book)
-                    self.manage(p,book,active,remaining)
-            if book_message:
-                message=book_message
-            elif had_position:
-                message='Gestión de posición abierta.'
-            elif time.monotonic()<getattr(self,'_enter_block_until',0):
-                message=getattr(self,'_enter_block_msg','Entrada en pausa breve tras un error.')
-            elif active not in ('UP', 'DOWN'):
-                message=state.get('opening_conflict') or 'Esperando señal vigente confirmada de la ronda.'
-            else:
-                try:
-                    message=self.enter(market,book,active,remaining,signal=sig)
-                except Exception as exc:
-                    # Un fallo al comprar no debe congelar los datos del mercado.
-                    message=str(exc) if isinstance(exc, KalshiAPIError) else f'{type(exc).__name__}: {exc}'
-                    if not isinstance(exc, KalshiAPIError) or exc.code != 429:
-                        self._enter_block_until=time.monotonic()+20
-                        self._enter_block_msg=message
-                        self.event('ERROR DE ENTRADA',message[:400])
+            limit = self.settings['max_entry_cents']
+            active, candidates, up, down = majority_candidates(markets, readings, limit)
+            positions = self.positions()
+            by_ticker = {m['ticker']: m for m in markets}
+            market = (by_ticker.get(positions[0]['ticker']) if positions else None)
+            if positions and market is None:
+                market = observed_markets.get(positions[0]['ticker'])
+            market = market or (candidates[0] if candidates else None) or bitcoin or markets[0]
+            message = 'Sin contrato rezagado disponible dentro del rango.'
+            if not active:
+                message = 'Esperando mayoría en las monedas de esta ronda.'
+            if positions:
+                message = 'Gestión de posición abierta.'
+            if not positions and candidates:
+                if self.round_already_traded(close):
+                    message = 'La compra de esta ronda ya se ejecutó.'
+                elif time.monotonic() < getattr(self, '_enter_block_until', 0):
+                    message = self._enter_block_msg
+                else:
+                    try:
+                        if self.running and isinstance(self, ConnectedBot):
+                            for candidate in candidates:
+                                market = candidate
+                                message = self.enter(candidate, active, close, readings)
+                                if message is not None:
+                                    break
+                            if message is None:
+                                message = 'El libro ya no ofrece contratos dentro del rango.'
+                        elif not isinstance(self, ConnectedBot):
+                            message = self.enter(market, active, close, readings)
+                        else:
+                            message = 'Entrada encontrada · compras pausadas.'
+                    except Exception as exc:
+                        message = str(exc) if isinstance(exc, KalshiAPIError) else f'{type(exc).__name__}: {exc}'
+                        if not isinstance(exc, KalshiAPIError) or exc.code != 429:
+                            self._enter_block_until = time.monotonic() + 5
+                            self._enter_block_msg = message
+                            self.event('ERROR DE ENTRADA', message[:400])
             if not self.positions() and self.close_requested:
-                self.close_requested=False
-            if not isinstance(self,ConnectedBot):
-                message=('Señal '+active+' confirmada.') if active in ('UP','DOWN') else message
-            self.snapshot={'status':'ACTIVO' if self.running else 'PAUSADO','message':message,
-                           'mode':'REAL','signal':active,'candidate':sig.get('candidate'),
-                           'first_signal':state.get('first_direction'),'market':market,'seconds_left':remaining,
-                           'price':sig['price'],'source':sig['price_source'],'quality':sig['quality'],
-                           'rsi':sig['rsi'],'ema':sig['ema'],'metrics':clean_json(sig),'updated':stamp(),
-                           'book':book,'target':engine.get_target_from_market(market),
-                           'price_chart':round_price_chart(market,sig,self.snapshot.get('price_chart')),
-                           'retention':state.get('retention_warning')}
+                self.close_requested = False
+        chart = self.feed.bitcoin_chart_reading(bitcoin, readings) if bitcoin else {}
+        chart_target = get_target_from_market(bitcoin)
+        display_book = observed_books.get(market['ticker'])
+        with self.lock:
+            if candidates:
+                self._signal_stats_init()
+                self.db.execute(
+                    'INSERT OR IGNORE INTO crypto_candidate_results(ticker,direction,close_at) VALUES (?,?,?)',
+                    (candidates[0]['ticker'], active, close),
+                )
+                self.db.commit()
+            self.snapshot = {
+                'status': 'ACTIVO' if self.running else 'PAUSADO', 'message': message, 'mode': 'REAL',
+                'signal': active if candidates else None, 'first_signal': active if candidates else None, 'market': market,
+                'seconds_left': get_seconds_remaining(market), 'price': chart.get('price'),
+                'source': chart.get('price_source'), 'quality': f'{up} arriba · {down} abajo · {len(markets)} mercados',
+                'updated': stamp(), 'book': display_book, 'target': chart_target,
+                'price_chart': round_price_chart(bitcoin, chart, self.snapshot.get('price_chart')) if bitcoin else None,
+            }
 
     def loop(self):
         while not self.stop_event.is_set():
@@ -1458,7 +791,7 @@ class Bot:
                     message = str(e) if isinstance(e, KalshiAPIError) else f'{type(e).__name__}: {e}'
                     self.snapshot.update(status='SIN DATOS',message=message,signal=None,book=None)
             try:
-                self._resolve_signal_results()
+                self._resolve_crypto_candidate_results()
             except Exception:
                 pass
             self.stop_event.wait(2)
@@ -1484,89 +817,6 @@ class Bot:
             result['account_note']='Capital inicial configurable con entradas pausadas y sin posición. Operaciones anteriores conservadas en el historial.'
             result['rounds']=[{'ticker':r['ticker'],**json.loads(r['state'])} for r in self.db.execute('SELECT * FROM rounds ORDER BY rowid DESC LIMIT 50')]
             return clean_json(result)
-
-
-class ReversalBot(Bot):
-    def positions(self):
-        return [dict(r) for r in self.db.execute('SELECT * FROM trades WHERE closed IS NULL')]
-
-    def save_settings(self,raw):
-        allowed={k:v for k,v in raw.items() if k in ('max_entry_cents','starting_balance')}
-        super().save_settings(allowed)
-
-    def command(self,name):
-        if name=='close': name='pause'
-        super().command(name)
-
-    def _signal_stats(self):
-        rows=self.db.execute('SELECT pnl,closed FROM trades').fetchall()
-        return dict(wins=sum(r['closed'] is not None and r['pnl']>0 for r in rows),
-                    losses=sum(r['closed'] is not None and r['pnl']<=0 for r in rows),
-                    pending=sum(r['closed'] is None for r in rows))
-
-    def _resolve_signal_results(self):
-        pass
-
-    def step(self):
-        from decimal import ROUND_CEILING
-        now=time.time()
-        with self.lock:
-            pending=self.positions()
-        for p in pending:
-            try:
-                m=self.feed.market_details(p['ticker'])
-                if m.get('ticker')!=p['ticker'] or m.get('status')!='finalized' or m.get('result') not in ('yes','no') or m.get('is_provisional',False): continue
-                win=(p['side']=='UP')==(m['result']=='yes')
-                payout=100 if win else 0
-                pnl=(payout-p['entry'])*p['quantity']/100-p['entry_fee']
-                with self.lock:
-                    self.db.execute('UPDATE trades SET exit=?,exit_fee=0,closed=?,reason=?,pnl=? WHERE id=? AND closed IS NULL',(payout,stamp(),'WIN' if win else 'LOSS',pnl,p['id']))
-                    self.event('LIQUIDACIÓN OFICIAL',f"{p['ticker']} · {'WIN' if win else 'LOSS'} · ${pnl:.2f}")
-            except Exception:
-                continue
-        market=self.feed.current()
-        book=self.feed.book(market['ticker'])
-        remaining=engine.get_seconds_remaining(market)
-        if not remaining or remaining<=0 or time.monotonic()-book['at']>5: return
-        with self.lock:
-            ticker=market['ticker']
-            row=self.db.execute('SELECT side FROM trades WHERE ticker=?',(ticker,)).fetchone()
-            active=row['side'] if row else None
-            message='Esperando oferta dentro del límite.' if self.running else 'Entradas pausadas.'
-            if row: message='Entrada registrada · esperando liquidación oficial.'
-            elif self.running and self.totals()['cash']>=2:
-                budget=Decimal('2'); options=[]
-                for side in ('UP','DOWN'):
-                    cost=Decimal(0); fee=Decimal(0); qty=0
-                    for price,size in sorted(book[side]['asks']):
-                        p=Decimal(str(price))/100
-                        if p<=0 or p>Decimal(str(self.settings['max_entry_cents']))/100: continue
-                        for n in range(min(int(size),int(budget/p)),0,-1):
-                            f=(Decimal('0.07')*n*p*(1-p)*100).to_integral_value(rounding=ROUND_CEILING)/100
-                            if cost+fee+n*p+f<=budget:
-                                cost+=n*p;fee+=f;qty+=n;break
-                    if qty: options.append((cost/qty,side,qty,cost,fee))
-                if options and engine.get_seconds_remaining(market)>0 and time.monotonic()-book['at']<=5:
-                    avg,active,qty,cost,fee=min(options)
-                    self.db.execute('INSERT INTO trades(ticker,side,quantity,entry,entry_fee,opened,tp,sl,exit_seconds,reverse,tp_pct,sl_pct) VALUES(?,?,?,?,?,?,0,0,0,0,0,0)',(ticker,active,qty,float(avg*100),float(fee),stamp()))
-                    self.event('ENTRADA DE PRUEBA',f'{active} · {qty} contratos · ${cost+fee:.2f}')
-                    message='Entrada registrada · esperando liquidación oficial.'
-            previous_chart=self.snapshot.get('price_chart')
-            if previous_chart and previous_chart.get('ticker')!=ticker:
-                previous_chart=None
-            previous_price=previous_chart['points'][-1][1] if previous_chart and previous_chart.get('points') else None
-            self.snapshot=dict(status='ACTIVO' if self.running else 'PAUSADO',message=message,mode='PRUEBA',signal=active,first_signal=active,market=market,seconds_left=remaining,price=previous_price,source=previous_chart.get('source') if previous_chart else None,quality=message,updated=stamp(),book=book,target=engine.get_target_from_market(market),price_chart=previous_chart,retention='Mantener hasta el resultado oficial.')
-        # Restore the original validated BTC data pipeline and chart history.
-        # This is display-only: the entry above never depends on its indicators.
-        try:
-            sig=self.feed.signal(market)
-            with self.lock:
-                if self.snapshot.get('market',{}).get('ticker')==ticker:
-                    self.snapshot.update(price=sig['price'],source=sig['price_source'],
-                        price_chart=round_price_chart(market,sig,self.snapshot.get('price_chart')))
-        except Exception:
-            # Keep the last validated points; do not clear the chart on a feed error.
-            pass
 
 
 class KalshiAPIError(ValueError):
@@ -1818,17 +1068,11 @@ class AccountMarketData(MarketData):
     def get(self,path,params=None):
         return self.account.request('GET',path,params)
 
-    def current(self, observed_markets=None):
-        market = super().current(observed_markets)
-        if self.stream:
-            self.stream.select(market['ticker'])
-        return market
-
     def market_details(self, ticker):
         book = self.stream.latest(ticker) if self.stream else None
         if (book is not None and self.metadata and self.metadata['ticker'] == ticker
                 and time.monotonic() - self.metadata_at < 10
-                and engine.get_seconds_remaining(self.metadata)):
+                and get_seconds_remaining(self.metadata)):
             quote_fields = {}
             for side, field in (('UP', 'yes'), ('DOWN', 'no')):
                 for kind in ('bid', 'ask'):
@@ -1953,7 +1197,7 @@ class ConnectedBot(Bot):
                             cur=self.db.execute('''INSERT INTO trades(ticker,side,quantity,entry,entry_fee,opened,tp,sl,exit_seconds,reverse,tp_pct,sl_pct,entry_evidence)
                                 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)''',
                                 (intent['ticker'],intent['side'],count,price,float(fees),intent['created'],0,0,0,
-                                 plan['reverse'],plan['tp_pct'],plan['sl_pct'],dumps({'order_id':oid,'client_order_id':intent['client_id'],'mode':self.account.environment,'martingale_level':plan.get('martingale_level')})))
+                                 plan['reverse'],plan['tp_pct'],plan['sl_pct'],dumps({'order_id':oid,'client_order_id':intent['client_id'],'mode':self.account.environment,'round_close':plan.get('round_close')})))
                         else:
                             p=self.db.execute('SELECT * FROM trades WHERE id=? AND closed IS NULL',(plan['trade_id'],)).fetchone()
                             if p is None or count>p['quantity']+1e-6:raise ValueError('Salida no coincide con la posición registrada.')
@@ -1965,86 +1209,52 @@ class ConnectedBot(Bot):
                                 self.db.execute('INSERT INTO trades('+','.join(cols)+') VALUES ('+','.join('?' for _ in cols)+')',[rest[k] for k in cols])
                             self.db.execute('UPDATE trades SET quantity=?,entry_fee=?,exit=?,exit_fee=?,closed=?,reason=?,pnl=? WHERE id=?',
                                             (count,entry_fee,price,float(fees),stamp(),plan['reason'],pnl,p['id']))
-                            self._advance_level(p)
                         self.db.execute('INSERT INTO events(at,kind,message) VALUES (?,?,?)',
                                         (stamp(),'KALSHI',f"{intent['action'].upper()} {intent['side']} · {count:g} contrato(s) · {price:.2f}¢ · ejecución confirmada"))
                     self.db.execute("UPDATE account_orders SET status='confirmed' WHERE client_id=?",(intent['client_id'],))
                     self.db.commit()
                 except Exception:
                     self.db.rollback();raise
-    def martingale_plan(self):
-        enabled = self.settings['martingale_enabled']
-        maximum = self.settings['martingale_levels']
-        level = min(maximum, max(1, int(self.kv('martingale_level') or 1))) if enabled else 1
-        initial = Decimal(str(self.settings['martingale_initial']))
-        return {'enabled':enabled, 'level':level, 'maximum':maximum,
-                'initial':float(initial), 'budget':float(initial * 2 ** (level-1))}
-
-    def reset_martingale(self):
-        self.put('martingale_level',1)
-
-    def _advance_level(self, position):
-        evidence=json.loads(position['entry_evidence'] or '{}')
-        level=evidence.get('martingale_level')
-        client_id=evidence.get('client_order_id')
-        if not level or not client_id or not self.settings['martingale_enabled']:
-            return
-        rows=self.db.execute('SELECT closed,pnl FROM trades WHERE entry_evidence=?',
-                             (position['entry_evidence'],)).fetchall()
-        if not rows or any(row['closed'] is None for row in rows):
-            return
-        pnl=sum(row['pnl'] or 0 for row in rows)
-        if pnl > 1e-8:
-            self.reset_martingale()
-        elif pnl < -1e-8:
-            if level >= self.settings['martingale_levels']:
-                self.reset_martingale()
-                self.running=False
-                self.pause_reason='Pérdida en el último nivel de la martingala.'
-                self.event('PAUSA DE ENTRADAS', self.pause_reason)
-            else:
-                self.put('martingale_level',level+1)
-
-    def _execute_entry(self,market,book,side,quantity,price,fee,cost,signal,current_routes):
-        if self.pending_orders():return 'Esperando confirmación de Kalshi; no se repite la compra.'
-        self.account_cash=self.account.balance();self.balance_at=time.monotonic()
-        progression=self.martingale_plan()
-        cash=min(self.totals()['cash'],self.account_cash)
-        allocation=progression['budget'] if progression['enabled'] else cash*self.settings['risk_pct']/100
-        budget=min(self.settings['max_trade_dollars'],cash,allocation)
-        limit=int(self.settings['max_entry_cents'])
-        self._position_check(market['ticker'],0)
-        fresh=self.feed.book(market['ticker'])
-        if engine.get_seconds_remaining(market)<=0 or time.monotonic()-fresh['at']>5:return 'Ronda o libro vencido.'
-        # Recalcular con el libro fresco: el tope es el precio configurado,
-        # y el presupuesto se calcula al ASK real, sin reserva ficticia de fees.
-        fresh_asks=[x for x in fresh[side]['asks'] if x[0]<=limit]
-        sized=size_for_budget(fresh_asks,budget,0,limit)
-        if sized is None:return 'No hay contratos disponibles al precio máximo configurado.'
-        qty,avg_price=sized
-        if fill_book(fresh_asks,qty,limit) is None:return 'La liquidez cambió; se espera el siguiente libro.'
-        plan={'reverse':self.settings['close_on_reverse'],'tp_pct':self.settings['take_profit_pct'],
-              'sl_pct':self.settings['stop_loss_pct'],'budget':budget,
-              'martingale_level':progression['level'] if progression['enabled'] else None}
+    def enter(self, market, side, close, readings):
+        if not self.running or self.close_requested or self.positions():
+            return 'Entradas pausadas o posición en gestión.'
+        if self.pending_orders():
+            return 'Esperando confirmación de Kalshi; no se repite la compra.'
+        if self.round_already_traded(close):
+            return 'La compra de esta ronda ya se ejecutó.'
+        total = self.totals()
+        goal = self.settings['daily_goal_dollars']
+        if goal and total['accumulated'] >= goal:
+            return 'Meta de ganancia acumulada alcanzada.'
+        self.account_cash = self.account.balance()
+        self.balance_at = time.monotonic()
+        budget = min(self.settings['max_trade_dollars'], self.account_cash, self.totals()['cash'])
+        if budget <= 0:
+            return 'Saldo disponible agotado.'
+        ticker = market['ticker']
+        self._position_check(ticker, 0)
+        # Read the executable offers directly from Kalshi just before the order.
+        fresh = MarketData.book(self.feed, ticker)
+        if fresh['ticker'] != ticker or time.monotonic() - fresh['at'] > 3 or time.time() >= close:
+            return 'La ronda o el libro ya venció.'
+        cutoff = time.time() - LIVE_PRICE_MAX_AGE
+        if any(r['price_observed_at'] < cutoff for r in readings.values()):
+            return 'Esperando precios vigentes de la ronda.'
+        sized = affordable_entry(fresh[side]['asks'], budget, self.settings['max_entry_cents'])
+        if sized is None:
+            return None
         access_allowed = getattr(self, 'access_allowed', None)
         if access_allowed is not None and not access_allowed():
             self.running = False
             return 'Acceso inactivo. Entradas pausadas.'
-        # Revalidar con las mismas reglas de confirmación de la ronda.
-        latest = self.feed.signal(market)
-        remaining = engine.get_seconds_remaining(market)
-        if (latest.get('data_valid') is not True or remaining is None or remaining <= 0
-                or time.monotonic() - fresh['at'] > 5):
-            return 'La señal o el libro cambió; esperando lectura vigente.'
-        row = self.db.execute('SELECT state FROM rounds WHERE ticker=?', (market['ticker'],)).fetchone()
-        state = json.loads(row[0]) if row else {}
-        if state.get('engine_revision') != SIGNAL_ENGINE_REVISION:
-            return 'Esperando señal vigente confirmada de la ronda.'
-        engine._confirmation_without_trace(state, latest.get('candidate'), market, remaining, utcnow(), latest)
-        if state.get('active_direction') != side:
-            return 'La señal cambió; esperando lectura vigente.'
-        self._intent('buy',side,market['ticker'],qty,limit,plan)
+        if time.time() >= close:
+            return 'La ronda ya cerró.'
+        quantity, limit = sized
+        plan = {'reverse': False, 'tp_pct': self.settings['take_profit_pct'],
+                'sl_pct': self.settings['stop_loss_pct'], 'budget': budget, 'round_close': close}
+        self._intent('buy', side, ticker, quantity, limit, plan)
         return 'Compra enviada a Kalshi; se registra únicamente lo ejecutado.'
+
     def _close(self,p,price,reason,settlement=False):
         if self.pending_orders():return
         if settlement:
@@ -2054,7 +1264,7 @@ class ConnectedBot(Bot):
             pnl=(price-p['entry'])*p['quantity']/100-p['entry_fee']
             self.db.execute('UPDATE trades SET exit=?,exit_fee=0,closed=?,reason=?,pnl=? WHERE id=? AND closed IS NULL',
                             (price,stamp(),reason,pnl,p['id']))
-            self._advance_level(p);self.db.commit();return
+            self.db.commit();return
         expected=p['quantity']*(1 if p['side']=='UP' else -1)
         self._position_check(p['ticker'],expected)
         limit=max(.01,min(99.99,math.floor(price*100)/100))
@@ -2681,7 +1891,7 @@ window.addEventListener('DOMContentLoaded',function(){var a=document.querySelect
 <small id="goalStatus">EFECTIVIDAD</small>
 </div>
 <svg class="pulse-line" viewBox="0 0 160 22" aria-hidden="true" style="overflow:hidden"><defs><linearGradient id="jcSweepLight" x1="0" x2="1" y1="0" y2="0"><stop offset="0" stop-color="#52e8ae" stop-opacity="0"/><stop offset=".30" stop-color="#52e8ae" stop-opacity=".18"/><stop offset=".65" stop-color="#73efbd" stop-opacity=".95"/><stop offset=".82" stop-color="#91ffd0"/><stop offset="1" stop-color="#52e8ae" stop-opacity="0"/></linearGradient><mask id="jcFixedWave" maskUnits="userSpaceOnUse" x="0" y="0" width="160" height="22"><path d="M0 11 H15 L18 9 L20 12 L23 11 H27 L29 8 L31 15 L33 5 L35 14 L37 9 L40 11 H56 L58 8 L60 15 L62 5 L64 14 L66 9 L69 11 H85 L87 8 L89 15 L91 5 L93 14 L95 9 L98 11 H114 L116 8 L118 15 L120 5 L122 14 L124 9 L127 11 H143 L145 8 L147 15 L149 5 L151 14 L153 9 L156 11 H160" fill="none" stroke="white" stroke-width="1.15" stroke-linejoin="round" stroke-linecap="round"/></mask></defs><path d="M0 11 H15 L18 9 L20 12 L23 11 H27 L29 8 L31 15 L33 5 L35 14 L37 9 L40 11 H56 L58 8 L60 15 L62 5 L64 14 L66 9 L69 11 H85 L87 8 L89 15 L91 5 L93 14 L95 9 L98 11 H114 L116 8 L118 15 L120 5 L122 14 L124 9 L127 11 H143 L145 8 L147 15 L149 5 L151 14 L153 9 L156 11 H160" fill="none" stroke="#5ba69a" stroke-opacity=".22" stroke-width=".85"/><g mask="url(#jcFixedWave)"><rect x="-48" y="0" width="48" height="22" fill="url(#jcSweepLight)"><animate attributeName="x" values="-48;160;160" keyTimes="0;.78;1" dur="2.2s" repeatCount="indefinite"/></rect></g></svg><footer>
-<span class="gold" id="executionFooter">ENTORNO DE PRUEBA</span>
+<span class="gold" id="executionFooter">ENTORNO REAL</span>
 <br>BTC · Rondas de 15 minutos<br><span id="accountTypeLabel">Cuenta REAL sin conectar</span><br>
 <span class="green"><span id="feedStatus">● Esperando datos</span></span>
 </footer>
@@ -2702,7 +1912,7 @@ window.addEventListener('DOMContentLoaded',function(){var a=document.querySelect
 </div>
 <div>
 <small>MODO</small>
-<strong class="green" id="executionModeLabel">● PRUEBA</strong>
+<strong class="green" id="executionModeLabel">● REAL</strong>
 </div>
 </header>
 <div class="feed-notice"><span id="liveMessage">Conectando el motor con Kalshi y Coinbase…</span></div>
@@ -2793,7 +2003,7 @@ window.addEventListener('DOMContentLoaded',function(){var a=document.querySelect
 </div>
 </article>
 <div class="controls">
-<button class="primary" id="start" disabled>▶ INICIAR</button>
+<button class="primary" id="start" disabled>▶ INICIAR REAL</button>
 <button id="pause">Ⅱ PAUSAR</button>
 <button class="danger" id="close">□ CERRAR TODO</button>
 </div>
@@ -2849,30 +2059,21 @@ window.addEventListener('DOMContentLoaded',function(){var a=document.querySelect
 <input type="number" name="goal" value="50" min="0" required><small>No se reinicia cada día. Ejemplo: capital $20 + meta $10 = saldo objetivo $30. Al alcanzarla se detienen las entradas.</small>
 </div>
 <input type="hidden" name="contracts" value="1">
-<input type="hidden" name="maxTrade" value="10">
+<div class="field">
+<label>Máximo por compra ($)<small>Importe de los contratos antes de comisiones de Kalshi.</small></label>
+<input type="number" name="maxTrade" value="2" min="0.01" max="100000" step="0.01" required>
+</div>
 
-<div class="field">
-<label>Porcentaje del saldo por apuesta (%)</label>
-<select name="riskPct"><option value="5">5%</option><option value="10" selected>10%</option><option value="15">15%</option><option value="20">20%</option><option value="25">25%</option><option value="30">30%</option><option value="40">40%</option><option value="50">50%</option><option value="60">60%</option><option value="70">70%</option><option value="80">80%</option><option value="85">85%</option><option value="90">90%</option><option value="95">95%</option><option value="100">100%</option></select>
-</div>
-<div class="field">
-<label for="martingaleEnabled">Martingala ×2</label>
-<input id="martingaleEnabled" type="checkbox" name="martingale" aria-controls="martingaleFields">
-</div>
+<input type="hidden" name="riskPct" value="10">
+<input type="checkbox" name="martingale" hidden>
 <div id="martingaleFields" class="hidden">
-<div class="field">
-<label for="martingaleInitial">Monto inicial ($)</label>
-<input id="martingaleInitial" name="martingaleInitial" type="number" value="0.50" min="0.01" max="100000" step="0.01" inputmode="decimal" required>
+<input type="hidden" name="martingaleInitial" value="0.50">
+<input type="hidden" name="martingaleLevels" value="4">
+<div id="martingaleRows"></div>
 </div>
 <div class="field">
-<label for="martingaleLevels">Máximo de niveles</label>
-<input id="martingaleLevels" type="number" name="martingaleLevels" value="4" min="1" max="12" step="1" inputmode="numeric" required>
-</div>
-<div class="martingale-levels" id="martingaleRows"></div>
-</div>
-<div class="field">
-<label>Máximo de entradas por ronda</label>
-<input type="number" name="entries" value="1" min="1" max="100" required>
+<label>Máximo de entradas por ronda<small>Una compra entre todas las monedas.</small></label>
+<input type="number" name="entries" value="1" min="1" max="1" readonly required>
 </div>
 </div>
 </article>
@@ -2880,8 +2081,8 @@ window.addEventListener('DOMContentLoaded',function(){var a=document.querySelect
 <h2>Precios y protección</h2>
 <div class="body">
 <div class="field">
-<label>Precio máximo de compra (¢)</label>
-<input type="number" name="maxEntry" value="5" min="1" max="5" required>
+<label>Precio máximo de compra (¢)<small>Mínimo para detectar una entrada: 1¢.</small></label>
+<input type="number" name="maxEntry" value="5" min="1" max="5" step="0.1" required>
 </div>
 <div class="field">
 <label>Tomar profit (%)<small>Porcentaje del contrato en Kalshi: 90% = vender a 90¢ o más. Se aplica al guardar, también a posiciones abiertas.</small></label>
@@ -2891,11 +2092,7 @@ window.addEventListener('DOMContentLoaded',function(){var a=document.querySelect
 <label>Stop loss (%)<small>Porcentaje de pérdida sobre lo pagado; 0 desactiva.</small></label>
 <select name="sl"><option value="0">Desactivado</option><option value="5">−5%</option><option value="10">−10%</option><option value="15">−15%</option><option value="20">−20%</option><option value="25">−25%</option><option value="30">−30%</option><option value="40">−40%</option><option value="50">−50%</option><option value="60">−60%</option><option value="70">−70%</option><option value="80">−80%</option><option value="85">−85%</option><option value="90">−90%</option><option value="95">−95%</option><option value="100">−100%</option></select>
 </div>
-<div class="field">
-<label>Cerrar por señal contraria<small>Ajuste de salida; no fija la dirección del cerebro</small>
-</label>
-<input type="checkbox" name="reverse" checked>
-</div>
+<input type="checkbox" name="reverse" hidden>
 <input type="hidden" name="fee" value="2">
 </div>
 </article>
@@ -3018,7 +2215,7 @@ function toast(msg){$('#toast').textContent=msg;$('#toast').classList.remove('hi
 function busy(on){for(const s of ['#start','#pause','#close','#testApi','#exportCSV','#settings button[type=submit]'])$(s).disabled=on}
 function action(action,payload={}){if(pending){toast('Esperando confirmación del servidor.');return}let id=Date.now()+'-'+(++sequence)+'-'+Math.random().toString(36).slice(2);pending=id;busy(true);post('streamlit:setComponentValue',{value:{id,action,payload},dataType:'json'});setTimeout(()=>{if(pending===id){pending=null;busy(false);toast('Sin confirmación del servidor. Revisa Registro antes de repetir.')}},25000)}
 document.querySelectorAll('[data-page]').forEach((b,i)=>b.onclick=()=>{document.querySelectorAll('.page').forEach(p=>p.classList.add('hidden'));$('#'+b.dataset.page).classList.remove('hidden');document.querySelectorAll('[data-page]').forEach(n=>n.classList.remove('active'));b.classList.add('active');$('#pageTitle').textContent=titles[b.dataset.page];$('#pageNum').textContent=String(i+1).padStart(2,'0');height()});
-$('#start').onclick=()=>{if(!(current?.execution_mode==='paper'))return;action('command',{command:'start',accept_real:true})};$('#pause').onclick=()=>action('command',{command:'pause'});$('#close').onclick=()=>{if(confirm('¿Pausar entradas? Las posiciones esperan el resultado oficial.'))action('command',{command:'close'})};
+$('#start').onclick=()=>{if(!(current?.execution_mode==='live')||!confirm('¿Iniciar compras reales en Kalshi con los ajustes actuales?'))return;action('command',{command:'start',accept_real:true})};$('#pause').onclick=()=>action('command',{command:'pause'});$('#close').onclick=()=>{if(confirm('¿Pausar compras y cerrar las posiciones del bot en Kalshi?'))action('command',{command:'close'})};
 const form=$('#settings');
 let levelLayout='';
 function martingalePreview(){
@@ -3044,7 +2241,7 @@ function martingalePreview(){
 form.oninput=()=>{dirty=true;$('#savedState').textContent='CAMBIOS SIN GUARDAR';martingalePreview()};
 form.onsubmit=e=>{
   e.preventDefault();const cfg={};
-  for(const name of ['goal','riskPct','entries','maxEntry','tp','sl','reverse','martingale','martingaleLevels','martingaleInitial']){
+  for(const name of ['goal','maxTrade','maxEntry','tp','sl']){
     const el=form.elements[name];
     if(!el.disabled)cfg[names[name]]=el.type==='checkbox'?el.checked:Number(el.value);
   }
@@ -3318,7 +2515,7 @@ function tradeGroup(trade){
   return 'trade:'+trade.id;
 }
 function recentWinningClose(snapshot,now){
-  if(!(snapshot.execution_mode==='paper'))return null;
+  if(!(snapshot.execution_mode==='live'))return null;
   const openGroups=new Set(snapshot.positions.map(tradeGroup));
   const closedGroups=new Map();
   for(const trade of snapshot.trades){
@@ -3346,7 +2543,7 @@ function updateRadarPosition(snapshot,net,netAtTarget){
     : 0;
   showRadarProgress(progress);
   const radar=$('#radar');
-  if(!(snapshot.execution_mode==='paper')){
+  if(!(snapshot.execution_mode==='live')){
     clearTimeout(radarFlashTimer);
     radar.classList.remove('closed-win');
     return null;
@@ -3367,11 +2564,11 @@ function updateRadarPosition(snapshot,net,netAtTarget){
 }
 let settingsSignature='';
 function update(s){current=s;const fresh=s.updated&&Date.now()-Date.parse(s.updated)<15000&&s.status!=='SIN DATOS',active=fresh?s.signal:null;
-const entryStatus=!(s.execution_mode==='paper')?'SIN CONEXIÓN A KALSHI':s.running?'ACTIVO':'ENTRADAS PAUSADAS';
-setText($('#status'),entryStatus);setText($('#sideStatus'),entryStatus);$('#radar').classList.toggle('paused',!fresh);showRadarSignal(active);setText($('#activeSignal'),active||'ESPERANDO');setText($('#firstSignal'),s.first_signal||'—');setText($('#marketLabel'),fresh?(s.book?.source==='websocket'?' · WEBSOCKET ACTIVO':' · DATOS ACTIVOS'):' · SIN DATOS');setText($('#feedStatus'),fresh?'● Mercado conectado':'● Esperando datos');const linked=(s.execution_mode==='paper');
+const entryStatus=!(s.execution_mode==='live')?'SIN CONEXIÓN A KALSHI':s.running?'ACTIVO':'ENTRADAS PAUSADAS';
+setText($('#status'),entryStatus);setText($('#sideStatus'),entryStatus);$('#radar').classList.toggle('paused',!fresh);showRadarSignal(active);setText($('#activeSignal'),active||'ESPERANDO');setText($('#firstSignal'),s.first_signal||'—');setText($('#marketLabel'),fresh?(s.book?.source==='websocket'?' · WEBSOCKET ACTIVO':' · DATOS ACTIVOS'):' · SIN DATOS');setText($('#feedStatus'),fresh?'● Mercado conectado':'● Esperando datos');const linked=(s.execution_mode==='live');
 const pauseDetails=linked&&!s.running&&s.pause_reason?s.pause_reason+' · ':'';
 const positionDetails=linked&&!s.running&&s.positions.length?'Posición abierta registrada · ':'';
-setText($('#liveMessage'),((s.mode||'REAL')+' · ')+pauseDetails+positionDetails+s.message);$('#start').disabled=!!pending||!linked;setText($('#executionModeLabel'),'● '+(s.mode||'REAL'));setText($('#executionFooter'),s.mode||'ENTORNO DE PRUEBA');setText($('#accountTypeLabel'),linked?'Datos de Kalshi':'Esperando datos');$('#positionNote').dataset.connected=String(linked);
+setText($('#liveMessage'),((s.mode||'REAL')+' · ')+pauseDetails+positionDetails+s.message);$('#start').disabled=!!pending||!linked;setText($('#executionModeLabel'),'● '+(s.mode||'REAL'));setText($('#executionFooter'),s.mode||'ENTORNO REAL');setText($('#accountTypeLabel'),linked?'Cuenta de Kalshi conectada':'Cuenta REAL sin conectar');$('#positionNote').dataset.connected=String(linked);
 setText($('#radarNotice'),(s.retention||'Pausar entradas mantiene las salidas. Cerrar todo espera liquidez y precios actuales.')+' · '+(s.market?.ticker||'Sin ronda verificada'));setText($('#entryLimit'),s.settings.max_entry_cents+' ¢');setText($('#goalDisplay'),money(s.settings.daily_goal_dollars));setText($('#sessionTime'),'MIAMI · '+localtime(new Date().toISOString()));
 let metrics=document.querySelectorAll('[data-metric]');[s.totals.accumulated,s.totals.realized].forEach((value,i)=>{setText(metrics[i],(value>0?'+':'')+money(value));metrics[i].style.color=value>0?'#34d399':value<0?'#f87171':'inherit'});let progress=s.settings.daily_goal_dollars?Math.max(0,Math.min(100,s.totals.accumulated/s.settings.daily_goal_dollars*100)):0;$('.performance .strength i').style.width=progress+'%';setText($('#progressText'),progress.toFixed(0)+'% · '+s.totals.completed+' cerradas');updateGoalRing(s.signal_stats);
 let count=s.positions.reduce((n,p)=>n+p.quantity,0);setText($('#openContracts'),count+' CONTRATOS');let net=0,netAtTarget=0,hasTarget=true,marked=true;for(const p of s.positions){if(!fresh||p.ticker!==s.market?.ticker){marked=false;break}let left=p.quantity,value=0;for(const [price,n]of s.book?.[p.side]?.bids||[]){let take=Math.min(left,n);left-=take;value+=take*price;if(left<=0)break}if(left>0){marked=false;break}const fees=p.entry_fee+s.settings.fee_cents_per_contract*p.quantity/100;
@@ -3384,17 +2581,16 @@ const recentClose=updateRadarPosition(s,marked?net:null,hasTarget?netAtTarget:nu
 const openPosition=s.positions[0];
 const closedPosition=openPosition?null:recentClose;
 const target=openPosition?.tp_pct??s.settings.take_profit_pct;
-setText($('#positionTarget'),'VENCIMIENTO');
+setText($('#positionTarget'),target>0?target+' %':'DESACTIVADO');
 setText($('#positionSide'),openPosition?.side||(closedPosition?'CERRADA CON GANANCIA':'SIN POSICIÓN'));
 setText($('#positionResultLabel'),closedPosition?'GANANCIA REALIZADA':'GANANCIA / PÉRDIDA ACTUAL');
 setText($('#positionPaid'),money(s.positions.reduce((total,p)=>total+p.entry*p.quantity/100+p.entry_fee,0)));
 setText($('#unrealized'),closedPosition?'+'+money(closedPosition.pnl):marked?((net>0?'+':'')+money(net)):'—');
 $('#unrealized').style.color=closedPosition||(marked&&openPosition&&net>0)?'#34d399':marked&&openPosition&&net<0?'#f87171':'inherit';
 setText($('#positionNote'),closedPosition?'Cierre confirmado por Kalshi':openPosition?(marked?'Neto estimado · comisiones de salida estimadas':'Esperando liquidez / liquidación'):'Sin operaciones');
-setText($('#cashLabel'),'Disponible del bot: '+money(s.totals.cash)+'');
+setText($('#cashLabel'),'Disponible del bot: '+money(s.totals.cash)+(linked?' · Cuenta: '+money(s.account_balance):''));
 const signature=JSON.stringify(s.settings);
 if(!loaded||(!dirty&&settingsSignature!==signature)){settingsSignature=signature;for(const [name,key]of Object.entries(names)){let el=form.elements[name];if(el.type==='checkbox')el.checked=s.settings[key];else {let raw=s.settings[key];let value=(raw!==undefined&&raw!==null&&Number.isFinite(Number(raw)))?Number(raw):(name==='tp'?90:name==='sl'?10:Number(el.value)||0);if(el.tagName==='SELECT'){for(const o of Array.from(el.options)){if(!Number.isFinite(Number(o.value))||o.textContent.includes('undefined')||o.textContent.includes('NaN'))o.remove()}if(!Array.from(el.options).some(o=>Number(o.value)===value)){let option=document.createElement('option');option.value=String(value);option.textContent=value===0?'Desactivado':(name==='sl'?'−':'+')+value+'%';el.add(option)}}if(el.value!==String(value))el.value=String(value)}}loaded=true;setText($('#savedState'),'AJUSTES DEL SERVIDOR')}form.elements.balance.disabled=s.running||s.positions.length>0;
-for(const name of ['goal','riskPct','entries','tp','sl','reverse','martingale','martingaleLevels','martingaleInitial'])form.elements[name].disabled=true;
 martingalePreview();
 setRows($('#entriesRows'),s.trades.map(t=>'<tr><td>'+localtime(t.opened)+'</td><td>'+esc(t.ticker)+'</td><td>'+esc(t.side)+'</td><td>'+t.quantity+'</td><td>'+cents(t.entry)+'</td><td>'+esc(t.reason||'ABIERTA')+(t.closed?' · '+money(t.pnl):'')+'</td></tr>').join(''));$('#entriesEmpty').classList.toggle('hidden',s.trades.length>0);
 setRows($('#logs'),s.events.map(e=>'<tr><td>'+localtime(e.at)+'</td><td>'+esc(e.kind)+'</td><td>'+esc(e.message)+'</td></tr>').join(''));
@@ -3433,7 +2629,7 @@ function setBrowserNotice(message){
   setText($('#connectionNotice'),message);
 }
 function restoreKalshiConnection(snapshot){
-  if(restoreAttempted||!snapshot||snapshot.portal_connection||(snapshot.execution_mode==='paper')||pending)return;
+  if(restoreAttempted||!snapshot||snapshot.portal_connection||(snapshot.execution_mode==='live')||pending)return;
   restoreAttempted=true;
   try {
     const token=localStorage.getItem(kalshiBrowserKey);
@@ -3485,9 +2681,11 @@ class PanelQuotes:
     def read(self, feed, state):
         market = state.get('market') or {}
         ticker = market.get('ticker')
-        if not ticker or not engine.get_seconds_remaining(market):
+        if not ticker or not get_seconds_remaining(market):
             return None
         stream = getattr(feed, 'stream', None)
+        if stream:
+            stream.select(ticker)
         live = stream.latest(ticker) if stream else None
         now = time.monotonic()
         with self.lock:
@@ -3515,7 +2713,7 @@ class Controller:
         self.bot=bot
         self.connection_root=bot
         self.seen={}
-        self.connection={'message':'Datos públicos de Kalshi · sin órdenes reales.'}
+        self.connection={'message':'Cuenta REAL de Kalshi pendiente de conectar.'}
     def restore_browser_connection(self, token):
         if getattr(self.connection_root, 'portal_account_locks', None) is not None:
             raise ValueError('La conexión del portal se recupera con tu sesión privada.')
@@ -3544,12 +2742,11 @@ class Controller:
         reply={'id':event_id,'ok':True,'kind':action}
         try:
             payload=event.get('payload',{})
-            if action in ('connect_real','restore_connection','sync_account'): raise ValueError('Esta versión solo realiza pruebas; no conecta cuentas reales.')
             if not isinstance(payload,dict):raise ValueError('Solicitud inválida.')
             if action=='command':
-                if not isinstance(self.bot,ReversalBot):raise ValueError('Motor de prueba no disponible.')
+                if not isinstance(self.bot,ConnectedBot):raise ValueError('Conecta la cuenta REAL de Kalshi antes de operar.')
                 command=payload.get('command')
-                if False:
+                if command=='start' and payload.get('accept_real') is not True:
                     raise ValueError('Confirma el inicio de las compras reales.')
                 self.bot.command(command)
                 reply['message']={'start':'Operaciones en Kalshi activadas.','pause':'Entradas pausadas; salidas vigiladas.',
@@ -3618,11 +2815,17 @@ class Controller:
         result['connection']=self.connection.copy()
         if getattr(self.bot, 'auth_error', None):
             result['connection'].update(message=self.bot.auth_error, state='error')
-        result.update(mode='PRUEBA',execution_mode='paper')
+        result['mode']='REAL'
+        if not isinstance(self.bot,ConnectedBot):
+            result.update(running=False,execution_mode=None)
+            if result.get('status') != 'SIN DATOS':
+                result['message']='Modo señales · '+str(result.get('message') or '')+' · conecta una cuenta solo para operar en real.'
+            result['totals']={k:0 for k in result['totals']}
+            result['has_trades']=False
         # Strategy inputs remain server-side, never sent to the terminal.
         for key in ('rsi', 'ema', 'metrics', 'candidate'):
             result.pop(key, None)
-        result['quality'] = result.get('message','Esperando oferta')
+        result['quality'] = 'SEÑAL CONFIRMADA' if result.get('signal') in ('UP', 'DOWN') else 'ANALIZANDO MERCADO'
         for event in result.get('events', []):
             if isinstance(event.get('message'), str):
                 event['message'] = event['message'].replace('Esperando señal vigente y UT a favor.', 'Esperando señal vigente.').replace('UT + IMPULSO RÁPIDO', 'SEÑAL CONFIRMADA').replace('esperando UT a favor o datos válidos', 'esperando condiciones de entrada')
@@ -3687,7 +2890,6 @@ def _refresh_runtime_bot(root):
     """Rebind cached resources after Streamlit re-executes class definitions."""
     with root.lock:
         root.settings={key:root.settings.get(key,value) for key,value in DEFAULTS.items()}
-        root.__class__=ReversalBot
         root.feed.__class__=MarketData
         for linked in getattr(root,'connected_accounts',{}).values():
             with linked.lock:
@@ -3707,14 +2909,14 @@ def _refresh_runtime_bot(root):
 def _runtime_registry():
     # This module survives Streamlit script reruns and cache invalidation.
     import sys
-    candidate=types.ModuleType('_alpha_edge_runtime_reversal_test')
+    candidate=types.ModuleType('_alpha_edge_runtime_real_only')
     candidate.lock=threading.RLock()
     candidate.bots={}
     return sys.modules.setdefault(candidate.__name__,candidate)
 
 
 def _shared_runtime_bot(db_path=None):
-    db=Path(str(db_path)+'.reversal-test' if db_path else os.environ.get('ALPHA_REVERSAL_DB',ROOT/'data'/'reversal_test.sqlite3'))
+    db=Path(db_path or os.environ.get('ALPHA_DB',ROOT/'data'/'alpha.sqlite3'))
     db=db.resolve()
     key=str(db)
     registry=_runtime_registry()
@@ -3754,7 +2956,7 @@ def _shared_runtime_bot(db_path=None):
             else:
                 import fcntl
                 fcntl.flock(held,fcntl.LOCK_EX|fcntl.LOCK_NB)
-            bot=ReversalBot(db)
+            bot=Bot(db)
             bot._process_lock=held
             bot.start_worker()
         except Exception:
@@ -3818,7 +3020,7 @@ def streamlit_main(*, db_path=None, access_allowed=None, session_allowed=None):
                 controller.bot = linked
                 controller.connection = {'message':'Conexión de Kalshi recuperada para tu usuario.', 'environment':'live'}
     # Leer las credenciales guardadas al iniciar; ALPHA EDGE no requiere contraseña.
-    credentials = None
+    credentials = None if db_path is not None else _saved_kalshi_credentials(st.secrets)
     digest=hashlib.sha256(_TERMINAL_HTML.encode()).hexdigest()[:16]
     directory=Path(tempfile.gettempdir())/('alpha_terminal_'+digest)
     directory.mkdir(parents=True,exist_ok=True)
