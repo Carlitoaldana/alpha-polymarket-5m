@@ -265,7 +265,9 @@ class MarketData:
             ticker = str(item.get('ticker', ''))
             title = str(item.get('title', '')).casefold()
             if (item.get('frequency') == 'fifteen_min' and ticker.startswith('KX')
-                    and ticker.endswith('15M') and 'leader' not in title):
+                    and ticker.endswith('15M') and 'leader' not in title
+                    and 'HYPE' not in ticker.upper() and 'hyperliquid' not in title
+                    and 'hype' not in title.split()):
                 series.add(ticker)
         if not series:
             raise ValueError('Kalshi no devolvió series cripto de 15 minutos.')
