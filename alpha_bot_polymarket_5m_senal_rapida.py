@@ -266,8 +266,7 @@ class MarketData:
             title = str(item.get('title', '')).casefold()
             if (item.get('frequency') == 'fifteen_min' and ticker.startswith('KX')
                     and ticker.endswith('15M') and 'leader' not in title
-                    and 'HYPE' not in ticker.upper() and 'hyperliquid' not in title
-                    and 'hype' not in title.split()):
+                    and ticker.upper() not in ('KXHYPE15M', 'KXCRYPTOLEAD15M') and 'hyperliquid' not in title):
                 series.add(ticker)
         if not series:
             raise ValueError('Kalshi no devolvió series cripto de 15 minutos.')
@@ -370,7 +369,7 @@ class MarketData:
         scan = self.crypto_scan()
         current = {market['ticker']: market for market in scan['markets']}
         self.market = (current.get(position_ticker) or current.get(scan['selected'])
-                       or min(current.values(), key=lambda market: market['ticker']))
+                       or min(current.values(), key=lambda market: (not bool(scan['points'].get(market['ticker'])), market['ticker'])))
         return self.market
 
     def signal(self, market, *, refresh=False):
@@ -2055,7 +2054,7 @@ window.addEventListener('DOMContentLoaded',function(){var a=document.querySelect
 <div><small>Baja · DOWN</small><strong id="kalshiDown">—</strong></div>
 </div>
 <article class="panel price-chart">
-<h2>Ronda seleccionada <span id="chartStatus">Esperando precios de Kalshi</span></h2>
+<h2>Ronda seleccionada <b id="chartAsset"></b> <span id="chartStatus">Esperando precios de Kalshi</span></h2>
 <div class="body">
 <div class="chart-quotes">
 <div><small>Target Kalshi</small><strong id="chartTarget">—</strong></div>
@@ -2400,8 +2399,10 @@ function drawRoundPrice(state,now=Date.now()){
   const source=series?.source==='COINBASE'?'Coinbase':'Kalshi';
   setText($('#chartStatus'),fresh?source+' en vivo':latest?'Último dato de '+source:'Esperando precio');
   setText($('#chartPriceSource'),(state?.market?.asset||'Precio actual')+(latest?' · '+source:''));
-  setText($('#chartTarget'),money(state?.target));
-  setText($('#chartPrice'),money(latest?.[1]));
+  setText($('#chartAsset'),state?.market?.asset||'');
+  const assetMoney=v=>v==null?'—':new Intl.NumberFormat('en-US',{style:'currency',currency:'USD',maximumFractionDigits:8}).format(v);
+  setText($('#chartTarget'),assetMoney(state?.target));
+  setText($('#chartPrice'),assetMoney(latest?.[1]??state?.price));
   const target=state?.target;
   const distance=latest&&Number.isFinite(target)?latest[1]-target:null;
   setText($('#chartDistance'),distance===null?'':(distance>0?'+':'')+money(distance));
@@ -2558,6 +2559,11 @@ function showRadarProgress(progress){
   radar.style.setProperty('--ring-progress',progress+'%');
   radar.style.setProperty('--radar-angle',progress*3.6+'deg');
 }
+function tradeAsset(trade){
+  const ticker=String(trade?.ticker||'');
+  const match=ticker.match(/^KX([A-Z0-9]+)15M(?:-|$)/i);
+  return match?match[1].toUpperCase():ticker||'—';
+}
 function tradeGroup(trade){
   // Partial fills keep the original entry evidence when the remaining row is split off.
   try{
@@ -2635,7 +2641,7 @@ const openPosition=s.positions[0];
 const closedPosition=openPosition?null:recentClose;
 const target=openPosition?.tp_pct??s.settings.take_profit_pct;
 setText($('#positionTarget'),target>0?target+' %':'DESACTIVADO');
-setText($('#positionSide'),openPosition?.side||(closedPosition?'CERRADA CON GANANCIA':'SIN POSICIÓN'));
+setText($('#positionSide'),openPosition?s.positions.map(p=>tradeAsset(p)+' · '+p.side).filter((v,i,a)=>a.indexOf(v)===i).join(' / '):(closedPosition?'CERRADA CON GANANCIA':'SIN POSICIÓN'));
 setText($('#positionResultLabel'),closedPosition?'GANANCIA REALIZADA':'GANANCIA / PÉRDIDA ACTUAL');
 setText($('#positionPaid'),money(s.positions.reduce((total,p)=>total+p.entry*p.quantity/100+p.entry_fee,0)));
 setText($('#unrealized'),closedPosition?'+'+money(closedPosition.pnl):marked?((net>0?'+':'')+money(net)):'—');
@@ -2645,7 +2651,7 @@ setText($('#cashLabel'),'Disponible del bot: '+money(s.totals.cash));
 const signature=JSON.stringify(s.settings);
 if(!loaded||(!dirty&&settingsSignature!==signature)){settingsSignature=signature;for(const [name,key]of Object.entries(names)){let el=form.elements[name];if(el.type==='checkbox')el.checked=s.settings[key];else {let raw=s.settings[key];let value=(raw!==undefined&&raw!==null&&Number.isFinite(Number(raw)))?Number(raw):(name==='tp'?90:name==='sl'?10:Number(el.value)||0);if(el.tagName==='SELECT'){for(const o of Array.from(el.options)){if(!Number.isFinite(Number(o.value))||o.textContent.includes('undefined')||o.textContent.includes('NaN'))o.remove()}if(!Array.from(el.options).some(o=>Number(o.value)===value)){let option=document.createElement('option');option.value=String(value);option.textContent=value===0?'Desactivado':(name==='sl'?'−':'+')+value+'%';el.add(option)}}if(el.value!==String(value))el.value=String(value)}}loaded=true;setText($('#savedState'),'AJUSTES DEL SERVIDOR')}form.elements.balance.disabled=s.running||s.positions.length>0;
 martingalePreview();
-setRows($('#entriesRows'),s.trades.map(t=>'<tr><td>'+localtime(t.opened)+'</td><td>'+esc(t.ticker)+'</td><td>'+esc(t.side)+'</td><td>'+t.quantity+'</td><td>'+cents(t.entry)+'</td><td>'+esc(t.reason||'ABIERTA')+(t.closed?' · '+money(t.pnl):'')+'</td></tr>').join(''));$('#entriesEmpty').classList.toggle('hidden',s.trades.length>0);
+setRows($('#entriesRows'),s.trades.map(t=>'<tr><td>'+localtime(t.opened)+'</td><td>'+esc(tradeAsset(t))+' · '+esc(t.ticker)+'</td><td>'+esc(t.side)+'</td><td>'+t.quantity+'</td><td>'+cents(t.entry)+'</td><td>'+esc(t.reason||'ABIERTA')+(t.closed?' · '+money(t.pnl):'')+'</td></tr>').join(''));$('#entriesEmpty').classList.toggle('hidden',s.trades.length>0);
 setRows($('#logs'),s.events.map(e=>'<tr><td>'+localtime(e.at)+'</td><td>'+esc(e.kind)+'</td><td>'+esc(e.message)+'</td></tr>').join(''));
 setText($('#signalTitle'),active||(!fresh?'ESPERANDO DATOS':'ANALIZANDO'));setText($('#signalDetail'),s.quality||s.message);setText($('#signalDirection'),active||'—');setText($('#signalFirst'),s.first_signal||'—');setText($('#btcPrice'),money(s.price));setText($('#targetPrice'),money(s.target));
 endAt=s.market?.close_time?Date.parse(s.market.close_time):null;setText($('#connectionNotice'),(browserNotice||s.connection?.message||'Cuenta sin conectar.')+(s.pending_orders?' · ÓRDENES PENDIENTES: '+s.pending_orders:''));height();tick()}
