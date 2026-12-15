@@ -779,6 +779,28 @@ def _confirmation_without_trace(state, candidate, market, seconds_left, now, sig
         state["pending_last_at"] = None
         return
 
+    # Primera señal: dos observaciones nuevas, concordantes y de esta ronda.
+    # No contar dos veces la misma cotización al repetir el cálculo.
+    if state.get("first_direction") is None:
+        observed = _plan_number((signal or {}).get("price_observed_at"))
+        previous = _plan_number(state.get("opening_pending_observed"))
+        if (state.get("pending_direction") != candidate
+                or not state.get("pending_count") or previous is None
+                or observed - previous > SIGNAL_CONFIRM_MAX_GAP):
+            state["pending_direction"] = candidate
+            state["pending_count"] = 1
+            state["pending_since"] = now.isoformat()
+            state["pending_last_at"] = now.isoformat()
+            state["opening_pending_observed"] = observed
+            return
+        if observed - previous < SIGNAL_CONFIRM_INTERVAL:
+            return
+        state["pending_count"] += 1
+        state["pending_last_at"] = now.isoformat()
+        state["opening_pending_observed"] = observed
+        if state["pending_count"] < SIGNAL_CONFIRM_READINGS:
+            return
+
     if state.get("first_direction") in ("UP", "DOWN"):
         last = state.get("pending_last_at")
         if isinstance(last, str):
