@@ -1,1272 +1,3773 @@
-#!/usr/bin/env python3
-"""JC Alpha IQ OTC. Órdenes binarias de un minuto en la cuenta de práctica.
-
-Instala iqoptionapi compatible en tu entorno de Python 3.10 o posterior.
-Referencia: https://github.com/victalejo/iqoptionapi
-Ejecuta: python JC_Alpha_IQ_OTC.py
-El correo y la contraseña se ingresan en la terminal local.
-"""
 from __future__ import annotations
-
-import argparse
-import csv
-import getpass
-import hashlib
-import io
+import types
 import json
-import logging
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
+from urllib.parse import urlencode
+
+class Response:
+    def __init__(self, data):
+        self.data = data
+    def raise_for_status(self):
+        pass  # urlopen has already rejected non-2xx responses.
+    def json(self):
+        return self.data
+
+class requests:
+    @staticmethod
+    def get(url, params=None, headers=None, timeout=8):
+        if params:
+            url += ('&' if '?' in url else '?') + urlencode(params)
+        req = Request(url, headers=headers or {'User-Agent': 'AlphaEdge/1.0'}, method='GET')
+        with urlopen(req, timeout=timeout) as response:
+            return Response(json.load(response))
+
 import math
-import multiprocessing as mp
-import os
-import re
-import sqlite3
-import ssl
+import numpy as np
+import pandas as pd
 import threading
+import os
+import sqlite3
 import time
-import webbrowser
-from collections import deque
-from dataclasses import dataclass
-from decimal import Decimal, ROUND_HALF_UP
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import quote
+from datetime import datetime, timezone
+NEW_ROUND_WAIT = 8
+NEW_ENTRY_LOCK = 75
+SIGNAL_CONFIRM_READINGS = 2
+SIGNAL_CONFIRM_INTERVAL = 2.0
+SIGNAL_CONFIRM_MAX_GAP = 10.0
+LIVE_PRICE_MAX_AGE = 30.0
+_PRICE_OBSERVATIONS = threading.local()
+SIGNAL_ENGINE_REVISION = "btc_signal_v461_no_ai_no_levels"
 
-DEFAULT_SYMBOLS = "EURUSD-OTC,CADJPY-OTC,JPYTHB-OTC,WIFUSD-OTC,SOLUSD-OTC"
-PERIODS = (20, 50, 100, 200)
-HISTORY_BARS = 320
-SECOND = 60
-PENNY = Decimal("0.01")
+def _valid_live_observation(price, observed_at, source):
+    value = float(price)
+    stamp = pd.to_datetime(observed_at, utc=True, errors="coerce")
+    if not np.isfinite(value) or value <= 0 or pd.isna(stamp):
+        raise ValueError("Precio o fecha de origen inválidos.")
+    age = (pd.Timestamp.now(tz="UTC") - stamp).total_seconds()
+    if age < -5 or age > LIVE_PRICE_MAX_AGE:
+        raise ValueError("Precio de origen atrasado o fechado en el futuro.")
+    observations = getattr(_PRICE_OBSERVATIONS, "values", {})
+    observations[source] = stamp.timestamp()
+    _PRICE_OBSERVATIONS.values = observations
+    return value
 
+def _plan_number(value):
+    if isinstance(value,bool):return None
+    try:
+        result=float(value)
+        return result if math.isfinite(result) else None
+    except (TypeError,ValueError,OverflowError):return None
 
-def money(value):
-    return Decimal(str(value)).quantize(PENNY, rounding=ROUND_HALF_UP)
+def new_round_state(ticker, seconds_left):
+    now = datetime.now(timezone.utc)
+    return {
+        "ticker": ticker,
+        "detected_at": now,
+        "detected_seconds_left": seconds_left,
+        "first_direction": None,
+        "first_signal_time": None,
+        "first_signal_seconds": None,
+        "first_signal_price": None,
+        "active_direction": None,
+        "active_since": None,
+        "last_score": 0.0,
+        "previous_score": 0.0,
+        "opposite_count": 0,
+        "last_live_price": None,
+        "previous_live_price": None,
+        "reversal_warning": False,
+        "reversal_text": "",
+        "fresh_samples": [],
+        "candidate_history": [],
+        "pending_direction": None,
+        "pending_count": 0,
+        "pending_since": None,
+        "pending_last_at": None,
+        "pending_price_source": None,
+    }
 
+def _validate_btc_candle_frame(frame, requested_at, source):
+    """Common contract for a single BTC/USD venue; no filling/interpolation."""
+    columns = ["time", "low", "high", "open", "close", "volume"]
+    frame = frame[columns].copy()
+    frame["time"] = pd.to_numeric(frame["time"], errors="coerce")
+    frame["time"] = pd.to_datetime(frame["time"], unit="s", utc=True, errors="coerce")
+    if frame["time"].isna().any():
+        raise ValueError(source + ": fechas inválidas.")
+    start = requested_at.replace(second=0, microsecond=0) - pd.Timedelta(minutes=299)
+    frame = frame[(frame["time"] >= pd.Timestamp(start)) &
+                  (frame["time"] <= pd.Timestamp(requested_at))]
+    frame = frame.drop_duplicates("time", keep="last").sort_values("time").reset_index(drop=True)
+    if len(frame) < 30:
+        raise ValueError(source + ": menos de 30 velas actuales.")
+    for column in columns[1:]:
+        frame[column] = pd.to_numeric(frame[column], errors="coerce")
+    values = frame[columns[1:]].to_numpy(dtype=float)
+    if not np.isfinite(values).all() or (values[:, :4] <= 0).any() or (values[:, 4] < 0).any():
+        raise ValueError(source + ": precios o volúmenes inválidos.")
+    if ((frame["high"] < frame[["open", "close", "low"]].max(axis=1)).any()
+            or (frame["low"] > frame[["open", "close", "high"]].min(axis=1)).any()):
+        raise ValueError(source + ": máximos/mínimos inconsistentes.")
+    if (frame["time"] != frame["time"].dt.floor("min")).any():
+        raise ValueError(source + ": intervalos distintos de 1 minuto.")
+    gaps = frame["time"].diff().dropna() != pd.Timedelta(minutes=1)
+    if gaps.any():
+        missing = frame.loc[gaps[gaps].index[0], "time"] - pd.Timedelta(minutes=1)
+        raise ValueError(source + ": historial incompleto cerca de " + missing.strftime("%H:%M UTC") + ".")
+    received_at = datetime.now(timezone.utc)
+    latest = frame.iloc[-1]["time"]
+    age = (received_at - latest.to_pydatetime()).total_seconds()
+    if not -5 <= age <= 120:
+        raise ValueError(source + f": última vela atrasada ({age:.0f} s).")
+    frame.attrs.update(received_at=received_at.isoformat(), latest_candle_at=latest.isoformat(),
+                       candle_age_seconds=age, candle_source=source, candle_pair="BTC/USD")
+    return frame
 
-@dataclass
-class Bar:
-    time: int
-    open: float
-    high: float
-    low: float
-    close: float
+def _fetch_btc_candle_source(source, requested_at):
+    """Normalize real public 1m candles, retaining their original OHLCV."""
+    start = requested_at.replace(second=0, microsecond=0) - pd.Timedelta(minutes=299)
+    headers = {"User-Agent": "MacalyAlphaBot/4.6.1", "Cache-Control": "no-cache"}
+    if source == "COINBASE":
+        response = requests.get(
+            "https://api.exchange.coinbase.com/products/BTC-USD/candles",
+            params={"granularity": 60, "start": start.isoformat(), "end": requested_at.isoformat()},
+            headers=headers, timeout=8)
+        response.raise_for_status()
+        rows = response.json()
+        if (not isinstance(rows, list) or not rows or
+                any(not isinstance(row, (list, tuple)) or len(row) != 6 for row in rows)):
+            raise ValueError("COINBASE: respuesta de velas inválida.")
+        frame = pd.DataFrame(rows, columns=["time", "low", "high", "open", "close", "volume"])
+    elif source == "KRAKEN":
+        response = requests.get("https://api.kraken.com/0/public/OHLC",
+            params={"pair": "XBTUSD", "interval": 1, "since": int(start.timestamp())},
+            headers=headers, timeout=8)
+        response.raise_for_status()
+        data = response.json()
+        if not isinstance(data, dict) or data.get("error"):
+            raise ValueError("KRAKEN: consulta de velas no disponible.")
+        result = data.get("result")
+        # Bind the response to the requested dollar market, never another pair.
+        rows = result.get("XXBTZUSD") if isinstance(result, dict) else None
+        if rows is None and isinstance(result, dict):
+            rows = result.get("XBTUSD")
+        if (not isinstance(rows, list) or not rows or
+                any(not isinstance(row, (list, tuple)) or len(row) != 8 for row in rows)):
+            raise ValueError("KRAKEN: respuesta BTC/USD inválida.")
+        frame = pd.DataFrame(rows, columns=["time", "open", "high", "low", "close", "vwap", "volume", "count"])
+    else:
+        raise ValueError("Fuente de velas desconocida.")
+    return _validate_btc_candle_frame(frame, requested_at, source)
 
-    @classmethod
-    def from_row(cls, row):
-        bar = cls(int(row["time"]), *(float(row[k]) for k in ("open", "high", "low", "close")))
-        if (bar.time <= 0 or bar.time % SECOND or
-                not all(math.isfinite(v) for v in (bar.open, bar.high, bar.low, bar.close)) or
-                not 0 < bar.low <= min(bar.open, bar.close) <= max(bar.open, bar.close) <= bar.high):
-            raise ValueError("Vela fuera de rango o minuto inválido.")
-        return bar
+def _fetch_current_btc_candles():
+    """Use one complete venue history, not bars stitched across exchanges.
 
+    Coinbase stays primary. If its response is missing minute buckets, the
+    entire analysis window comes from Kraken BTC/USD and is validated under
+    the same contract. Both failures keep the existing no-signal behavior.
+    """
+    failures = []
+    for source in ("COINBASE", "KRAKEN"):
+        try:
+            frame = _fetch_btc_candle_source(source, datetime.now(timezone.utc))
+            frame.attrs["candle_fallback"] = bool(failures)
+            return frame
+        except Exception as error:
+            failures.append(source + ": " + str(error))
+    raise ValueError("No hay historial BTC/USD completo y actual. " + " | ".join(failures))
 
-def signal(history, minute):
-    """Regla experimental. Evalúa solo velas cerradas antes de la entrada."""
-    bars = list(history)[-HISTORY_BARS:]
-    if len(bars) < max(PERIODS) or bars[-1].time != minute - SECOND:
+def get_event_ticker_from_market(market):
+    if not market:
         return None
-    if bars[-1].time - bars[-20].time != 19 * SECOND:
+    event_ticker = market.get("event_ticker")
+    if event_ticker:
+        return str(event_ticker)
+    ticker = market.get("ticker")
+    if not ticker:
         return None
-    last = bars[-1]
-    width = last.high - last.low
-    if not width:
+    parts = str(ticker).split("-")
+    return "-".join(parts[:-1]) if len(parts) >= 2 else None
+
+def extract_kalshi_btc_price(data):
+    if not isinstance(data, dict):
         return None
-    force = abs(last.close - last.open) / width
-    if force < 0.55:
+
+    live_data = data.get("live_data", data)
+    details = live_data.get("details", {}) if isinstance(live_data, dict) else {}
+    # Prefiere la observación fechada más reciente a un cierre anterior.
+    timed_points = []
+    points = details.get("timeseries", []) if isinstance(details, dict) else []
+    for index, point in enumerate(points if isinstance(points, list) else []):
+        if not isinstance(point, dict):
+            continue
+        try:
+            stamp, value = float(point["t"]), float(point["v"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if np.isfinite(stamp) and stamp > 0 and np.isfinite(value) and 10000 < value < 1000000:
+            # La serie puede devolver epoch en segundos o milisegundos.
+            stamp = stamp / 1000 if stamp > 100_000_000_000 else stamp
+            timed_points.append((stamp, index, value))
+    if timed_points:
+        stamp, _, value = max(timed_points)
+        try:
+            price = _valid_live_observation(value, pd.to_datetime(stamp, unit="s", utc=True), "KALSHI LIVE")
+            _PRICE_OBSERVATIONS.kalshi_points = [(t, p) for t, _, p in timed_points if stamp - 90 <= t <= stamp]
+            _PRICE_OBSERVATIONS.chart_points = [(t, p) for t, _, p in timed_points if stamp - 900 <= t <= stamp]
+            return price
+        except (ValueError, TypeError, OverflowError):
+            return None
+    # Un precio sin fecha verificable no se anuncia como live.
+    return None
+
+def _indicator_frame(df):
+    x = df.copy().sort_values("time").reset_index(drop=True)
+    close, high, low = x["close"], x["high"], x["low"]
+    x["ema9"] = close.ewm(span=9, adjust=False).mean()
+    x["ema21"] = close.ewm(span=21, adjust=False).mean()
+    delta = close.diff(); gain = delta.clip(lower=0); loss = -delta.clip(upper=0)
+    ag = gain.ewm(alpha=1/14, adjust=False, min_periods=14).mean()
+    al = loss.ewm(alpha=1/14, adjust=False, min_periods=14).mean()
+    rs = ag / al.replace(0, np.nan)
+    rsi = 100 - 100 / (1 + rs)
+    rsi = rsi.mask((al == 0) & (ag > 0), 100.0)
+    rsi = rsi.mask((ag == 0) & (al > 0), 0.0)
+    x["rsi"] = rsi.fillna(50.0)
+    e12=close.ewm(span=12,adjust=False).mean(); e26=close.ewm(span=26,adjust=False).mean()
+    x["macd"]=e12-e26; x["macd_signal"]=x["macd"].ewm(span=9,adjust=False).mean(); x["macd_hist"]=x["macd"]-x["macd_signal"]
+    prev=close.shift(1); tr=pd.concat([(high-low),(high-prev).abs(),(low-prev).abs()],axis=1).max(axis=1)
+    x["atr"]=tr.ewm(alpha=1/14,adjust=False,min_periods=14).mean()
+    up=high.diff(); dn=-low.diff(); plus=up.where((up>dn)&(up>0),0.0); minus=dn.where((dn>up)&(dn>0),0.0)
+    atr=x["atr"].replace(0,np.nan); pdi=100*plus.ewm(alpha=1/14,adjust=False).mean()/atr; mdi=100*minus.ewm(alpha=1/14,adjust=False).mean()/atr
+    dx=100*(pdi-mdi).abs()/(pdi+mdi).replace(0,np.nan)
+    x["plus_di"]=pdi; x["minus_di"]=mdi; x["adx"]=dx.ewm(alpha=1/14,adjust=False).mean()
+    typical=(high+low+close)/3; vol=x["volume"].fillna(0); x["vwap"]=(typical*vol).rolling(60,min_periods=1).sum()/vol.rolling(60,min_periods=1).sum().replace(0,np.nan)
+    x["vol_ratio"]=vol/vol.rolling(20).mean().replace(0,np.nan)
+    return x
+
+def _resample_indicators(df, minutes):
+    if minutes == 1: return _indicator_frame(df)
+    x=df.set_index("time").resample(f"{minutes}min").agg({"open":"first","high":"max","low":"min","close":"last","volume":"sum"}).dropna().reset_index()
+    return _indicator_frame(x)
+
+def add_indicators(df):
+    x=_indicator_frame(df)
+    x["mom3"]=x["close"].pct_change(3)*100; x["mom5"]=x["close"].pct_change(5)*100; x["mom15"]=x["close"].pct_change(15)*100
+    return x
+
+def get_target_from_market(market):
+    if not market:
         return None
-    averages = []
-    for period in PERIODS:
-        value = bars[0].close
-        weight = 2 / (period + 1)
-        for bar in bars[1:]:
-            value += (bar.close - value) * weight
-        averages.append(value)
-    fast, middle, slow, trend = averages
-    if last.open < last.close and last.close > fast > middle > slow > trend:
-        return "UP", force
-    if last.open > last.close and last.close < fast < middle < slow < trend:
-        return "DOWN", force
+
+    for key in ("floor_strike", "cap_strike"):
+        value = market.get(key)
+        if value not in [None, ""]:
+            try:
+                number = float(value)
+                if number > 1000:
+                    return number
+            except Exception:
+                pass
+    return None
+
+def get_seconds_remaining(market):
+    if not market or not market.get("close_time"):
+        return None
+    try:
+        close_dt = datetime.fromisoformat(
+            str(market["close_time"]).replace("Z", "+00:00")
+        )
+        seconds = int(
+            (close_dt - datetime.now(timezone.utc)).total_seconds()
+        )
+        return max(0, seconds)
+    except Exception:
+        return None
+
+def numeric_kalshi_price(dollar_value, cent_value):
+    if dollar_value not in [None, ""]:
+        try:
+            return float(dollar_value)
+        except Exception:
+            pass
+    if cent_value not in [None, ""]:
+        try:
+            return float(cent_value) / 100
+        except Exception:
+            pass
+    return None
+
+def get_yes_ask(market):
+    if not market:
+        return None
+    return numeric_kalshi_price(
+        market.get("yes_ask_dollars"), market.get("yes_ask")
+    )
+
+def get_no_ask(market):
+    if not market:
+        return None
+
+    direct = numeric_kalshi_price(
+        market.get("no_ask_dollars"), market.get("no_ask")
+    )
+    if direct is not None:
+        return direct
+
+    yes_bid = numeric_kalshi_price(
+        market.get("yes_bid_dollars"), market.get("yes_bid")
+    )
+    if yes_bid is not None:
+        return max(0.0, min(1.0, 1.0 - yes_bid))
     return None
 
 
-def outcome(side, entry, close):
-    if close is None:
-        return "Sin dato"
-    if close == entry:
-        return "Empate"
-    return "Ganó" if (close > entry) == (side == "UP") else "Perdió"
+# =========================================================
+# CEREBRO DE SEÑALES — portado de BTC Signal v4.6.1 (app_137)
+# Rutas de entrada, UT Bot, consistencia de direcciones y confirmación/retención.
+# =========================================================
+def _internal_impulse_context(one, price, atr, mom3, mom15, rvol):
+    """Directional persistence / exhaustion in comparable ATR units.
+
+    Informational internally; never imposes a permanent UP/DOWN lock.
+    Percent momentum is converted to dollars before ATR normalization.
+    Uses completed/current candle history, not fabricated price targets.
+    """
+    if not np.isfinite(price) or price <= 0 or not np.isfinite(atr) or atr <= 0:
+        return {"up": 0.0, "down": 0.0, "exhaust_up": False,
+                "exhaust_down": False, "reliable": False}
+    close = one["close"].astype(float).tail(9).to_numpy()
+    if len(close) < 7 or not np.all(np.isfinite(close)):
+        return {"up": 0.0, "down": 0.0, "exhaust_up": False,
+                "exhaust_down": False, "reliable": False}
+    changes = np.diff(close)
+    # Directional efficiency: net movement divided by total absolute movement.
+    travel = float(np.sum(np.abs(changes[-5:])))
+    efficiency = abs(float(close[-1] - close[-6])) / max(travel, 1e-8)
+    recent = float(np.sum(changes[-2:])) / atr
+    previous = float(np.sum(changes[-5:-2])) / atr
+    m3 = float(np.clip(price * mom3 / 100.0 / atr, -3, 3))
+    m15 = float(np.clip(price * mom15 / 100.0 / atr, -3, 3))
+    volume = float(np.clip(rvol, 0, 3)) if np.isfinite(rvol) else 1.0
+    # No invented dollar target: these are dimensionless internal strengths.
+    trend = .80 * m3 + .20 * m15
+    strength = float(np.clip(trend * (.75 + .25 * efficiency) *
+                             (.90 + .10 * min(volume, 1.5)), -3, 3))
+    exhaust_up = (previous > .35 and recent < -.10) or (m3 > .35 and recent < -.12)
+    exhaust_down = (previous < -.35 and recent > .10) or (m3 < -.35 and recent > .12)
+    return {"up": max(0., strength), "down": max(0., -strength),
+            "exhaust_up": bool(exhaust_up), "exhaust_down": bool(exhaust_down),
+            "reliable": True, "efficiency": round(float(efficiency), 3),
+            "recent_atr": round(recent, 3)}
+
+def _entry_route_checks(sig, seconds_left):
+    """Evaluate both sides from the same evidence; shared by engine and UI."""
+    required = ("rsi", "rsi3", "adx3", "vwap_atr", "macd1", "macd3",
+                "vol_ratio", "mom3", "target_atr", "price_ema9_atr")
+    if sig.get("data_valid") is False or any(_plan_number(sig.get(k)) is None for k in required):
+        return {"valid":False, "sides":{}, "noise_ok":False}
+    r1,r3,adx,vw,m1,m3,vol,mom,cushion,live_ema = (float(sig[k]) for k in required)
+    d3 = sig.get("trend3")
+    impulse = sig.get("impulse_internal") or {}
+    noise_ok = not (abs(vw)<.18 and (sig.get("distance") is None or abs(cushion)<.22) and adx<20)
+    sides = {}
+    for side,sign,other in (("UP",1,"DOWN"),("DOWN",-1,"UP")):
+        up = sign == 1
+        exhausted = bool(impulse.get("exhaust_up" if up else "exhaust_down"))
+        strength = float(impulse.get("up" if up else "down", 0))
+        reliable = bool(impulse.get("reliable"))
+        current = [
+            ("EMA de 1 minuto y precio actual a favor", sig.get("ema") == ("BULL" if up else "BEAR") and live_ema*sign>0),
+            ("RSI y momentum actuales a favor", (r1>=53 if up else r1<=47) and mom*sign>=.025),
+            ("MACD de 1 minuto y VWAP a favor", m1*sign>0 and vw*sign>=.03),
+            ("Impulso actual sin agotamiento detectado", not exhausted),
+        ]
+        early_three = d3 != other or (reliable and strength>=.75 and mom*sign>.04 and vol>=.9)
+        rsi_vwap = (r1>=52 and vw>=.05) if up else (r1<=48 and vw<=-.05)
+        routes = [
+            ("IMPULSO ACTUAL", current),
+            ("TENDENCIA ALINEADA", [
+                ("Tendencia de 3 minutos a favor", d3 == side),
+                ("Fuerza de tendencia o RSI suficientes", adx >= 20 or (r3 >= 52 if up else r3 <= 48)),
+                ("VWAP y momentum actual respaldan la tendencia", (vw>-.15 if up else vw<.15) and mom*sign>=.012),
+                ("Sin agotamiento detectado", not exhausted),
+            ]),
+            ("TEMPRANA", [
+                ("MACD de 3 minutos a favor", m3*sign>0),
+                ("RSI de 1 minuto y VWAP a favor", rsi_vwap),
+                ("Momentum de 3 minutos a favor", mom*sign>.015),
+                ("Tendencia de 3 minutos compatible o superada por fuerza actual", early_three),
+                ("Sin agotamiento detectado", not exhausted),
+            ]),
+            ("TEMPRANA ACELERADA", [
+                ("MACD y momentum a favor", m3*sign>0 and mom*sign>.015),
+                ("Tendencia de 3 minutos compatible", d3 != other),
+                ("Impulso fuerte con volumen y ADX", reliable and strength>=.65 and adx>=20 and vol>=.8),
+                ("Sin agotamiento detectado", not exhausted),
+            ]),
+            ("GIRO TEMPRANO", [
+                ("MACD y momentum respaldan el giro", m3*sign>0 and mom*sign>.04),
+                ("RSI de 1 y 3 minutos respaldan el giro", (r1>=54 and r3>=50) if up else (r1<=46 and r3<=50)),
+                ("VWAP y distancia suficientes", vw*sign>=.08 and abs(cushion)>=.30),
+                ("Impulso y volumen suficientes", reliable and strength>=.70 and vol>=.9),
+                ("Sin agotamiento detectado", not exhausted),
+            ]),
+        ]
+        flow = sig.get("flow_context_internal") or {}
+        flow_ok = flow.get("direction")==side and flow.get("valid",False)
+        routes.append(("FLUJO + IMPULSO", [
+            ("Flujo agresor significativo a favor", flow_ok),
+            ("RSI, MACD y precio actuales a favor", (r1>=50 if up else r1<=50) and m1*sign>0 and live_ema*sign>0),
+            ("Momentum y VWAP a favor", mom*sign>=.012 and vw*sign>=-.04),
+            ("Tendencia de 3 minutos compatible o momentum reforzado", d3 != other or mom * sign >= .025),
+            ("Impulso fiable sin agotamiento", reliable and not exhausted),
+        ]))
+        target_ok = True
+        if sig.get("distance") is not None and seconds_left is not None:
+            remaining = float(np.clip(seconds_left,0,900))
+            weight = .12+.88*(1-remaining/900)**1.6
+            tolerance = 1.8-1.4*weight
+            if -sign*cushion>tolerance:
+                target_ok = (reliable and strength>=.75 and mom*sign>.04 and not exhausted
+                             and (all(ok for _,ok in current) or d3 == side))
+        # El UT cubre un solo indicador, incluso dentro de un requisito combinado.
+        technical_indicators = {
+            "Tendencia de 3 minutos a favor": [("structure", "tendencia 3m", d3 == side)],
+            "Fuerza de tendencia o RSI suficientes": [
+                ("adx_or_rsi", "ADX o RSI 3m", adx >= 20 or (r3 >= 52 if up else r3 <= 48)),
+            ],
+            "MACD de 3 minutos a favor": [("macd", "MACD 3m", m3 * sign > 0)],
+            "Momentum de 3 minutos a favor": [("momentum", "momentum 3m", mom * sign > .015)],
+            "EMA de 1 minuto y precio actual a favor": [
+                ("trend", "EMA 1m", sig.get("ema") == ("BULL" if up else "BEAR")),
+                ("price_ema", "precio respecto a EMA9", live_ema * sign > 0),
+            ],
+            "RSI y momentum actuales a favor": [
+                ("oscillator", "RSI 1m", r1 >= 53 if up else r1 <= 47),
+                ("momentum", "momentum 3m", mom * sign >= .025),
+            ],
+            "MACD de 1 minuto y VWAP a favor": [
+                ("macd", "MACD 1m", m1 * sign > 0),
+                ("vwap", "VWAP", vw * sign >= .03),
+            ],
+            "VWAP y momentum actual respaldan la tendencia": [
+                ("vwap", "VWAP", vw > -.15 if up else vw < .15),
+                ("momentum", "momentum 3m", mom * sign >= .012),
+            ],
+            "RSI de 1 minuto y VWAP a favor": [
+                ("oscillator", "RSI 1m", r1 >= 52 if up else r1 <= 48),
+                ("vwap", "VWAP", vw * sign >= .05),
+            ],
+        }
+        sides[side] = []
+        for name,checks in routes:
+            missing = [label for label, ok in checks if not ok]
+            ut_replaced = None
+            if sig.get("ut_direction") == side and len(missing) == 1:
+                unmet = [(key, indicator) for key, indicator, ok
+                         in technical_indicators.get(missing[0], ()) if not ok]
+                if len(unmet) == 1:
+                    ut_replaced, indicator = unmet[0]
+                    checks = [(f"UT cubre {indicator}", True) if label == missing[0]
+                              else (label, ok) for label, ok in checks]
+                    name += " + UT"
+            checks = checks+[("Fuera de la zona de ruido",noise_ok),
+                            ("Distancia al target y tiempo respaldan la dirección",target_ok)]
+            sides[side].append({"name":name,"checks":checks,"ut_replaced":ut_replaced,"met":sum(bool(ok) for _,ok in checks),
+                                "total":len(checks),"complete":all(bool(ok) for _,ok in checks)})
+    return {"valid":True,"sides":sides,"noise_ok":noise_ok}
+
+def _chart_ut_markers(candles, atr_period=10, sensitivity=1.0):
+    """UT Bot Alerts by QuantNomad, using regular candles and Wilder's ATR."""
+    ranges = []
+    markers = []
+    previous_close = None
+    atr = None
+    stop = None
+    for candle in candles.itertuples(index=False):
+        close = float(candle.close)
+        high = float(candle.high)
+        low = float(candle.low)
+        true_range = high - low
+        if previous_close is not None:
+            true_range = max(true_range, abs(high - previous_close), abs(low - previous_close))
+        prior_close, previous_close = previous_close, close
+
+        if atr is None:
+            ranges.append(true_range)
+            if len(ranges) < atr_period:
+                continue
+            atr = sum(ranges) / atr_period
+        else:
+            atr += (true_range - atr) / atr_period
+        gap = sensitivity * atr
+        prior_stop = stop
+        reference = 0.0 if prior_stop is None else prior_stop
+        if close > reference and prior_close is not None and prior_close > reference:
+            stop = max(reference, close - gap)
+        elif close < reference and prior_close is not None and prior_close < reference:
+            stop = min(reference, close + gap)
+        else:
+            stop = close - gap if close > reference else close + gap
+
+        if prior_stop is None:
+            continue
+        if prior_close <= prior_stop and close > stop:
+            markers.append({"time": int(candle.time.timestamp()), "direction": "UP"})
+        elif prior_close >= prior_stop and close < stop:
+            markers.append({"time": int(candle.time.timestamp()), "direction": "DOWN"})
+    return markers
+
+def _round_ut_direction(df, live_price, market):
+    market = market or {}
+    opened = pd.to_datetime(market.get("open_time"), utc=True, errors="coerce")
+    closed = pd.to_datetime(market.get("close_time"), utc=True, errors="coerce")
+    if not market.get("open_time") and not pd.isna(closed):
+        opened = closed - pd.Timedelta(minutes=15)
+    now = pd.Timestamp.now(tz="UTC")
+    if pd.isna(opened) or pd.isna(closed) or not opened <= now < closed:
+        return None
+    bucket = now.floor("min")
+    frame = (df.loc[df["time"] <= bucket, ["time", "close", "high", "low"]]
+             .sort_values("time").drop_duplicates("time").reset_index(drop=True))
+    if frame.empty:
+        return None
+    idx = frame.index[-1]
+    if live_price is not None and frame.at[idx, "time"] == bucket:
+        frame.at[idx, "close"] = live_price
+        frame.at[idx, "high"] = max(frame.at[idx, "high"], live_price)
+        frame.at[idx, "low"] = min(frame.at[idx, "low"], live_price)
+    markers = _chart_ut_markers(frame)
+    if not markers:
+        return None
+    marker = markers[-1]
+    if marker["time"] >= opened.timestamp():
+        return marker["direction"]
+    return None
+
+def _signal_engine_without_trace(df, target, seconds_left, live_price=None, whale=None,
+                                 ut_direction=None):
+    one=add_indicators(df); three=_resample_indicators(df,3); five=_resample_indicators(df,5)
+    l1,l3,l5=one.iloc[-1],three.iloc[-1],five.iloc[-1]
+    candle_price=float(l1["close"]); price=float(live_price) if live_price is not None else candle_price
+    def direction(row):
+        bull=(row["ema9"]>row["ema21"] and row["macd_hist"]>=0 and row["plus_di"]>=row["minus_di"])
+        bear=(row["ema9"]<row["ema21"] and row["macd_hist"]<=0 and row["minus_di"]>=row["plus_di"])
+        return "UP" if bull else "DOWN" if bear else "NEUTRAL"
+    d3,d5=direction(l3),direction(l5)
+    atr=float(l1["atr"]) if pd.notna(l1["atr"]) and l1["atr"]>0 else max(price*.0005,1)
+    distance=(price-target) if target is not None else None; distance_pct=(distance/target*100) if target else None
+    target_atr=(distance/atr) if distance is not None else 0.0
+    vwap=float(l1["vwap"]) if pd.notna(l1["vwap"]) else price; vwap_atr=(price-vwap)/atr
+    adx3 = float(l3["adx"]) if pd.notna(l3["adx"]) else 0.0
+    adx5=float(l5["adx"]) if pd.notna(l5["adx"]) else 0.0; rsi1=float(l1["rsi"]); rsi3=float(l3["rsi"]); rsi5=float(l5["rsi"])
+    rvol=float(l1["vol_ratio"]) if pd.notna(l1["vol_ratio"]) else 1.0
+    mom3=float(l1["mom3"]) if pd.notna(l1["mom3"]) else 0.0; mom5=float(l1["mom5"]) if pd.notna(l1["mom5"]) else 0.0; mom15=float(l1["mom15"]) if pd.notna(l1["mom15"]) else 0.0
+    impulse = _internal_impulse_context(one, price, atr, mom3, mom15, rvol)
+    # Evaluate all routes for both directions before choosing any candidate.
+    flow_side = (whale or {}).get("flow_direction") if isinstance(whale,dict) else None
+    flow_context = {"direction":flow_side, "valid":False}
+    if isinstance(whale,dict):
+        flow_context["valid"] = (flow_side in ("UP","DOWN") and
+            float(whale.get("buy30") or 0)+float(whale.get("sell30") or 0)>=500_000 and
+            float(whale.get("flow_strength") or 0)>=.20)
+    route_input = {"ut_direction":ut_direction,"rsi":rsi1,"rsi3":rsi3,"adx3":adx3,"vwap_atr":vwap_atr,
+        "macd1":float(l1["macd_hist"]),"macd3":float(l3["macd_hist"]),"vol_ratio":rvol,
+        "mom3":mom3,"target_atr":target_atr,"distance":distance,
+        "price_ema9_atr":(price-float(l1["ema9"]))/atr,
+        "ema":"BULL" if l1["ema9"]>l1["ema21"] else "BEAR",
+        "trend3":d3,"impulse_internal":impulse,"flow_context_internal":flow_context}
+    route_view = _entry_route_checks(route_input, seconds_left)
+    eligible = {side:[route for route in route_view["sides"].get(side,[]) if route["complete"]]
+                for side in ("UP","DOWN")}
+    choices = [side for side in ("UP","DOWN") if eligible[side]]
+    candidate = choices[0] if len(choices)==1 else None
+    selected = min(eligible[candidate], key=lambda route: bool(route.get("ut_replaced"))) if candidate else None
+    quality = selected["name"] if selected else "SIN CONFIRMACIÓN" if not choices else "EVIDENCIA CONTRADICTORIA"
+    flow_support = {"used":quality=="FLUJO + IMPULSO", "direction":flow_side if flow_context["valid"] else None,
+                    "reason":"FLUJO CORROBORADO" if quality=="FLUJO + IMPULSO" else "CONTEXTO"}
+    # Compatibility score: descriptive evidence for existing UI/closing reader; no longer gates entries at +/-4.
+    trend_evidence = 2.5 if d3 == "UP" else -2.5 if d3 == "DOWN" else 0
+    macd_evidence = .75 * np.sign(l3["macd_hist"])
+    di_spread = _plan_number(l3["plus_di"] - l3["minus_di"])
+    di_evidence = .75 * np.sign(di_spread or 0.0)
+    evidence = trend_evidence + macd_evidence + di_evidence + float(np.clip(target_atr, -2, 2))
+    # Closing support adapts continuously; it is NOT a calibrated win probability.
+    if seconds_left is not None and 0 < seconds_left <= 180 and distance is not None:
+        weight = .35 + .35 * (180 - seconds_left) / 180
+        evidence = (1-weight)*evidence + weight*float(np.clip(target_atr, -2, 2))*3
+    up_probability=float(np.clip(50+evidence*7,5,95)); down_probability=100-up_probability
+    momentum="ALCISTA" if d3=="UP" else "BAJISTA" if d3=="DOWN" else "NEUTRAL"
+    return {"price":price,"candle_price":candle_price,"rsi":rsi1,"rsi3":rsi3,"rsi5":rsi5,"mom3":mom3,"mom5":mom5,"mom15":mom15,"vol_ratio":rvol,"ema":"BULL" if l1["ema9"]>l1["ema21"] else "BEAR","technical_score":evidence,"target_score":target_atr,"final_score":evidence,"distance":distance,"distance_pct":distance_pct,"momentum":momentum,"up_probability":round(up_probability),"down_probability":round(down_probability),"candidate":candidate,"quality":quality,"trend3":d3,"trend5":d5,"adx":adx5,"adx3":adx3,"plus_di":float(l5["plus_di"]),"minus_di":float(l5["minus_di"]),"macd3":float(l3["macd_hist"]),"macd5":float(l5["macd_hist"]),"atr":atr,"vwap":vwap,"vwap_atr":vwap_atr,"target_atr":target_atr,"impulse_internal":impulse,"entry_route_internal":quality,"flow_support_internal":flow_support,"flow_context_internal":flow_context,"ut_direction":ut_direction,"ut_replaced":selected.get("ut_replaced") if selected else None,"macd1":float(l1["macd_hist"]),"price_ema9_atr":(price-float(l1["ema9"]))/atr}
+
+def _retention_assessment(state, signal):
+    """Use the same evidence families as entry/reversal decisions."""
+    side = state.get("active_direction")
+    if side not in ("UP", "DOWN"):
+        return 0, 0
+    families = _direction_evidence(signal)
+    return (sum(v == side for v in families.values()),
+            sum(v != side for v in families.values()))
+
+def _retention_supported(state, signal, seconds_left):
+    """Partial weakening is not sufficient to withdraw an existing signal."""
+    if seconds_left is None or seconds_left <= 0:
+        return False
+    support, _ = _retention_assessment(state, signal)
+    return support >= 2
+
+def _reset_withdrawal(state):
+    state.update(withdraw_direction=None, withdraw_source=None, withdraw_count=0,
+                 withdraw_since=None, withdraw_last_at=None, retention_warning=None)
+
+def _review_active_retention(state, signal, seconds_left, now):
+    """Report weakening without silently withdrawing a confirmed direction.
+
+    Direction changes are handled by the same confirmation path as entries.
+    """
+    side = state.get("active_direction")
+    if side not in ("UP", "DOWN"):
+        _reset_withdrawal(state)
+        return
+    support, contrary = _retention_assessment(state, signal)
+    _reset_withdrawal(state)
+    if contrary > support and contrary >= 2:
+        state["retention_warning"] = side + " PERDIENDO FUERZA • REEVALUANDO RESPALDO"
+
+def _direction_evidence(signal):
+    """Independent evidence families; price relative to target is NOT a trend vote."""
+    if not isinstance(signal, dict) or signal.get("data_valid") is False:
+        return {}
+    families = {}
+    ema = signal.get("ema")
+    if ema in ("BULL", "BEAR"):
+        families["trend"] = "UP" if ema == "BULL" else "DOWN"
+    trend = signal.get("trend3")
+    if trend in ("UP", "DOWN"):
+        families["structure"] = trend
+    rsi = _plan_number(signal.get("rsi"))
+    if rsi is not None and abs(rsi - 50) >= 3:
+        families["oscillator"] = "UP" if rsi > 50 else "DOWN"
+    momentum = _plan_number(signal.get("mom3"))
+    if momentum is not None and momentum != 0:
+        families["momentum"] = "UP" if momentum > 0 else "DOWN"
+    return families
+
+def _direction_consistent(candidate, signal, active=None):
+    """Single policy for entry and reversal, using nonduplicated families.
+
+    Reversal requires stronger consensus than first entry; a transient
+    oscillation cannot override a previously confirmed signal.
+    """
+    if candidate not in ("UP", "DOWN"):
+        return False
+    families = _direction_evidence(signal)
+    if (signal or {}).get("ut_direction") == candidate:
+        # When UT substitutes a directional family, count it once in its place.
+        replaced = signal.get("ut_replaced")
+        if replaced in ("trend", "structure", "oscillator", "momentum"):
+            families.pop(replaced, None)
+        families["ut"] = candidate
+    agree = sum(v == candidate for v in families.values())
+    oppose = len(families) - agree
+    if active in ("UP", "DOWN") and active != candidate:
+        return agree >= 3 and oppose == 0
+    return agree >= 3 and agree > oppose
+
+def _round_opening_crosscheck(state, candidate, signal, market, now):
+    """Validate the live price used for this round’s first signal."""
+    state["opening_conflict"] = None
+    if state.get("first_direction") in ("UP", "DOWN"):
+        return candidate
+
+    signal = signal or {}
+    market = market or {}
+    price = _plan_number(signal.get("price"))
+    distance = _plan_number(signal.get("distance"))
+    observed = _plan_number(signal.get("price_observed_at"))
+    source = signal.get("price_source")
+    end = pd.to_datetime(market.get("close_time"), utc=True, errors="coerce")
+    opened = pd.to_datetime(market.get("open_time"), utc=True, errors="coerce")
+    if not market.get("open_time") and not pd.isna(end):
+        opened = end - pd.Timedelta(minutes=15)
+
+    if (signal.get("data_valid") is False or source not in ("COINBASE", "KALSHI LIVE")
+            or price is None or price <= 0 or distance is None or observed is None or pd.isna(opened) or pd.isna(end)
+            or not opened.timestamp() <= observed < end.timestamp()
+            or not 0 <= now.timestamp() - observed <= SIGNAL_CONFIRM_MAX_GAP):
+        state["opening_conflict"] = "Esperando lecturas en vivo de esta ronda"
+        return None
+
+    if candidate not in ("UP", "DOWN"):
+        state["opening_conflict"] = "Esperando una dirección clara"
+        return None
+    return candidate
+
+def _confirmation_without_trace(state, candidate, market, seconds_left, now, signal=None):
+    """One confirmation path for foreground and background. Neutral readings
+    cancel pending candidates, never erase a confirmed active direction.
+    """
+    # A candidate is not a confirmation when the available directional
+    # evidence contradicts it. Keep the active signal while reassessing.
+    if candidate in ("UP", "DOWN") and not _direction_consistent(candidate, signal, state.get("active_direction")):
+        candidate = None
+    candidate = _round_opening_crosscheck(state, candidate, signal, market, now)
+
+    # Recalcular el cierre aquí: las consultas de red pueden agotar el contador.
+    closed = seconds_left is not None and seconds_left <= 0
+    close_time = (market or {}).get("close_time")
+    if close_time:
+        end = pd.to_datetime(close_time, utc=True, errors="coerce")
+        if pd.isna(end):
+            candidate = None
+        else:
+            actual_left = (end - pd.Timestamp(now)).total_seconds()
+            seconds_left = actual_left if seconds_left is None else min(seconds_left, actual_left)
+            closed = seconds_left <= 0
+    if closed:
+        _reset_withdrawal(state)
+        for key in ("pending_direction", "pending_since", "pending_last_at", "pending_price_source",
+                    "active_direction", "active_since"):
+            state[key] = None
+        state["pending_count"] = 0
+        return
+    # La primera señal requiere una lectura actual de la ronda y un reloj válido.
+    if state.get("first_direction") is None and seconds_left is None:
+        state["pending_direction"] = None
+        state["pending_count"] = 0
+        state["pending_since"] = None
+        state["pending_last_at"] = None
+        state["pending_price_source"] = None
+        state["opening_conflict"] = "Esperando el reloj de la ronda"
+        return
+    if signal is not None and signal.get("data_valid") is False:
+        _reset_withdrawal(state)
+        # Una interrupción no demuestra neutralidad ni permite confirmar.
+        state["pending_direction"] = None
+        state["pending_count"] = 0
+        state["pending_since"] = None
+        state["pending_last_at"] = None
+        if seconds_left is not None and seconds_left <= 0:
+            state["active_direction"] = None
+            state["active_since"] = None
+        return
+    source = signal.get("price_source") if signal else None
+    if source in ("KALSHI LIVE", "COINBASE", "COINBASE CANDLE"):
+        if state.get("pending_count", 0) and state.get("pending_price_source") != source:
+            # Tres lecturas deben pertenecer a una misma referencia de precio.
+            state["pending_direction"] = None
+            state["pending_count"] = 0
+            state["pending_since"] = None
+            state["pending_last_at"] = None
+        state["pending_price_source"] = source
+    if candidate not in ("UP", "DOWN"):
+        state["pending_direction"] = None
+        state["pending_count"] = 0
+        state["pending_since"] = None
+        state["pending_last_at"] = None
+        _review_active_retention(state, signal, seconds_left, now)
+        return
+
+    _review_active_retention(state, signal, seconds_left, now)
+    if candidate == state.get("active_direction"):
+        state["pending_direction"] = None
+        state["pending_count"] = 0
+        state["pending_since"] = None
+        state["pending_last_at"] = None
+        return
+
+    if state.get("first_direction") in ("UP", "DOWN"):
+        last = state.get("pending_last_at")
+        if isinstance(last, str):
+            try:
+                last = datetime.fromisoformat(last)
+            except ValueError:
+                last = None
+        since = state.get("pending_since")
+        if isinstance(since, str):
+            try:
+                since = datetime.fromisoformat(since)
+            except ValueError:
+                since = None
+
+        if (last is not None and ((now - last).total_seconds() > SIGNAL_CONFIRM_MAX_GAP
+                                  or (now - last).total_seconds() < 0)):
+            state["pending_direction"] = None
+            state["pending_count"] = 0
+            state["pending_since"] = None
+            state["pending_last_at"] = None
+            last = since = None
+        if state.get("pending_direction") != candidate:
+            state["pending_direction"] = candidate
+            state["pending_count"] = 1
+            state["pending_since"] = now.isoformat()
+            state["pending_last_at"] = now.isoformat()
+            return
+
+        if last is None or (now - last).total_seconds() >= SIGNAL_CONFIRM_INTERVAL:
+            state["pending_count"] = int(state.get("pending_count", 0)) + 1
+            state["pending_last_at"] = now.isoformat()
+
+        elapsed = (now - since).total_seconds() if since else 0
+        if (state["pending_count"] < SIGNAL_CONFIRM_READINGS
+                or elapsed < SIGNAL_CONFIRM_INTERVAL * (SIGNAL_CONFIRM_READINGS - 1)):
+            return
+    state["active_direction"] = candidate
+    state["active_since"] = now
+    if state.get("first_direction") is None:
+        state["first_direction"] = candidate
+        state["first_signal_time"] = now
+        state["first_signal_seconds"] = seconds_left
+        state["first_signal_price"] = (get_yes_ask(market) if candidate == "UP"
+                                       else get_no_ask(market))
+    state["pending_direction"] = None
+    state["pending_count"] = 0
+    state["pending_since"] = None
+    state["pending_last_at"] = None
+
+def _execution_signal(df, target, seconds_left, live_price, source, market=None, ut_live_price=None):
+    """Señal oficial de ejecución: cerebro BTC Signal v4.6.1 (rutas técnicas y UT Bot)."""
+    ut_direction = _round_ut_direction(df, ut_live_price, market)
+    sig = _signal_engine_without_trace(df, target, seconds_left, live_price, whale=None,
+                                       ut_direction=ut_direction)
+    sig.update(price_source=source, data_valid=True, engine_revision=SIGNAL_ENGINE_REVISION)
+    sig["price_observed_at"] = (getattr(_PRICE_OBSERVATIONS, "values", {}).get(source)
+                                if live_price is not None else None)
+    return sig
 
 
-class BrokerError(RuntimeError):
-    pass
+engine=types.SimpleNamespace(**{n:globals()[n] for n in ['_confirmation_without_trace', '_entry_route_checks', '_execution_signal', '_fetch_btc_candle_source', '_fetch_current_btc_candles', '_indicator_frame', '_internal_impulse_context', '_plan_number', '_resample_indicators', '_reset_withdrawal', '_round_opening_crosscheck', '_signal_engine_without_trace', '_round_ut_direction', '_chart_ut_markers', '_direction_consistent', '_direction_evidence', '_valid_live_observation', '_validate_btc_candle_frame', 'add_indicators', 'extract_kalshi_btc_price', 'get_event_ticker_from_market', 'get_no_ask', 'get_seconds_remaining', 'get_target_from_market', 'get_yes_ask', 'new_round_state', 'numeric_kalshi_price']})
+import csv
+import hashlib
+import hmac
+import io
+import json
+import math
+import os
+from pathlib import Path
+import secrets
+import sqlite3
+import threading
+import time
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from decimal import Decimal
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlsplit, quote
+from zoneinfo import ZoneInfo
 
+ROOT = Path(__file__).resolve().parent
+API = 'https://external-api.kalshi.com/trade-api/v2'
+DEFAULTS = dict(contracts=1, max_entry_cents=60,
+                take_profit_pct=90, stop_loss_pct=10,
+                max_entries_round=1, daily_goal_dollars=50,
+                max_trade_dollars=10, starting_balance=300,
+                fee_cents_per_contract=2, close_on_reverse=True, risk_pct=10,
+                martingale_enabled=False, martingale_levels=4, martingale_initial=0.50)
+MARTINGALE_SETTINGS = ('martingale_enabled', 'martingale_levels', 'martingale_initial')
 
-class RejectedOrder(BrokerError):
-    pass
+def utcnow():
+    return datetime.now(timezone.utc)
 
+def stamp():
+    return utcnow().isoformat()
 
-def number(value):
-    value = float(value)
-    if not math.isfinite(value):
-        raise ValueError("Número inválido de IQ Option.")
+def clean_json(value):
+    if isinstance(value, dict):
+        return {str(k): clean_json(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [clean_json(v) for v in value]
+    if isinstance(value, datetime):
+        return value.isoformat()
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    if hasattr(value, 'item'):
+        return clean_json(value.item())
     return value
 
+def dumps(value):
+    return json.dumps(clean_json(value), ensure_ascii=False, allow_nan=False)
 
-class IQPractice:
-    """Wraps one IQ Option session. All orders use a verified practice balance."""
+def valid_settings(raw):
+    if not isinstance(raw, dict) or set(raw) != set(DEFAULTS):
+        raise ValueError('Envía todos los ajustes; hay campos desconocidos o ausentes.')
+    bounds = {'contracts':(1,1000), 'max_entry_cents':(2,99),
+              'take_profit_pct':(0,100), 'stop_loss_pct':(0,100),
+              'max_entries_round':(1,100),
+              'daily_goal_dollars':(0,100000),
+              'max_trade_dollars':(1,100000), 'starting_balance':(1,1000000),
+              'fee_cents_per_contract':(0,20), 'risk_pct':(1,100),
+              'martingale_levels':(1,12), 'martingale_initial':(0.01,100000)}
+    out = {}
+    for key, (low, high) in bounds.items():
+        v = raw[key]
+        money_setting = key in ('max_trade_dollars', 'martingale_initial')
+        if isinstance(v, bool) or not isinstance(v, (int,float)) or not math.isfinite(v) or (not money_setting and int(v) != v) or not low <= v <= high:
+            raise ValueError(f'Valor inválido para {key}: {low}–{high}.')
+        out[key] = round(float(v), 2) if money_setting else int(v)
+    for key in ('close_on_reverse', 'martingale_enabled'):
+        if not isinstance(raw[key], bool):
+            raise ValueError(f'El ajuste {key} debe ser sí o no.')
+        out[key] = raw[key]
+    return out
 
-    def __init__(self, api):
-        self.api = api
-        self.practice_id = None
-
-    def connect(self):
-        success, _ = self.api.connect()
-        if not success:
-            raise BrokerError("IQ Option rechazó la conexión. Verifica la cuenta y su acceso.")
-        self.api.change_balance("PRACTICE")
-        self.practice_id = self.api.get_balance_id()
-        self.verify()
-        return str(self.practice_id)
-
-    def verify(self):
-        if (not self.practice_id or not self.api.check_connect() or
-                self.api.get_balance_id() != self.practice_id or self.api.get_balance_mode() != "PRACTICE"):
-            raise BrokerError("La cuenta de práctica dejó de estar confirmada.")
-
-    def balance(self):
-        self.verify()
-        return number(self.api.get_balance())
-
-    def market(self, symbols):
-        self.verify()
-        listing = self.api.get_all_init_v2()["turbo"]["actives"]
-        codes = self.api.get_all_ACTIVES_OPCODE()
-        rows = listing.values() if isinstance(listing, dict) else listing
-        market = {}
-        for row in rows:
-            symbol = row["name"].split(".", 1)[-1]
-            if symbol not in symbols or row.get("enabled") is not True or row.get("is_suspended") is True:
-                continue
-            code = row.get("id")
-            if symbol not in codes and type(code) is int and code > 0:
-                codes[symbol] = code
-            if symbol in codes:
-                market[symbol] = row
-        return tuple(market)
-
-    def candles(self, symbol, count, now):
-        self.verify()
-        rows = self.api.get_candles(symbol, SECOND, count, now)
-        bars = {}
-        for row in rows:
-            bar = Bar.from_row({"time": row["from"], "open": row["open"], "high": row["max"],
-                                "low": row["min"], "close": row["close"]})
-            if bar.time <= now:
-                bars[bar.time] = bar
-        return [vars(bars[t]) for t in sorted(bars)]
-
-    def buy(self, stake, symbol, side, minute, expires):
-        self.verify()
-        now = self.clock()
-        if not minute <= now < minute + 20 or expires != minute + SECOND:
-            raise RejectedOrder("La ventana de compra de este minuto terminó.")
-        ok, order_id = self.api.buy(stake, symbol, "call" if side == "UP" else "put", 1)
-        if ok is True and str(order_id).isdigit():
-            return str(order_id)
-        if ok is False and isinstance(order_id, str) and order_id.strip() and not order_id.isdigit():
-            raise RejectedOrder("IQ Option rechazó la orden de práctica.")
-        raise BrokerError("IQ Option no confirmó si la orden se ejecutó.")
-
-    def closed(self, ids):
-        self.verify()
-        results = {}
-        for order_id in ids:
-            packet = self.api.get_async_order(int(order_id)).get("option-closed")
-            if not packet:
-                continue
-            message = packet.get("msg", {})
-            if "profit_amount" not in message or "amount" not in message:
-                continue
-            pnl = money(number(message["profit_amount"])) - money(number(message["amount"]))
-            results[order_id] = str(pnl)
-        return results
-
-    def clock(self):
-        self.verify()
-        now = int(number(self.api.get_server_timestamp()))
-        if abs(now - time.time()) > 15:
-            raise BrokerError("Reloj de IQ Option fuera de sincronía.")
-        return now
+def round_price_chart(market, signal, previous):
+    """Build a display series from one validated price source at a time."""
+    ticker = market.get('ticker')
+    close = pd.to_datetime(market.get('close_time'), utc=True, errors='coerce')
+    if not ticker or pd.isna(close):
+        return None
+    end = close.timestamp()
+    start = end - 900
+    source = signal.get('price_source')
+    same_series = previous and previous['ticker'] == ticker and previous.get('source') == source
+    points = dict(previous['points']) if same_series else {}
+    if source == 'KALSHI LIVE':
+        points.update((t, p) for t, p in getattr(_PRICE_OBSERVATIONS, 'chart_points', ())
+                      if start <= t < end)
+    # Cada lectura válida deja su punto, sin depender de la serie propia de Kalshi:
+    # al empezar una ronda esa serie puede tardar en traer datos y la gráfica
+    # quedaba vacía aunque el bot ya tuviera precio.
+    price = _plan_number(signal.get('price'))
+    if price is not None and price > 0:
+        observed = signal.get('price_observed_at')
+        if observed is None:
+            observed = getattr(_PRICE_OBSERVATIONS, 'values', {}).get(source)
+        stamp_now = time.time()
+        point_time = observed if (observed is not None and start <= observed < end
+                                  and -5 <= stamp_now-observed <= 60) else stamp_now
+        if start <= point_time < end:
+            points[point_time] = price
+    return {'ticker':ticker, 'start':start, 'end':end, 'source':source, 'points':sorted(points.items())}
 
 
-def enforce_tls(requests, websocket):
-    # Some compatible connectors disable certificate verification by default.
-    # This patch is confined to the process that owns the IQ Option connection.
-    send = requests.Session.send
-    run_forever = websocket.WebSocketApp.run_forever
+class MarketData:
+    def __init__(self):
+        self.candles = None
+        self.candle_at = 0
+        self.market = None
+        self.retry_at = 0
 
-    def verified_send(session, packet, **kwargs):
-        kwargs["verify"] = True
-        return send(session, packet, **kwargs)
-
-    def verified_socket(app, *args, **kwargs):
-        options = dict(kwargs.pop("sslopt", None) or {})
-        options.pop("context", None)
-        options.pop("server_hostname", None)
-        options.update(cert_reqs=ssl.CERT_REQUIRED, check_hostname=True)
-        return run_forever(app, *args, sslopt=options, **kwargs)
-
-    requests.Session.send = verified_send
-    websocket.WebSocketApp.run_forever = verified_socket
-
-
-def worker(connection, email, password):
-    logging.disable(logging.CRITICAL)  # never expose session traffic in the console
-    try:
-        import requests
-        import websocket
-        from iqoptionapi.stable_api import IQ_Option
-
-        enforce_tls(requests, websocket)
-        broker = IQPractice(IQ_Option(email, password))
-        handlers = {name: getattr(broker, name) for name in
-                    ("connect", "balance", "market", "candles", "buy", "closed", "clock")}
-        while True:
-            method, args = connection.recv()
-            try:
-                connection.send(("ok", handlers[method](*args)))
-            except RejectedOrder as exc:
-                connection.send(("rejected", str(exc)))
-            except BrokerError as exc:
-                connection.send(("error", str(exc)))
-            except Exception as exc:
-                connection.send(("error", "El conector comunitario devolvió " + type(exc).__name__ + "."))
-    except ImportError:
-        connection.send(("error", "Falta instalar el conector comunitario iqoptionapi."))
-    except (EOFError, BrokenPipeError):
-        pass
-    finally:
-        connection.close()
-
-
-class Connection:
-    """Isolate calls because some versions of the connector wait indefinitely."""
-
-    def __init__(self, email, password):
-        context = mp.get_context("spawn")
-        self.pipe, child = context.Pipe()
-        self.process = context.Process(target=worker, args=(child, email, password), daemon=True)
-        self.process.start()
-        child.close()
-
-    def call(self, method, *args, timeout=8):
+    def get(self, path, params=None):
+        if time.monotonic() < self.retry_at:
+            raise KalshiAPIError(429)
         try:
-            self.pipe.send((method, args))
-            if not self.pipe.poll(timeout):
-                raise BrokerError(f"IQ Option agotó el tiempo de espera durante {method}.")
-            status, message = self.pipe.recv()
-        except (EOFError, OSError) as exc:
-            raise BrokerError("El conector de IQ Option se cerró.") from exc
-        if status == "rejected":
-            raise RejectedOrder(message)
-        if status != "ok":
-            raise BrokerError(message)
-        return message
+            result = requests.get(API+path, params=params, timeout=7).json()
+        except HTTPError as exc:
+            if exc.code == 429:
+                self.retry_at = time.monotonic() + 15
+                raise KalshiAPIError(429) from None
+            raise
+        if not isinstance(result, dict):
+            raise ValueError('Respuesta Kalshi incompleta.')
+        return result
 
-    def close(self):
-        self.pipe.close()
-        if self.process.is_alive():
-            self.process.terminate()
-        self.process.join(2)
-        if self.process.is_alive():
-            self.process.kill()
-            self.process.join(2)
+    def market_details(self, ticker):
+        return self.get('/markets/'+quote(ticker,safe=''))['market']
 
+    def current(self, observed_markets=None):
+        now = utcnow()
+        def eligible(m):
+            try:
+                end = datetime.fromisoformat(m['close_time'].replace('Z','+00:00'))
+                start = datetime.fromisoformat(m['open_time'].replace('Z','+00:00'))
+                return (str(m['ticker']).startswith('KXBTC15M-') and
+                        m.get('status') in ('active','open') and start <= now < end and
+                        0 < (end-now).total_seconds() <= 900)
+            except (KeyError,ValueError,TypeError):
+                return False
+        if self.market and eligible(self.market):
+            # Sin cuenta (solo señales) no hacen falta cotizaciones al segundo: se
+            # reutiliza la ronda ya verificada y, si Kalshi limita o falla, la lectura
+            # no se detiene. Con cuenta real siempre se exige la cotización fresca.
+            solo_senales = not isinstance(self, AccountMarketData)
+            if solo_senales and time.monotonic()-getattr(self,'market_at',0) < 10:
+                return self.market
+            try:
+                ticker = self.market['ticker']
+                m = (observed_markets or {}).get(ticker)
+                if m is None:
+                    m = self.market_details(ticker)
+            except Exception:
+                if solo_senales:
+                    return self.market
+                raise
+        else:
+            data = self.get('/markets', {'series_ticker':'KXBTC15M','limit':100,
+                       'min_close_ts':int(now.timestamp()),'max_close_ts':int(now.timestamp())+901})
+            options = sorted([x for x in data.get('markets',[]) if eligible(x)], key=lambda x:x['close_time'])
+            if not options:
+                raise ValueError('No hay ronda BTC 15 min abierta y verificable.')
+            m = self.market_details(options[0]['ticker'])
+        if not eligible(m) or engine.get_target_from_market(m) is None:
+            self.market = None
+            raise ValueError('Ronda sin horario o target verificable; esperando.')
+        self.market = m
+        self.market_at = time.monotonic()
+        return m
 
-class Catalog:
-    def __init__(self, symbols, db_path):
+    def signal(self, market):
+        source = 'KALSHI LIVE'
+        try:
+            event = engine.get_event_ticker_from_market(market)
+            live = self.get('/live_data/events/'+quote(event,safe=''), {'range':'15min'})
+            price = engine.extract_kalshi_btc_price(live)
+            if price is None:
+                raise ValueError('Sin precio fechado.')
+        except Exception:
+            source = 'COINBASE'
+            tick = requests.get('https://api.exchange.coinbase.com/products/BTC-USD/ticker',
+                                params={'_':int(time.time())}, timeout=6).json()
+            price = engine._valid_live_observation(tick.get('price'),tick.get('time'),'COINBASE')
+        if self.candles is None or time.monotonic()-self.candle_at >= 5:
+            self.candles = engine._fetch_current_btc_candles()
+            self.candle_at = time.monotonic()
+        age = (utcnow()-self.candles.iloc[-1]['time'].to_pydatetime()).total_seconds()
+        if not -5 <= age <= 120:
+            raise ValueError('Velas atrasadas: esperando actualización.')
+        remaining = engine.get_seconds_remaining(market)
+        sig = engine._execution_signal(self.candles,engine.get_target_from_market(market),remaining,price,source,
+                                        market=market,ut_live_price=price if source=='COINBASE' else None)
+        return sig
+
+    def book(self, ticker, depth=0):
+        data = self.get('/markets/'+quote(ticker,safe='')+'/orderbook',{'depth':depth})
+        if 'orderbook_fp' in data:
+            b = data['orderbook_fp']
+            yes = self._levels(b.get('yes_dollars'), dollar=True)
+            no = self._levels(b.get('no_dollars'), dollar=True)
+        elif 'orderbook' in data:
+            b = data['orderbook']
+            yes = self._levels(b.get('yes'), dollar=False)
+            no = self._levels(b.get('no'), dollar=False)
+        else:
+            raise ValueError('Libro de órdenes no reconocido.')
+        return self.format_book(ticker, yes, no, time.monotonic())
+
+    @staticmethod
+    def format_book(ticker, yes, no, observed_at):
+        return {'UP':{'bids':yes,'asks':sorted([(100-p,q) for p,q in no])},
+                'DOWN':{'bids':no,'asks':sorted([(100-p,q) for p,q in yes])},
+                'at':observed_at, 'ticker':ticker}
+
+    @staticmethod
+    def _levels(levels, dollar):
+        if levels is None:
+            return []
+        out = []
+        for price, qty in levels:
+            p = float(Decimal(str(price))*(100 if dollar else 1))
+            q = float(qty)
+            if not math.isfinite(p) or not math.isfinite(q) or not 0 <= p <= 100 or q < 0:
+                raise ValueError('Profundidad inválida.')
+            if q:
+                out.append((p,q))
+        return sorted(out, reverse=True)
+
+def fill_book(levels, quantity, limit=None):
+    left = quantity
+    total = 0.0
+    for price, size in levels:
+        if limit is not None and price > limit:
+            continue
+        take = min(left,size)
+        total += take*price
+        left -= take
+        if left <= 1e-9:
+            return total/quantity
+    return None
+
+def size_for_budget(levels, dollars, fee_cents, limit):
+    """Calcula contratos disponibles dentro del límite y presupuesto.
+    Devuelve la cantidad parcial realmente disponible; nunca exige agotar el presupuesto.
+    fee_cents se conserva para compatibilidad con el modo de simulación.
+    """
+    remaining = Decimal(str(dollars)) * 100
+    fee = Decimal(str(fee_cents))
+    quantity = 0
+    value = Decimal('0')
+    for raw_price, raw_size in sorted(levels):
+        price = Decimal(str(raw_price))
+        if price > Decimal(str(limit)):
+            continue
+        unit = price + fee
+        if unit <= 0:
+            continue
+        available = int(Decimal(str(raw_size)))
+        if available <= 0:
+            continue
+        affordable = int(remaining // unit)
+        if affordable <= 0:
+            break
+        take = min(available, affordable)
+        quantity += take
+        value += price * take
+        remaining -= unit * take
+        if take < available:
+            break
+    if quantity <= 0:
+        return None
+    return quantity, float(value / quantity)
+
+class Bot:
+    def __init__(self, db_path=None, feed=None):
         self.lock = threading.RLock()
-        self.symbols = symbols
-        self.running = self.connected = False
-        self.status = "Conectando a IQ Option…"
-        self.cash = None
-        self.available = set()
-        self.side = {}
-        self.charts = {}
-        self.minute = 0
-        self.session_start = 0
-        self.db = sqlite3.connect(db_path, check_same_thread=False, timeout=5)
+        self.stop_event = threading.Event()
+        self.feed = feed or MarketData()
+        self.db = sqlite3.connect(str(db_path or os.environ.get('ALPHA_DB',ROOT/'data'/'alpha.sqlite3')), check_same_thread=False)
         self.db.row_factory = sqlite3.Row
-        self.db.executescript("""
-            CREATE TABLE IF NOT EXISTS config(key TEXT PRIMARY KEY, value TEXT);
-            CREATE TABLE IF NOT EXISTS signals(
-                symbol TEXT, minute INTEGER, side TEXT, entry REAL, result TEXT,
-                PRIMARY KEY(symbol,minute));
+        self.db.execute('PRAGMA journal_mode=WAL')
+        self.db.executescript('''
+            CREATE TABLE IF NOT EXISTS kv(key TEXT PRIMARY KEY,value TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS rounds(ticker TEXT PRIMARY KEY,state TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS trades(
-                id INTEGER PRIMARY KEY, symbol TEXT, opened INTEGER, side TEXT, stake REAL,
-                result TEXT, order_id TEXT UNIQUE, pnl REAL, level INTEGER,
-                UNIQUE(symbol, opened));
-        """)
-        self.settings = dict(stake="1.00", maximum=1, auto=True, fixed=symbols[0],
-                             target="0.00", loss="0.00", steps=0)
-        row = self.db.execute("SELECT value FROM config WHERE key='settings'").fetchone()
-        if row:
-            self.settings.update(json.loads(row[0]))
-            if self.settings["fixed"] not in symbols:
-                self.settings["fixed"] = symbols[0]
+              id INTEGER PRIMARY KEY, ticker TEXT NOT NULL, side TEXT NOT NULL, quantity INTEGER NOT NULL,
+              entry REAL NOT NULL, entry_fee REAL NOT NULL, opened TEXT NOT NULL,
+              exit REAL, exit_fee REAL, closed TEXT, reason TEXT, pnl REAL,
+              tp INTEGER, sl INTEGER, exit_seconds INTEGER, reverse INTEGER);
+            CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY,at TEXT,kind TEXT,message TEXT);
+        ''')
+        columns={r[1] for r in self.db.execute('PRAGMA table_info(trades)')}
+        for column in ('tp_pct','sl_pct','entry_evidence'):
+            if column not in columns:
+                self.db.execute('ALTER TABLE trades ADD COLUMN '+column+(' TEXT' if column=='entry_evidence' else ' REAL'))
+        if 'tp_triggered' not in columns:
+            self.db.execute('ALTER TABLE trades ADD COLUMN tp_triggered INTEGER NOT NULL DEFAULT 0')
+        saved=self.kv('settings') or {}
+        self.settings={key:saved.get(key,value) for key,value in DEFAULTS.items()}
+        self.put('settings',self.settings)
+        self.db.commit()
+        self.running = False
+        self.pause_reason = "El bot se inició con las entradas pausadas."
+        self.close_requested = False
+        self.snapshot = {'status':'INICIANDO','message':'Esperando la primera lectura verificada.', 'mode':'REAL', 'signal':None}
+        self.thread = None
+        self.event('SISTEMA','Servidor iniciado. Nuevas entradas pausadas; salidas siguen vigiladas.')
 
-    def bind(self, balance_id):
-        with self.lock, self.db:
-            row = self.db.execute("SELECT value FROM config WHERE key='account'").fetchone()
-            if row and row[0] != balance_id:
-                raise BrokerError("El historial pertenece a otra cuenta de práctica. Usa otro archivo de datos.")
-            self.db.execute("INSERT OR IGNORE INTO config VALUES('account',?)", (balance_id,))
+    def kv(self,key):
+        r=self.db.execute('SELECT value FROM kv WHERE key=?',(key,)).fetchone()
+        return json.loads(r[0]) if r else None
 
-    def configure(self, values):
-        stake, target, loss = (money(values[key]) for key in ("stake", "target", "loss"))
-        maximum, steps = int(values["maximum"]), int(values["steps"])
-        auto, fixed = values["auto"], values["fixed"]
-        if (not all(v.is_finite() for v in (stake, target, loss)) or stake < 0.01 or
-                min(target, loss) < 0 or maximum not in (1, 2, 3) or steps not in (0, 1, 2) or
-                type(auto) is not bool or fixed not in self.symbols):
-            raise ValueError("Revisa el importe, los límites y el par elegido.")
-        with self.lock, self.db:
-            self.settings = dict(stake=str(stake), target=str(target), loss=str(loss),
-                                 maximum=maximum, steps=steps, auto=auto, fixed=fixed)
-            self.db.execute("INSERT OR REPLACE INTO config VALUES('settings',?)", (json.dumps(self.settings),))
+    def put(self,key,value):
+        self.db.execute('INSERT OR REPLACE INTO kv VALUES (?,?)',(key,dumps(value)))
 
-    def unknown(self):
-        return self.db.execute("SELECT 1 FROM trades WHERE result='Por confirmar' LIMIT 1").fetchone() is not None
+    def event(self,kind,message):
+        self.db.execute('INSERT INTO events(at,kind,message) VALUES (?,?,?)',(stamp(),kind,message))
+        self.db.commit()
 
-    def toggle(self, running):
+    def save_settings(self,raw):
         with self.lock:
-            if running and not self.connected:
-                raise ValueError("Espera a que se confirme la conexión de práctica.")
-            if running and self.unknown():
-                raise ValueError("Hay un envío sin confirmar. Revisa su estado en IQ Option.")
-            if running and not self.running:
-                self.session_start = self.db.execute("SELECT COALESCE(MAX(id),0) FROM trades").fetchone()[0]
-            self.running = running
+            # Conservar los ajustes no editables; no confiar en campos ocultos antiguos.
+            merged = dict(self.settings)
+            merged.update(raw)
+            settings = valid_settings(merged)
+            reset_progression = isinstance(self,ConnectedBot) and any(
+                settings[key] != self.settings[key] for key in (*MARTINGALE_SETTINGS, 'starting_balance')
+            )
+            if reset_progression and (self.running or self.positions()):
+                raise ValueError('Pausa las entradas y espera a no tener posiciones antes de cambiar la martingala.')
+            if reset_progression:
+                self.reset_martingale()
+            account_message=''
+            if settings['starting_balance'] != self.settings['starting_balance']:
+                if self.running or self.positions():
+                    raise ValueError('Para empezar con otro capital, pausa las entradas y espera a que no haya posición abierta. No se borrará el historial.')
+                previous=self.totals()
+                baseline=self.db.execute('SELECT COALESCE(MAX(id),0) FROM trades').fetchone()[0]
+                self.put('account_start_id',baseline)
+                account_message=f"Capital asignado actualizado a ${settings['starting_balance']:.2f}; historial anterior conservado, saldo anterior ${previous['cash']:.2f}. "
+            self.settings=settings
+            self.put('settings',settings)
+            self.db.execute('UPDATE trades SET tp_pct=? WHERE closed IS NULL',
+                            (settings['take_profit_pct'],))
+            self.event('AJUSTES',account_message+'Ajustes guardados. Meta de ganancia acumulada; Take Profit aplicado también a posiciones abiertas; las demás salidas conservan su plan.')
 
-    def report(self, message, disconnect=False):
+    def command(self,name):
         with self.lock:
-            self.status = message
-            if disconnect:
-                self.running = self.connected = False
+            if name=='start':
+                self.running=True
+                self.pause_reason=None
+                self.close_requested=False
+            elif name=='pause':
+                self.running=False
+                self.pause_reason='Pausa solicitada desde el panel.'
+            elif name=='close':
+                self.running=False
+                self.pause_reason='Se solicitó cerrar todo.'
+                self.close_requested=True
+            else:
+                raise ValueError('Comando desconocido.')
+            self.snapshot.update(status='ACTIVO' if self.running else 'PAUSADO')
+            self.event('CONTROL',{'start':'Operación automática activada.','pause':'Entradas pausadas. Gestión de salidas activa.',
+                                 'close':'Cierre solicitado; esperando liquidez actual. Entradas pausadas.'}[name])
 
-    def orders(self):
-        return self.db.execute("SELECT * FROM trades ORDER BY id DESC").fetchall()
+    def positions(self):
+        if not isinstance(self,ConnectedBot) and type(self) is not Bot:return []
+        return [dict(r) for r in self.db.execute('SELECT * FROM trades WHERE closed IS NULL')]
+
+    def totals(self):
+        baseline=int(self.kv('account_start_id') or 0)
+        rows=[dict(r) for r in self.db.execute('SELECT * FROM trades WHERE id>?',(baseline,))]
+        realized=sum(r['pnl'] or 0 for r in rows)
+        cash=self.settings['starting_balance']+sum((r['exit']*r['quantity']/100-(r['exit_fee'] or 0)) if r['closed'] else 0 for r in rows)-sum(r['entry']*r['quantity']/100+r['entry_fee'] for r in rows)
+        day=utcnow().astimezone(ZoneInfo('America/New_York')).date()
+        daily=sum(r['pnl'] or 0 for r in rows if r['closed'] and datetime.fromisoformat(r['closed']).astimezone(ZoneInfo('America/New_York')).date()==day)
+        open_fee=sum(r['entry_fee'] for r in rows if not r['closed'] and datetime.fromisoformat(r['opened']).astimezone(ZoneInfo('America/New_York')).date()==day)
+        daily-=open_fee
+        return dict(cash=round(cash,4), realized=round(realized,4), daily=round(daily,4),
+                    accumulated=round(realized-sum(r['entry_fee'] for r in rows if not r['closed']),4),
+                    account_start_id=baseline, target_balance=round(self.settings['starting_balance']+self.settings['daily_goal_dollars'],4),
+                    completed=sum(bool(r['closed']) for r in rows), wins=sum((r['pnl'] or 0)>0 for r in rows),
+                    open_cost=round(sum(r['entry']*r['quantity']/100 for r in rows if not r['closed']),4))
+
+    def _close(self,p,price,reason,settlement=False):
+        fee=0 if settlement else self.settings['fee_cents_per_contract']*p['quantity']/100
+        pnl=(price-p['entry'])*p['quantity']/100-p['entry_fee']-fee
+        self.db.execute('UPDATE trades SET exit=?,exit_fee=?,closed=?,reason=?,pnl=? WHERE id=? AND closed IS NULL',(price,fee,stamp(),reason,pnl,p['id']))
+        self.event('CIERRE',f"{p['side']} · {reason} · ${pnl:.2f}")
+
+    def _arm_take_profit(self, p, market, book=None):
+        """Dispara automáticamente el Take Profit en cuanto el porcentaje en Kalshi alcanza el objetivo."""
+        if not market or market.get('ticker') != p['ticker']:
+            return
+        target = p.get('tp_pct')
+        if target is None:
+            target = self.settings['take_profit_pct']
+        if target is None or not 0 < float(target) <= 100:
+            return
+        quote = get_yes_ask(market) if p['side'] == 'UP' else get_no_ask(market)
+        pct = 100 * quote if quote is not None and math.isfinite(quote) and 0 <= quote <= 1 else None
+        
+        if pct is not None and pct >= float(target) - 1e-9:
+            cur = self.db.execute('UPDATE trades SET tp_triggered=1 WHERE id=? AND closed IS NULL AND tp_triggered=0', (p['id'],))
+            if cur.rowcount:
+                self.event('TAKE PROFIT AUTOMÁTICO', f"#{p['id']} {p['side']} · Kalshi tocó {pct:.2f}% · Meta era {float(target):.2f}%")
+            p['tp_triggered'] = 1
+
+    def manage(self,p,book,signal,remaining):
+        if book.get('ticker') != p['ticker'] or time.monotonic()-book.get('at',0)>5:
+            return
+        try:
+            bids=book.get(p['side'],{}).get('bids',[])
+            price=fill_book(bids,p['quantity']) if bids else None
+        except (ValueError,TypeError,KeyError,ZeroDivisionError):
+            return
+        # No registrar ventas sin liquidez suficiente para toda la posición.
+        if price is None or not math.isfinite(price):
+            return
+        reason=None
+        if self.close_requested:
+            reason='CIERRE MANUAL'
+        elif p.get('tp_triggered'):
+            reason='TAKE PROFIT AUTOMÁTICO'
+        else:
+            entry_cost=p['entry']*p['quantity']/100+p['entry_fee']
+            exit_fee=self.settings['fee_cents_per_contract']*p['quantity']/100
+            net_pct=(((price-p['entry'])*p['quantity']/100-p['entry_fee']-exit_fee)
+                     /entry_cost*100) if entry_cost>0 else 0
+            if p.get('sl_pct') is not None and p['sl_pct'] and net_pct<=-p['sl_pct']+1e-9:
+                reason='STOP LOSS'
+            elif p.get('sl_pct') is None and p.get('sl') and price<=p['entry']-p['sl']:
+                reason='STOP LOSS'
+            elif p['reverse'] and signal in ('UP','DOWN'):
+                if signal!=p['side']:
+                    reason='CAMBIO DE SEÑAL'
+        if reason:
+            self._close(p,price,reason)
+
+    def enter(self,market,book,side,remaining,signal=None):
+        s=self.settings
+        if not self.running or self.close_requested or self.positions() or side not in ('UP','DOWN'):
+            return 'Entradas pausadas o posición en gestión.'
+        if not signal or signal.get('data_valid') is not True:
+            return 'Esperando datos válidos del mercado.'
+        # La dirección de compra es la señal confirmada vigente de la ronda.
+        routes = None
+        if book['ticker']!=market['ticker'] or time.monotonic()-book['at']>5:
+            return 'Libro atrasado; esperando datos actuales.'
+        actual=engine.get_seconds_remaining(market)
+        if actual is None or actual<=0:return 'Fuera de ventana de entrada.'
+        total=self.totals()
+        if s['daily_goal_dollars'] and total['accumulated']>=s['daily_goal_dollars']:
+            return 'Meta de ganancia acumulada alcanzada.'
+        count=self.db.execute('SELECT COUNT(*) FROM trades WHERE ticker=?',(market['ticker'],)).fetchone()[0]
+        if count>=s['max_entries_round']:return 'Máximo de entradas de esta ronda alcanzado.'
+        progression = self.martingale_plan() if isinstance(self,ConnectedBot) else {'enabled':False}
+        allocation = progression['budget'] if progression['enabled'] else total['cash']*s['risk_pct']/100
+        budget = min(s['max_trade_dollars'], max(0.0,total['cash']), allocation)
+        if budget<=0:return 'Saldo disponible agotado.'
+        # En cuenta REAL, el presupuesto dimensiona contratos por el ASK real.
+        # Kalshi calcula/cobra sus propias comisiones; no aplicamos la tarifa
+        # configurable del simulador para bloquear la entrada.
+        entry_fee_rate = 0 if isinstance(self, ConnectedBot) else s['fee_cents_per_contract']
+        sized=size_for_budget(book[side]['asks'],budget,entry_fee_rate,s['max_entry_cents'])
+        if sized is None:return 'No hay contratos ASK disponibles dentro de tu límite de precio.'
+        quantity,price=sized
+        fee=quantity*entry_fee_rate/100
+        cost=price*quantity/100+fee
+        if cost>budget+1e-8 or cost>total['cash']+1e-8:return 'La compra supera el importe o el saldo disponible.'
+        return self._execute_entry(market,book,side,quantity,price,fee,cost,signal,routes)
+
+    def _execute_entry(self,market,book,side,quantity,price,fee,cost,signal,routes):
+        if getattr(self,'access_allowed',None) is not None and not self.access_allowed():
+            self.running=False
+            return 'Acceso inactivo.'
+        s=self.settings
+        self.db.execute('INSERT INTO trades(ticker,side,quantity,entry,entry_fee,opened,reverse,tp_pct,sl_pct) VALUES (?,?,?,?,?,?,?,?,?)',(market['ticker'],side,quantity,price,fee,stamp(),int(s['close_on_reverse']),s['take_profit_pct'],s['stop_loss_pct']))
+        self.event('ENTRADA',f'{side} · {quantity} contratos · {price:.2f} ¢')
+        return 'Entrada registrada.' 
+
+    def _signal_stats_init(self):
+        self.db.execute("""CREATE TABLE IF NOT EXISTS signal_results (
+            ticker TEXT PRIMARY KEY, direction TEXT NOT NULL, close_at REAL NOT NULL,
+            result TEXT, checked_at REAL NOT NULL DEFAULT 0)""")
+
+    def _resolve_signal_results(self):
+        # Poll only expired rounds, without affecting the trading path on API errors.
+        now=time.time()
+        with self.lock:
+            self._signal_stats_init()
+            row=self.db.execute("SELECT ticker FROM signal_results WHERE result IS NULL AND close_at<=? AND checked_at<=? ORDER BY checked_at,close_at LIMIT 1",(now,now-60)).fetchone()
+            if not row: return
+            ticker=row[0]
+            self.db.execute('UPDATE signal_results SET checked_at=? WHERE ticker=?',(now,ticker))
+            self.db.commit()
+        try:
+            m=self.feed.market_details(ticker)
+            if m.get('ticker')==ticker and m.get('status')=='finalized' and m.get('result') in ('yes','no') and not m.get('is_provisional',False):
+                with self.lock:
+                    self.db.execute('UPDATE signal_results SET result=? WHERE ticker=? AND result IS NULL',(m['result'],ticker))
+                    self.db.commit()
+        except Exception:
+            pass  # Pending until the next successful official query.
+
+    def _signal_stats(self):
+        self._signal_stats_init()
+        wins,losses,pending=self.db.execute("""SELECT
+            COALESCE(SUM(CASE WHEN (direction='UP' AND result='yes') OR (direction='DOWN' AND result='no') THEN 1 ELSE 0 END),0),
+            COALESCE(SUM(CASE WHEN (direction='UP' AND result='no') OR (direction='DOWN' AND result='yes') THEN 1 ELSE 0 END),0),
+            COALESCE(SUM(CASE WHEN result IS NULL THEN 1 ELSE 0 END),0) FROM signal_results""").fetchone()
+        return dict(wins=wins,losses=losses,pending=pending)
+
+    def step(self):
+        with self.lock:
+            old_positions=self.positions()
+        observed_markets = {}
+        observed_books = {}
+        for p in old_positions:
+            ticker = p['ticker']
+            try:
+                m = observed_markets.get(ticker)
+                if m is None:
+                    m = self.feed.market_details(ticker)
+                    observed_markets[ticker] = m
+                if m.get('status')=='finalized' and m.get('result') in ('yes','no') and not m.get('is_provisional',False):
+                    won = (p['side']=='UP') == (m['result']=='yes')
+                    with self.lock:
+                        self._close(p,100 if won else 0,'LIQUIDACIÓN OFICIAL',True)
+                    continue
+                rem = engine.get_seconds_remaining(m)
+                if m.get('status') in ('active','open') and rem is not None and rem > 0:
+                    b = observed_books.get(ticker)
+                    if b is None or time.monotonic() - b['at'] > 5:
+                        b = self.feed.book(ticker)
+                        observed_books[ticker] = b
+                    with self.lock:
+                        self._arm_take_profit(p,m,b)
+                        self.manage(p,b,None,engine.get_seconds_remaining(m))
+            except KalshiAPIError as exc:
+                if exc.code != 429:
+                    with self.lock:
+                        self.event('ERROR DE SALIDA', f"#{p['id']} {p['side']} · {exc}")
+            except Exception as exc:
+                with self.lock:
+                    self.event('ERROR DE SALIDA', f"#{p['id']} {p['side']} · {type(exc).__name__}: {exc}")
+        market = self.feed.current(observed_markets)
+        sig = self.feed.signal(market)
+        signal_at = time.monotonic()
+        book = None
+        book_message = None
+        if True:
+            try:
+                book = observed_books.get(market['ticker'])
+                if book is None or time.monotonic() - book['at'] > 5:
+                    book = self.feed.book(market['ticker'])
+            except KalshiAPIError as exc:
+                if exc.code != 429:
+                    raise
+                book_message = f'Libro de órdenes en espera. {exc}'
+        remaining=engine.get_seconds_remaining(market)
+        if remaining is None or remaining<=0 or (book is not None and time.monotonic()-signal_at>5):
+            raise ValueError('Lectura vencida durante la consulta; esperando ronda actual.')
+        with self.lock:
+            row=self.db.execute('SELECT state FROM rounds WHERE ticker=?',(market['ticker'],)).fetchone()
+            state=json.loads(row[0]) if row else engine.new_round_state(market['ticker'],remaining)
+            if state.get('engine_revision') != SIGNAL_ENGINE_REVISION:
+                # Old strategy confirmations cannot authorize a new-strategy
+                # purchase. Trade counts, open positions and their exits stay intact.
+                state = engine.new_round_state(market['ticker'], remaining)
+                state['engine_revision'] = SIGNAL_ENGINE_REVISION
+            engine._confirmation_without_trace(state,sig.get('candidate'),market,remaining,utcnow(),sig)
+            self.db.execute('INSERT OR REPLACE INTO rounds VALUES (?,?)',(market['ticker'],dumps(state)))
+            self._signal_stats_init()
+            if state.get('first_direction') in ('UP','DOWN'):
+                close_at=pd.to_datetime(market.get('close_time'),utc=True,errors='coerce')
+                if not pd.isna(close_at):
+                    self.db.execute('INSERT OR IGNORE INTO signal_results(ticker,direction,close_at) VALUES (?,?,?)',
+                                    (market['ticker'],state['first_direction'],close_at.timestamp()))
+            self.db.commit()
+            active=state.get('active_direction')
+            had_position=bool(self.positions())
+            for p in self.positions():
+                if book is not None and p['ticker']==market['ticker']:
+                    self._arm_take_profit(p,market,book)
+                    self.manage(p,book,active,remaining)
+            if book_message:
+                message=book_message
+            elif had_position:
+                message='Gestión de posición abierta.'
+            elif time.monotonic()<getattr(self,'_enter_block_until',0):
+                message=getattr(self,'_enter_block_msg','Entrada en pausa breve tras un error.')
+            elif active not in ('UP', 'DOWN'):
+                message=state.get('opening_conflict') or 'Esperando señal vigente confirmada de la ronda.'
+            else:
+                try:
+                    message=self.enter(market,book,active,remaining,signal=sig)
+                except Exception as exc:
+                    # Un fallo al comprar no debe congelar los datos del mercado.
+                    message=str(exc) if isinstance(exc, KalshiAPIError) else f'{type(exc).__name__}: {exc}'
+                    if not isinstance(exc, KalshiAPIError) or exc.code != 429:
+                        self._enter_block_until=time.monotonic()+20
+                        self._enter_block_msg=message
+                        self.event('ERROR DE ENTRADA',message[:400])
+            if not self.positions() and self.close_requested:
+                self.close_requested=False
+            self.snapshot={'status':'ACTIVO' if self.running else 'PAUSADO','message':message,
+                           'mode':'REAL','signal':active,'candidate':sig.get('candidate'),
+                           'first_signal':state.get('first_direction'),'market':market,'seconds_left':remaining,
+                           'price':sig['price'],'source':sig['price_source'],'quality':sig['quality'],
+                           'rsi':sig['rsi'],'ema':sig['ema'],'metrics':clean_json(sig),'updated':stamp(),
+                           'book':book,'target':engine.get_target_from_market(market),
+                           'price_chart':round_price_chart(market,sig,self.snapshot.get('price_chart')),
+                           'retention':state.get('retention_warning')}
+
+    def loop(self):
+        while not self.stop_event.is_set():
+            try:
+                self.step()
+            except Exception as e:
+                with self.lock:
+                    message = str(e) if isinstance(e, KalshiAPIError) else f'{type(e).__name__}: {e}'
+                    self.snapshot.update(status='SIN DATOS',message=message,signal=None,book=None)
+            try:
+                self._resolve_signal_results()
+            except Exception:
+                pass
+            self.stop_event.wait(2)
+
+    def start_worker(self):
+        # Reruns and concurrent sessions must share one worker per ledger.
+        with self.lock:
+            if self.thread is not None and self.thread.is_alive():
+                return
+            if self.stop_event.is_set():
+                return
+            self.thread=threading.Thread(target=self.loop,name='alpha-real-worker',daemon=True)
+            self.thread.start()
 
     def view(self):
         with self.lock:
-            cards = []
-            orders = self.orders()
-            open_orders = [row for row in orders if row["result"] in ("Abierta", "Por confirmar")]
-            for symbol in self.symbols:
-                recent = self.recent(symbol)
-                wins, losses = recent.count("Ganó"), recent.count("Perdió")
-                cards.append(dict(symbol=symbol, side=self.side.get(symbol),
-                                  accuracy=round(100 * wins / (wins + losses), 1) if wins + losses else None,
-                                  last=self.db.execute("SELECT MAX(minute) FROM signals WHERE symbol=?",
-                                                       (symbol,)).fetchone()[0],
-                                  wins=wins, losses=losses, results=recent[::-1], available=symbol in self.available,
-                                  active=any(row["symbol"] == symbol for row in open_orders)))
-            return dict(source="IQ Option · Binarias OTC · 1 minuto · Cuenta de práctica",
-                        running=self.running, ready=self.connected and not self.unknown(),
-                        status=self.status, cash=self.cash, profit=sum(row["pnl"] or 0 for row in orders),
-                        open=len(open_orders), charts=self.charts.copy(), cards=cards, trades=[dict(row) for row in orders[:100]],
-                        config=self.settings.copy())
+            result=dict(self.snapshot)
+            result['signal_stats']=self._signal_stats()
+            result.update(running=self.running,pause_reason=self.pause_reason,close_requested=self.close_requested,settings=self.settings.copy(),
+                          positions=self.positions(),totals=self.totals(),
+                          trades=[dict(r) for r in self.db.execute('SELECT * FROM trades ORDER BY id DESC LIMIT 200')],
+                          events=[dict(r) for r in self.db.execute('SELECT * FROM events ORDER BY id DESC LIMIT 60')])
+            result['account_note']='Capital inicial configurable con entradas pausadas y sin posición. Operaciones anteriores conservadas en el historial.'
+            result['rounds']=[{'ticker':r['ticker'],**json.loads(r['state'])} for r in self.db.execute('SELECT * FROM rounds ORDER BY rowid DESC LIMIT 50')]
+            return clean_json(result)
 
-    def recent(self, symbol):
-        return [row[0] for row in self.db.execute("""SELECT result FROM signals
-            WHERE symbol=? AND result IN ('Ganó','Perdió','Empate')
-            ORDER BY minute DESC LIMIT 20""", (symbol,))]
 
-    def export(self):
-        with self.lock:
-            rows = self.orders()
-        output = io.StringIO()
-        columns = ("symbol", "opened", "side", "stake", "result", "order_id", "pnl", "level")
-        writer = csv.DictWriter(output, columns, extrasaction="ignore")
-        writer.writeheader()
-        writer.writerows(dict(row) for row in rows)
-        return output.getvalue()
-
-    def collect(self, minute, history_by_symbol):
-        with self.lock, self.db:
-            self.minute = minute
-            self.side.clear()
-            candidates = []
-            for symbol, history in history_by_symbol.items():
-                self.charts[symbol] = [vars(bar) for bar in history[-30:]]
-                bars = {bar.time: bar for bar in history}
-                pending_signals = self.db.execute(
-                    "SELECT minute,side,entry FROM signals WHERE symbol=? AND result IS NULL AND minute<?",
-                    (symbol, minute)).fetchall()
-                for first in pending_signals:
-                    closed = bars.get(first["minute"])
-                    if closed:
-                        result = outcome(first["side"], first["entry"], closed.close)
-                        self.db.execute("UPDATE signals SET result=? WHERE symbol=? AND minute=?",
-                                        (result, symbol, first["minute"]))
-                reading = signal([bar for bar in history if bar.time < minute], minute)
-                if not reading or minute not in bars:
-                    continue
-                side, strength = reading
-                self.side[symbol] = side
-                inserted = self.db.execute("INSERT OR IGNORE INTO signals VALUES(?,?,?,?,NULL)",
-                                           (symbol, minute, side, bars[minute].open))
-                if not inserted.rowcount:
-                    continue
-                recent = self.recent(symbol)
-                wins = recent.count("Ganó")
-                rank = (wins + 1) / (wins + recent.count("Perdió") + 2)
-                candidates.append((rank, strength, symbol, side))
-            candidates.sort(key=lambda row: (-row[0], -row[1], row[2]))
-            return [(symbol, side) for _, _, symbol, side in candidates]
-
-    def close_orders(self, connection):
-        with self.lock:
-            ids = [row["order_id"] for row in self.orders() if row["result"] == "Abierta"]
-        if not ids:
+class KalshiAPIError(ValueError):
+    def __init__(self, code, where='', detail=''):
+        self.code=code
+        if code in (401, 403):
+            super().__init__(f'Kalshi rechazó la autenticación o los permisos (HTTP {code}). Revisa el API Key ID y su clave privada de producción.')
             return
-        results = connection.call("closed", ids)
-        with self.lock, self.db:
-            for order_id, pnl in results.items():
-                value = money(pnl)
-                result = "Ganó" if value > 0 else "Perdió" if value < 0 else "Empate"
-                self.db.execute("UPDATE trades SET result=?,pnl=? WHERE order_id=? AND result='Abierta'",
-                                (result, float(value), order_id))
-            self.check_limits()
+        extra=(' ['+where+']' if where else '')+((' '+detail) if detail else '')
+        super().__init__('Kalshi limita las consultas (HTTP 429). Se esperará antes de reintentar; no necesitas generar otra clave por este error.' if code==429 else f'Kalshi respondió HTTP {code}{extra}. Revisa permisos, entorno y disponibilidad de la API.')
 
-    def check_limits(self):
-        profit = money(self.db.execute("SELECT COALESCE(SUM(pnl),0) FROM trades WHERE id>?",
-                                       (self.session_start,)).fetchone()[0])
-        target, loss = money(self.settings["target"]), money(self.settings["loss"])
-        if self.running and ((target and profit >= target) or (loss and profit <= -loss)):
-            self.running = False
-            self.status = "Límite de la sesión alcanzado."
 
-    def place(self, connection, minute, candidates):
-        for symbol, side in candidates:
-            with self.lock:
-                if not self.running or self.unknown():
-                    break
-                self.check_limits()
-                if not self.running:
-                    break
-                settings = self.settings
-                if not settings["auto"] and symbol != settings["fixed"]:
-                    continue
-                active = [row for row in self.orders() if row["result"] == "Abierta"]
-                if len(active) >= settings["maximum"]:
-                    break
-                if any(row["symbol"] == symbol for row in active):
-                    continue
-                last = self.db.execute("""SELECT result,level FROM trades
-                    WHERE symbol=? AND result IN ('Ganó','Perdió','Empate') ORDER BY id DESC LIMIT 1""",
-                    (symbol,)).fetchone()
-                step = last["level"] + 1 if last and last["result"] == "Perdió" and last["level"] < settings["steps"] else 0
-                stake = money(settings["stake"]) * 2 ** step
-                if self.cash is None or stake > money(self.cash):
-                    continue
-                if time.time() >= minute + 19:
-                    break
-                with self.db:
-                    pending = self.db.execute("INSERT OR IGNORE INTO trades(symbol,opened,side,stake,result,level) VALUES(?,?,?,?,?,?)",
-                                              (symbol, minute, side, float(stake), "Por confirmar", step))
-                    if not pending.rowcount:
-                        continue
-                    row_id = pending.lastrowid
+class KalshiAccount:
+    BASES={'live':'https://external-api.kalshi.com/trade-api/v2'}
+    def __init__(self,environment,key_id,pem,transport=None):
+        try:
+            from cryptography.hazmat.primitives import serialization
+            from cryptography.hazmat.primitives.asymmetric import rsa,ed25519
+        except ImportError:
+            raise ValueError('Falta la dependencia cryptography en el servidor. Añade cryptography>=43,<47 a requirements.txt y vuelve a desplegar la app.') from None
+        if environment not in self.BASES:raise ValueError('Selecciona REAL para conectar tu cuenta de Kalshi.')
+        if not isinstance(key_id,str) or not key_id.strip() or len(key_id)>200:raise ValueError('API Key ID inválido.')
+        if not isinstance(pem,str) or not pem.strip() or len(pem)>16000:raise ValueError('Clave PEM inválida.')
+        # Accept escaped line breaks in pasted PEMs as well as ordinary multiline text.
+        pem = pem.replace(r'\r\n', '\n').replace(r'\n', '\n').strip()
+        try:self._key=serialization.load_pem_private_key(pem.encode(),password=None)
+        except Exception:raise ValueError('La clave privada no es un PEM válido sin contraseña.') from None
+        if not isinstance(self._key,(rsa.RSAPrivateKey,ed25519.Ed25519PrivateKey)):raise ValueError('La API requiere RSA o Ed25519.')
+        self.environment=environment;self._key_id=key_id.strip();self._transport=transport
+        self._balance_lock=threading.RLock();self._request_lock=threading.RLock()
+        self._balance_value=None;self._balance_time=0
+        self._retry_deadlines = {}
+        self._retry_delays = {}
+        self.identity=hashlib.sha256((environment+':'+self._key_id).encode()).hexdigest()[:24]
+
+    @property
+    def retry_at(self):
+        return self._retry_deadlines.get('balance', 0)
+
+    def request(self,method,path,params=None,body=None):
+        # These are the order-write and balance endpoints used by this client.
+        bucket = {
+            ('GET', '/portfolio/balance'): 'balance',
+            ('POST', '/portfolio/events/orders'): 'write',
+        }.get((method, path), 'read')
+        with self._request_lock:
+            remaining = self._retry_deadlines.get(bucket, 0) - time.monotonic()
+            if remaining > 0:
+                error = KalshiAPIError(429)
+                error.args = (f'Kalshi limitó las consultas (HTTP 429). Reintento en {math.ceil(remaining)} s.',)
+                raise error
             try:
-                order_id = connection.call("buy", float(stake), symbol, side, minute, minute + SECOND)
-            except RejectedOrder as exc:
-                with self.lock, self.db:
-                    self.db.execute("UPDATE trades SET result='Rechazada' WHERE id=?", (row_id,))
-                    self.status = str(exc)
+                result = self._request_once(method,path,params,body)
+            except KalshiAPIError as exc:
+                if exc.code == 429:
+                    delay = min(30, self._retry_delays.get(bucket, 1) * 2)
+                    self._retry_delays[bucket] = delay
+                    retry_after = getattr(exc, 'retry_after', 0)
+                    if math.isfinite(retry_after):
+                        delay = max(delay, retry_after)
+                    self._retry_deadlines[bucket] = time.monotonic() + delay
+                raise
+            self._retry_delays.pop(bucket, None)
+            self._retry_deadlines.pop(bucket, None)
+            return result
+
+    def signed_headers(self, method, path):
+        import base64
+        from cryptography.hazmat.primitives import hashes
+        from cryptography.hazmat.primitives.asymmetric import padding,ed25519
+        timestamp=str(int(time.time()*1000))
+        message=(timestamp+method+path).encode()
+        signature=(self._key.sign(message) if isinstance(self._key,ed25519.Ed25519PrivateKey) else
+                   self._key.sign(message,padding.PSS(mgf=padding.MGF1(hashes.SHA256()),salt_length=hashes.SHA256().digest_size),hashes.SHA256()))
+        return {'KALSHI-ACCESS-KEY':self._key_id,'KALSHI-ACCESS-TIMESTAMP':timestamp,
+                 'KALSHI-ACCESS-SIGNATURE':base64.b64encode(signature).decode(),
+                 'Content-Type':'application/json','User-Agent':'JCAlphaEdge/connected'}
+    def _request_once(self,method,path,params=None,body=None):
+        if not path.startswith('/') or '..' in path or '?' in path:raise ValueError('Ruta de API inválida.')
+        headers = self.signed_headers(method, '/trade-api/v2' + path)
+        if self._transport:return self._transport(method,path,params,body,headers)
+        url=self.BASES[self.environment]+path
+        if params:url+='?'+urlencode(params)
+        data=None if body is None else dumps(body).encode()
+        try:
+            with urlopen(Request(url,headers=headers,data=data,method=method),timeout=8) as response:
+                result=json.load(response)
+        except HTTPError as exc:
+            try:detail=exc.read().decode('utf-8','replace').replace('\n',' ')[:300]
+            except Exception:detail=''
+            error=KalshiAPIError(exc.code,method+' '+path,detail)
+            try:error.retry_after=float(exc.headers.get('Retry-After',0))
+            except (ValueError,TypeError,AttributeError):error.retry_after=0
+            raise error from None
+        except Exception:raise ValueError('Sin respuesta verificable de Kalshi; se comprobará la orden antes de continuar.') from None
+        if not isinstance(result,dict):raise ValueError('Respuesta de API inválida.')
+        return result
+    def pages(self,path,key,params=None):
+        params=dict(params or {});params['limit']=200;items=[]
+        for _ in range(50):
+            data=self.request('GET',path,params)
+            if not isinstance(data.get(key),list):raise ValueError('Respuesta incompleta de Kalshi.')
+            items.extend(data[key]);cursor=data.get('cursor')
+            if not cursor:return items
+            params['cursor']=cursor
+        raise ValueError('Consulta demasiado extensa; no se supone un resultado incompleto.')
+    def balance(self):
+        with self._balance_lock:
+            if self._balance_value is not None and time.monotonic()-self._balance_time<5:
+                return self._balance_value
+            value=_plan_number(self.request('GET','/portfolio/balance').get('balance'))
+            if value is None or value<0:raise ValueError('Saldo de Kalshi no verificable.')
+            self._balance_value=value/100;self._balance_time=time.monotonic()
+            return self._balance_value
+    def order(self,intent):
+        if intent['order_id']:
+            return self.request('GET','/portfolio/orders/'+quote(intent['order_id'],safe=''))['order']
+        for order in self.pages('/portfolio/orders','orders',{'ticker':intent['ticker']}):
+            if order.get('client_order_id')==intent['client_id']:return order
+        return None
+
+
+class KalshiOrderBookStream:
+    """Maintain one active market per account, using snapshots and ordered deltas."""
+
+    URL = 'wss://external-api-ws.kalshi.com/trade-api/ws/v2'
+    PATH = '/trade-api/ws/v2'
+
+    def __init__(self, account, stop_event):
+        self.account = account
+        self.stop_event = stop_event
+        self.retired = threading.Event()
+        self.lock = threading.Lock()
+        self.ticker = None
+        self.thread = None
+        self.book = None
+
+    def select(self, ticker):
+        with self.lock:
+            if self.ticker != ticker:
+                self.ticker = ticker
+                self.book = None
+            if self.thread is None and not self.stop_event.is_set():
+                self.thread = threading.Thread(target=self._run, name='kalshi-orderbook', daemon=True)
+                self.thread.start()
+
+    def latest(self, ticker):
+        with self.lock:
+            if self.ticker != ticker or self.book is None:
+                return None
+            if time.monotonic() - self.book['at'] > 5:
+                return None
+            return self.book
+
+    def _run(self):
+        from websockets.sync.client import connect
+        from websockets.exceptions import WebSocketException
+
+        delay = 1
+        while not self.stop_event.is_set() and not self.retired.is_set():
+            with self.lock:
+                ticker = self.ticker
+            try:
+                headers = self.account.signed_headers('GET', self.PATH)
+                with connect(self.URL, additional_headers=headers, open_timeout=5,
+                             close_timeout=1, ping_interval=10, ping_timeout=5) as socket:
+                    socket.send(dumps({'id': 1, 'cmd': 'subscribe', 'params': {
+                        'channels': ['orderbook_delta'], 'market_ticker': ticker}}))
+                    for book in self._updates(socket, ticker):
+                        with self.lock:
+                            if self.ticker != ticker:
+                                break
+                            self.book = book
+                        delay = 1
+            except (OSError, WebSocketException, ValueError, ArithmeticError, KeyError, TypeError):
+                with self.lock:
+                    self.book = None
+                    same_market = self.ticker == ticker
+                if same_market:
+                    self.retired.wait(delay)
+                    delay = min(30, delay * 2)
+            finally:
+                with self.lock:
+                    self.book = None
+
+    def _updates(self, socket, ticker):
+        levels = None
+        last_seq = None
+        sid = None
+        started = time.monotonic()
+        while not self.stop_event.is_set() and not self.retired.is_set():
+            with self.lock:
+                if self.ticker != ticker:
+                    return
+            try:
+                update = json.loads(socket.recv(timeout=1))
+            except TimeoutError:
+                if levels is None and time.monotonic() - started > 7:
+                    raise ValueError('Kalshi no envió el libro inicial.')
                 continue
-            with self.lock, self.db:
-                self.db.execute("UPDATE trades SET order_id=?,result='Abierta' WHERE id=?", (order_id, row_id))
-                self.cash = float(money(self.cash) - stake)
-                self.status = f"Orden de práctica confirmada · {symbol} {side} · #{order_id}"
-HTML = """<!doctype html>
+            if not isinstance(update, dict):
+                raise ValueError('Mensaje WebSocket inválido.')
+            kind = update.get('type')
+            if kind == 'error':
+                raise ValueError('Kalshi rechazó la suscripción al libro.')
+            if kind not in ('orderbook_snapshot', 'orderbook_delta'):
+                continue
+            data = update['msg']
+            seq = update['seq']
+            if data['market_ticker'] != ticker or type(seq) is not int:
+                raise ValueError('Libro de Kalshi fuera de la suscripción.')
+            if kind == 'orderbook_snapshot':
+                sid = update['sid']
+                levels = {
+                    side: dict(MarketData._levels(data.get(side + '_dollars_fp'), dollar=True))
+                    for side in ('yes', 'no')
+                }
+            else:
+                if levels is None or update['sid'] != sid or seq != last_seq + 1:
+                    raise ValueError('Secuencia incompleta en el libro de Kalshi.')
+                side = levels[data['side']]
+                price = float(Decimal(data['price_dollars']) * 100)
+                delta = float(Decimal(data['delta_fp']))
+                size = side.get(price, 0) + delta
+                if not 0 <= price <= 100 or not math.isfinite(size) or size < -1e-8:
+                    raise ValueError('Nivel inválido en el libro de Kalshi.')
+                if size > 1e-8:
+                    side[price] = size
+                else:
+                    side.pop(price, None)
+            last_seq = seq
+            age = time.time() - float(update['sending_ts_ms']) / 1000
+            if not math.isfinite(age) or age < -5:
+                raise ValueError('Hora inválida en el libro de Kalshi.')
+            book = MarketData.format_book(ticker, sorted(levels['yes'].items(), reverse=True),
+                                          sorted(levels['no'].items(), reverse=True),
+                                          time.monotonic() - max(0, age))
+            yield {**book, 'source': 'websocket'}
+
+
+class AccountMarketData(MarketData):
+    def __init__(self, account):
+        super().__init__()
+        self.account = account
+        self.stream = None
+        self.metadata = None
+        self.metadata_at = 0
+
+    def get(self,path,params=None):
+        return self.account.request('GET',path,params)
+
+    def current(self, observed_markets=None):
+        market = super().current(observed_markets)
+        if self.stream:
+            self.stream.select(market['ticker'])
+        return market
+
+    def market_details(self, ticker):
+        book = self.stream.latest(ticker) if self.stream else None
+        if (book is not None and self.metadata and self.metadata['ticker'] == ticker
+                and time.monotonic() - self.metadata_at < 10
+                and engine.get_seconds_remaining(self.metadata)):
+            quote_fields = {}
+            for side, field in (('UP', 'yes'), ('DOWN', 'no')):
+                for kind in ('bid', 'ask'):
+                    prices = book[side][kind + 's']
+                    quote_fields[field + '_' + kind + '_dollars'] = prices[0][0] / 100 if prices else None
+                    quote_fields[field + '_' + kind] = None
+            return {**self.metadata, **quote_fields}
+        result = super().market_details(ticker)
+        self.metadata = result
+        self.metadata_at = time.monotonic()
+        return result
+
+    def book(self, ticker):
+        streamed = self.stream.latest(ticker) if self.stream else None
+        return streamed if streamed is not None else super().book(ticker)
+
+
+class ConnectedBot(Bot):
+    """Separate account ledger. Only confirmed exchange fills create/close trades."""
+    def __init__(self,db_path,account):
+        self.credentials_lock = threading.RLock()
+        self.auth_error = None
+        self.account=account;self.account_cash=account.balance();self.balance_at=time.monotonic()
+        super().__init__(db_path,AccountMarketData(account))
+        self.feed.stream = KalshiOrderBookStream(account, self.stop_event)
+        self.db.execute('''CREATE TABLE IF NOT EXISTS account_orders(
+            client_id TEXT PRIMARY KEY, ticker TEXT NOT NULL, action TEXT NOT NULL,
+            side TEXT NOT NULL, order_id TEXT, status TEXT NOT NULL, plan TEXT NOT NULL,
+            created TEXT NOT NULL)''')
+        self.db.commit()
+    def pending_orders(self):
+        return [dict(r) for r in self.db.execute("SELECT * FROM account_orders WHERE status='pending' ORDER BY rowid")]
+    def totals(self):
+        result=super().totals()
+        result['allocated_cash']=result['cash'];result['account_cash']=self.account_cash
+        result['cash']=max(0,min(result['cash'],self.account_cash))
+        return result
+    def save_settings(self,raw):
+        if self.pending_orders():raise ValueError('Primero se debe confirmar la orden pendiente de Kalshi.')
+        super().save_settings(raw)
+    def command(self, name):
+        with self.credentials_lock, self.lock:
+            if name == 'start':
+                self.reconcile_orders()
+                if self.pending_orders():
+                    raise ValueError('Hay una orden sin confirmar. El bot la comprobará antes de iniciar.')
+                self.account_cash = self.account.balance()
+                self.balance_at = time.monotonic()
+                self.auth_error = None
+                if self.account_cash <= 0:
+                    raise ValueError('Kalshi confirmó un saldo disponible de $0.00.')
+            super().command(name)
+    def _position_check(self,ticker,expected):
+        rows=self.account.pages('/portfolio/positions','market_positions',{'ticker':ticker})
+        actual=sum(float(r.get('position_fp',r.get('position',0))) for r in rows if r.get('ticker')==ticker)
+        if abs(actual-expected)>1e-6:
+            reason = f'Posición distinta en {ticker}. Kalshi: {actual:g} contratos. Bot: {expected:g} contratos.'
+            if self.running or self.pause_reason != reason:
+                self.event('PAUSA DE ENTRADAS', reason)
+            self.running=False
+            self.pause_reason=reason
+            raise ValueError(reason)
+        resting=self.account.pages('/portfolio/orders','orders',{'ticker':ticker,'status':'resting'})
+        if resting:raise ValueError('Hay órdenes abiertas en ese mercado; no se mezclan con las órdenes de JC.')
+    def _intent(self,action,side,ticker,count,limit,plan):
+        import uuid
+        if self.pending_orders():raise ValueError('Esperando confirmación de la orden anterior.')
+        client_id=str(uuid.uuid4());yes_price=limit if side=='UP' else 100-limit
+        book_side=('bid' if side=='UP' else 'ask') if action=='buy' else ('ask' if side=='UP' else 'bid')
+        body={'ticker':ticker,'client_order_id':client_id,'side':book_side,
+              'count':format(Decimal(str(count)),'.2f'),'price':format(Decimal(str(yes_price))/100,'.4f'),
+              'time_in_force':'fill_or_kill' if action=='buy' else 'immediate_or_cancel',
+              'self_trade_prevention_type':'taker_at_cross','reduce_only':action=='sell',
+              'cancel_order_on_pause':True}
+        plan={**plan,'body':body}
+        self.db.execute('INSERT INTO account_orders VALUES (?,?,?,?,?,?,?,?)',
+                        (client_id,ticker,action,side,None,'pending',dumps(plan),stamp()))
+        self.db.commit() # Journal BEFORE the only POST: an ambiguous response is never resubmitted.
+        try:
+            reply=self.account.request('POST','/portfolio/events/orders',body=body)
+            oid=reply.get('order_id') or (reply.get('order') or {}).get('order_id')
+            if oid:
+                self.db.execute('UPDATE account_orders SET order_id=? WHERE client_id=?',(oid,client_id));self.db.commit()
+        except KalshiAPIError as exc:
+            if exc.code in (400,401,403,404,422,429):
+                self.db.execute("UPDATE account_orders SET status='rejected' WHERE client_id=?",(client_id,));self.db.commit()
+            raise
+        self.reconcile_orders()
+    def reconcile_orders(self):
+        with self.lock:
+            return self._reconcile_orders_locked()
+    def _reconcile_orders_locked(self):
+        for intent in self.pending_orders():
+            order=self.account.order(intent)
+            if order is None:continue # Unknown is not zero fills. Never issue another order.
+            oid=order.get('order_id')
+            if oid:
+                self.db.execute('UPDATE account_orders SET order_id=? WHERE client_id=?',(oid,intent['client_id']));self.db.commit()
+            if order.get('status') not in ('executed','canceled','cancelled'):continue
+            count=_plan_number(order.get('fill_count_fp',order.get('fill_count')))
+            if count is None or count<0:raise ValueError('Cantidad ejecutada no verificable.')
+            fills=self.account.pages('/portfolio/fills','fills',{'order_id':oid}) if count else []
+            units=Decimal('0');value=Decimal('0');fees=Decimal('0');seen=set()
+            for fill in fills:
+                if fill.get('order_id')!=oid:continue
+                fid=fill.get('fill_id') or fill.get('trade_id')
+                if not fid or fid in seen:continue
+                seen.add(fid)
+                q=Decimal(str(fill.get('count_fp',fill.get('count'))))
+                yes=Decimal(str(fill['yes_price_dollars']))
+                fee=Decimal(str(fill['fee_cost']))
+                if not q.is_finite() or q<=0 or not yes.is_finite() or not 0<=yes<=1 or not fee.is_finite() or fee<0:
+                    raise ValueError('Detalle de ejecución inválido.')
+                units+=q;value+=q*(yes if intent['side']=='UP' else 1-yes);fees+=fee
+            if abs(float(units)-count)>1e-6:continue # Wait for all fills, including partial IOC fills.
+            plan=json.loads(intent['plan'])
+            with self.lock:
+                try:
+                    if count:
+                        price=float(value/units*100)
+                        if intent['action']=='buy':
+                            cur=self.db.execute('''INSERT INTO trades(ticker,side,quantity,entry,entry_fee,opened,tp,sl,exit_seconds,reverse,tp_pct,sl_pct,entry_evidence)
+                                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)''',
+                                (intent['ticker'],intent['side'],count,price,float(fees),intent['created'],0,0,0,
+                                 plan['reverse'],plan['tp_pct'],plan['sl_pct'],dumps({'order_id':oid,'client_order_id':intent['client_id'],'mode':self.account.environment,'martingale_level':plan.get('martingale_level')})))
+                        else:
+                            p=self.db.execute('SELECT * FROM trades WHERE id=? AND closed IS NULL',(plan['trade_id'],)).fetchone()
+                            if p is None or count>p['quantity']+1e-6:raise ValueError('Salida no coincide con la posición registrada.')
+                            portion=count/p['quantity'];entry_fee=p['entry_fee']*portion
+                            pnl=float(value)-(p['entry']*count/100)-entry_fee-float(fees)
+                            if count<p['quantity']-1e-6:
+                                cols=[r[1] for r in self.db.execute('PRAGMA table_info(trades)') if r[1]!='id']
+                                rest=dict(p);rest.update(quantity=p['quantity']-count,entry_fee=p['entry_fee']-entry_fee)
+                                self.db.execute('INSERT INTO trades('+','.join(cols)+') VALUES ('+','.join('?' for _ in cols)+')',[rest[k] for k in cols])
+                            self.db.execute('UPDATE trades SET quantity=?,entry_fee=?,exit=?,exit_fee=?,closed=?,reason=?,pnl=? WHERE id=?',
+                                            (count,entry_fee,price,float(fees),stamp(),plan['reason'],pnl,p['id']))
+                            self._advance_level(p)
+                        self.db.execute('INSERT INTO events(at,kind,message) VALUES (?,?,?)',
+                                        (stamp(),'KALSHI',f"{intent['action'].upper()} {intent['side']} · {count:g} contrato(s) · {price:.2f}¢ · ejecución confirmada"))
+                    self.db.execute("UPDATE account_orders SET status='confirmed' WHERE client_id=?",(intent['client_id'],))
+                    self.db.commit()
+                except Exception:
+                    self.db.rollback();raise
+    def martingale_plan(self):
+        enabled = self.settings['martingale_enabled']
+        maximum = self.settings['martingale_levels']
+        level = min(maximum, max(1, int(self.kv('martingale_level') or 1))) if enabled else 1
+        initial = Decimal(str(self.settings['martingale_initial']))
+        return {'enabled':enabled, 'level':level, 'maximum':maximum,
+                'initial':float(initial), 'budget':float(initial * 2 ** (level-1))}
+
+    def reset_martingale(self):
+        self.put('martingale_level',1)
+
+    def _advance_level(self, position):
+        evidence=json.loads(position['entry_evidence'] or '{}')
+        level=evidence.get('martingale_level')
+        client_id=evidence.get('client_order_id')
+        if not level or not client_id or not self.settings['martingale_enabled']:
+            return
+        rows=self.db.execute('SELECT closed,pnl FROM trades WHERE entry_evidence=?',
+                             (position['entry_evidence'],)).fetchall()
+        if not rows or any(row['closed'] is None for row in rows):
+            return
+        pnl=sum(row['pnl'] or 0 for row in rows)
+        if pnl > 1e-8:
+            self.reset_martingale()
+        elif pnl < -1e-8:
+            if level >= self.settings['martingale_levels']:
+                self.reset_martingale()
+                self.running=False
+                self.pause_reason='Pérdida en el último nivel de la martingala.'
+                self.event('PAUSA DE ENTRADAS', self.pause_reason)
+            else:
+                self.put('martingale_level',level+1)
+
+    def _execute_entry(self,market,book,side,quantity,price,fee,cost,signal,current_routes):
+        if self.pending_orders():return 'Esperando confirmación de Kalshi; no se repite la compra.'
+        self.account_cash=self.account.balance();self.balance_at=time.monotonic()
+        progression=self.martingale_plan()
+        cash=min(self.totals()['cash'],self.account_cash)
+        allocation=progression['budget'] if progression['enabled'] else cash*self.settings['risk_pct']/100
+        budget=min(self.settings['max_trade_dollars'],cash,allocation)
+        limit=int(self.settings['max_entry_cents'])
+        self._position_check(market['ticker'],0)
+        fresh=self.feed.book(market['ticker'])
+        if engine.get_seconds_remaining(market)<=0 or time.monotonic()-fresh['at']>5:return 'Ronda o libro vencido.'
+        # Recalcular con el libro fresco: el tope es el precio configurado,
+        # y el presupuesto se calcula al ASK real, sin reserva ficticia de fees.
+        fresh_asks=[x for x in fresh[side]['asks'] if x[0]<=limit]
+        sized=size_for_budget(fresh_asks,budget,0,limit)
+        if sized is None:return 'No hay contratos disponibles al precio máximo configurado.'
+        qty,avg_price=sized
+        if fill_book(fresh_asks,qty,limit) is None:return 'La liquidez cambió; se espera el siguiente libro.'
+        plan={'reverse':self.settings['close_on_reverse'],'tp_pct':self.settings['take_profit_pct'],
+              'sl_pct':self.settings['stop_loss_pct'],'budget':budget,
+              'martingale_level':progression['level'] if progression['enabled'] else None}
+        access_allowed = getattr(self, 'access_allowed', None)
+        if access_allowed is not None and not access_allowed():
+            self.running = False
+            return 'Acceso inactivo. Entradas pausadas.'
+        # Revalidar con las mismas reglas de confirmación de la ronda.
+        latest = self.feed.signal(market)
+        remaining = engine.get_seconds_remaining(market)
+        if (latest.get('data_valid') is not True or remaining is None or remaining <= 0
+                or time.monotonic() - fresh['at'] > 5):
+            return 'La señal o el libro cambió; esperando lectura vigente.'
+        row = self.db.execute('SELECT state FROM rounds WHERE ticker=?', (market['ticker'],)).fetchone()
+        state = json.loads(row[0]) if row else {}
+        if state.get('engine_revision') != SIGNAL_ENGINE_REVISION:
+            return 'Esperando señal vigente confirmada de la ronda.'
+        engine._confirmation_without_trace(state, latest.get('candidate'), market, remaining, utcnow(), latest)
+        if state.get('active_direction') != side:
+            return 'La señal cambió; esperando lectura vigente.'
+        self._intent('buy',side,market['ticker'],qty,limit,plan)
+        return 'Compra enviada a Kalshi; se registra únicamente lo ejecutado.'
+    def _close(self,p,price,reason,settlement=False):
+        if self.pending_orders():return
+        if settlement:
+            records=self.account.pages('/portfolio/settlements','settlements',{'ticker':p['ticker']})
+            if not any(r.get('ticker')==p['ticker'] for r in records):return
+            # Parent called this only after nonprovisional official yes/no result.
+            pnl=(price-p['entry'])*p['quantity']/100-p['entry_fee']
+            self.db.execute('UPDATE trades SET exit=?,exit_fee=0,closed=?,reason=?,pnl=? WHERE id=? AND closed IS NULL',
+                            (price,stamp(),reason,pnl,p['id']))
+            self._advance_level(p);self.db.commit();return
+        expected=p['quantity']*(1 if p['side']=='UP' else -1)
+        self._position_check(p['ticker'],expected)
+        limit=max(.01,min(99.99,math.floor(price*100)/100))
+        self._intent('sell',p['side'],p['ticker'],p['quantity'],limit,{'trade_id':p['id'],'reason':reason})
+    def step(self):
+        with self.credentials_lock:
+            try:
+                self._step_connected()
+            except KalshiAPIError as exc:
+                if exc.code in (401, 403):
+                    with self.lock:
+                        self.running = False
+                        self.auth_error = str(exc)
+                        self.pause_reason = self.auth_error
+                raise
+
+    def _step_connected(self):
+        with self.lock:
+            access_allowed = getattr(self, 'access_allowed', None)
+            if self.running and access_allowed is not None and not access_allowed():
+                self.running = False
+                self.pause_reason = 'Acceso inactivo. Entradas pausadas.'
+            try:
+                self.reconcile_orders()
+            except KalshiAPIError as exc:
+                if exc.code != 429:
+                    raise
+            try:
+                self.account_cash=self.account.balance();self.balance_at=time.monotonic()
+                self.auth_error = None
+            except KalshiAPIError as exc:
+                if exc.code != 429:
+                    raise
+        super().step()
+    def view(self):
+        result=super().view()
+        if self.pending_orders():result['message']='Orden de Kalshi pendiente de confirmar; no se enviará otra hasta resolverla.'
+        result.update(mode='REAL',
+                      execution_mode=self.account.environment,pending_orders=len(self.pending_orders()),
+                      account_balance=None if self.auth_error else self.account_cash,account_balance_age=max(0,time.monotonic()-self.balance_at))
+        return result
+
+
+
+def _portal_connect(root, client, cash):
+    """Keep the authenticated portal member's ledger when their key changes."""
+    with root.lock:
+        registry = getattr(root, 'connected_accounts', {})
+        root.connected_accounts = registry
+        base = Path(root.db.execute('PRAGMA database_list').fetchone()[2])
+        saved = root.kv('portal_kalshi_ledger')
+        exact = base.with_name(base.stem + '.kalshi-' + client.identity + '.sqlite3')
+        if saved:
+            if Path(saved).name != saved or not saved.startswith(base.stem + '.kalshi-') or not saved.endswith('.sqlite3'):
+                raise ValueError('El historial de Kalshi asignado al usuario es inválido.')
+            path = base.with_name(saved)
+            if not path.is_file():
+                raise ValueError('No se encontró el historial asignado. Comprueba el volumen del portal.')
+        else:
+            existing = sorted(base.parent.glob(base.stem + '.kalshi-*.sqlite3'))
+            if not exact.exists() and len(existing) > 1:
+                raise ValueError('Hay varios historiales anteriores. Conecta primero con la clave de uno de ellos para seleccionar su historial.')
+            path = exact if exact.exists() or not existing else existing[0]
+
+        current = getattr(root, 'portal_connection', None)
+        if current is None and registry:
+            current = next((bot for bot in registry.values()
+                            if Path(bot.db.execute('PRAGMA database_list').fetchone()[2]) == path), None)
+            if current is None or len(registry) > 1:
+                raise ValueError('Hay conexiones anteriores en memoria. Reinicia el servicio antes de cambiar la clave.')
+        old_id = current.account.identity if current else root.kv('portal_kalshi_key')
+        if old_id is None:
+            old_id = path.stem.rsplit('.kalshi-', 1)[-1]
+
+        locks = root.portal_account_locks
+        locks.mkdir(parents=True, exist_ok=True)
+        new_lock = None
+        if current is None or old_id != client.identity:
+            new_lock = _lock_kalshi_file(locks / (client.identity + '.lock'))
+        created = current is None
+        linked = current
+        try:
+            if created:
+                linked = ConnectedBot(path, client)
+            with linked.credentials_lock, linked.lock:
+                if linked.running:
+                    raise ValueError('Pulsa PAUSAR antes de renovar la clave. Las posiciones pueden seguir abiertas.')
+                if old_id != client.identity:
+                    previous_order = linked.db.execute(
+                        'SELECT order_id, client_id, ticker FROM account_orders '
+                        'WHERE order_id IS NOT NULL ORDER BY rowid DESC LIMIT 1'
+                    ).fetchone()
+                    if previous_order:
+                        try:
+                            order = client.order({'order_id': previous_order[0]})
+                        except KalshiAPIError as exc:
+                            if exc.code != 404:
+                                raise
+                            order = None
+                        if not isinstance(order, dict) or (
+                            order.get('order_id'), order.get('client_order_id'), order.get('ticker')
+                        ) != tuple(previous_order):
+                            raise ValueError('Kalshi no pudo verificar que la clave nueva tenga acceso al historial de esta cuenta.')
+                    elif linked.positions() or linked.pending_orders():
+                        raise ValueError('El bot tiene posiciones u órdenes pendientes registradas. Falta una orden previa para verificar la cuenta con esta clave.')
+                if created:
+                    linked.access_allowed = getattr(root, 'access_allowed', None)
+                    if not linked.kv('account_configured'):
+                        linked.settings = dict(root.settings)
+                        linked.put('settings', linked.settings)
+                        linked.put('account_configured', True)
+                        linked.db.commit()
+                with root.db:
+                    for name, value in (('portal_kalshi_ledger', path.name), ('portal_kalshi_key', client.identity)):
+                        root.db.execute('INSERT OR REPLACE INTO kv VALUES (?,?)', (name, dumps(value)))
+                if not created:
+                    linked.feed.stream.retired.set()
+                    linked.account = client
+                    linked.feed = AccountMarketData(client)
+                    linked.feed.stream = KalshiOrderBookStream(client, linked.stop_event)
+                linked.account_cash = cash
+                linked.balance_at = time.monotonic()
+                linked.auth_error = None
+                if new_lock:
+                    previous_lock = getattr(linked, '_process_lock', None)
+                    linked._process_lock = new_lock
+                    new_lock = None
+                    if previous_lock:
+                        previous_lock.close()
+                registry.clear()
+                registry[client.identity] = linked
+                root.portal_connection = linked
+                if created:
+                    linked.start_worker()
+            return linked
+        except Exception:
+            if created and linked is not None and getattr(root, "portal_connection", None) is not linked:
+                linked.db.close()
+            raise
+        finally:
+            if new_lock:
+                new_lock.close()
+
+
+def _lock_kalshi_file(path):
+    held = open(path, 'a+')
+    try:
+        if os.name == 'nt':
+            import msvcrt
+            held.write('0')
+            held.flush()
+            held.seek(0)
+            msvcrt.locking(held.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        held.close()
+        raise ValueError('Esta clave de Kalshi ya está en uso en otra conexión.') from None
+    return held
+
+
+def _connect_kalshi(controller,payload):
+    if time.monotonic()<getattr(controller,'connect_retry_at',0):
+        raise ValueError(f'Espera {math.ceil(controller.connect_retry_at-time.monotonic())} segundos antes de volver a conectar (HTTP 429).')
+    controller.connection_stage='validar el modo y el estado del bot'
+    portal = getattr(controller.connection_root, 'portal_account_locks', None) is not None
+    if not portal and isinstance(controller.bot,ConnectedBot) and (controller.bot.running or controller.bot.positions()):
+        raise ValueError('Pausa las entradas y espera a no tener posiciones antes de reconectar la cuenta.')
+    if not portal and isinstance(controller.bot,ConnectedBot) and controller.bot.pending_orders():raise ValueError('Hay órdenes pendientes; espera a la comprobación automática.')
+    env=payload.get('environment')
+    if env!='live' or payload.get('accept_real') is not True:raise ValueError('Marca la casilla de cuenta real para conectar ese entorno.')
+    controller.connection_stage='cargar las dependencias y la clave privada'
+    client=KalshiAccount(env,payload.get('key_id'),payload.get('pem'))
+    controller.connection_stage='firmar la solicitud y consultar el saldo en Kalshi'
+    try:
+        cash=client.balance() # Read only: connecting never submits an order.
+    except KalshiAPIError as exc:
+        if exc.code==429:controller.connect_retry_at=client.retry_at
+        raise
+    if portal:
+        controller.bot = _portal_connect(controller.connection_root, client, cash)
+        return {'message': f'Claves validadas en Kalshi y conexión actualizada en el servidor · saldo ${cash:.2f}.',
+                'verified_at': stamp(), 'environment': env, 'balance': cash}
+    if isinstance(controller.bot,ConnectedBot) and controller.bot.account.identity!=client.identity:
+        raise ValueError('Esta sesión ya administra otra cuenta REAL.')
+    root=getattr(controller,'connection_root',controller.bot)
+    controller.connection_root=root
+    controller.connection_stage='preparar el historial de la cuenta'
+    with root.lock:
+        registry=getattr(root,'connected_accounts',None)
+        if registry is None:registry={};root.connected_accounts=registry
+        linked=registry.get(client.identity)
+        if linked is None:
+            base=Path(root.db.execute('PRAGMA database_list').fetchone()[2] or ROOT/'data'/'alpha.sqlite3')
+            path=base.with_name(base.stem+'.kalshi-'+client.identity+'.sqlite3');path.parent.mkdir(parents=True,exist_ok=True)
+            lock_directory = getattr(root, 'portal_account_locks', None)
+            lock_path = Path(str(path) + '.lock')
+            if lock_directory is not None:
+                lock_directory.mkdir(parents=True, exist_ok=True)
+                lock_path = lock_directory / (client.identity + '.lock')
+            process_lock=open(lock_path,'a+')
+            try:
+                if os.name=='nt':
+                    import msvcrt
+                    process_lock.write('0');process_lock.flush();process_lock.seek(0);msvcrt.locking(process_lock.fileno(),msvcrt.LK_NBLCK,1)
+                else:
+                    import fcntl
+                    fcntl.flock(process_lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+            except OSError:
+                process_lock.close();raise ValueError('Otra instancia ya administra esta cuenta.') from None
+            linked=None
+            try:
+                linked=ConnectedBot(path,client);linked._process_lock=process_lock
+                linked.access_allowed = getattr(root, 'access_allowed', None)
+                # Hereda los ajustes; cada cuenta conserva un historial propio.
+                if not linked.kv('account_configured'):
+                    linked.settings=dict(root.settings);linked.put('settings',linked.settings);linked.put('account_configured',True);linked.db.commit()
+                controller.connection_stage='iniciar la vigilancia de la cuenta'
+                linked.start_worker()
+                registry[client.identity]=linked
+            except Exception:
+                if linked is not None:
+                    linked.stop_event.set()
+                    if linked.thread is not None:linked.thread.join(timeout=10)
+                    if linked.thread is None or not linked.thread.is_alive():linked.db.close()
+                process_lock.close()
+                raise
+        elif not linked.running:
+            with linked.lock:
+                if not linked.running:
+                    linked.account=client
+                    linked.feed.account=client
+        controller.bot=linked
+    status='Entradas activas.' if linked.running else 'Entradas pausadas. Pulsa INICIAR cuando quieras operar.'
+    return {'message':f'Cuenta REAL conectada · saldo ${cash:.2f}. {status}',
+            'verified_at':stamp(),'environment':env,'balance':cash}
+
+
+
+
+_TERMINAL_HTML = r"""
+<!doctype html>
 <html lang="es">
-<meta charset="utf-8">
+<head>
+<meta charset="UTF-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>JC Alpha OTC</title>
+<title>Alpha Edge · Terminal</title>
 <style>
-
-:root{color-scheme:dark;--bg:#070d17;--panel:#111c2d;--ink:#eff5ff;--muted:#a4b3ca;--faint:#8192ad;--line:#253451;--blue:#81aaff;--bright:#a6c5ff;--amber:#ffc58c;--gain:#66e8bc;--loss:#ffa9aa}
+:root{--bg:#080e22;--panel:#101b3d;--blue:#193c89;--gold:#efc864;--text:#edf3ff;--muted:#a6b8df;--line:#687aa8;--green:#45edbe}
 *{box-sizing:border-box}
-body{margin:0;background:radial-gradient(ellipse at 20% -8%,#1c365f 0,transparent 39rem),var(--bg);color:var(--ink);font:15px/1.45 system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}
-.shell{max-width:1390px;margin:auto;padding:0 30px 35px}
-.masthead{display:flex;align-items:center;gap:16px;justify-content:space-between;min-height:77px;border-bottom:1px solid var(--line)}
-.brand{display:flex;align-items:center;gap:12px;color:inherit;text-decoration:none}
-.brand-mark{display:grid;place-items:center;width:38px;height:38px;border:1px solid #6b93e1;border-radius:11px;background:linear-gradient(145deg,#283f6c,#172540);color:#d8e6ff;font-weight:800;font-size:14px;letter-spacing:-.1em;box-shadow:inset 0 1px 0 #ffffff20}
-.brand strong{display:block;font-size:19px;letter-spacing:-.04em;line-height:1.18}
-.brand small{font-size:12px;color:var(--muted)}
-.nav{display:flex;gap:25px}
-.nav a{color:var(--muted);text-decoration:none;font-size:13px;font-weight:650;padding:12px 2px}
-.nav a:hover{color:var(--ink)}
-.connection{display:inline-flex;align-items:center;gap:8px;color:var(--muted);background:#131f33;border:1px solid var(--line);border-radius:999px;padding:6px 10px;font-size:12px;white-space:nowrap}
-.light{width:7px;height:7px;background:#8696ad;border-radius:99px}
-.connection[data-state="running"]{color:var(--gain)}.connection[data-state="running"] .light{background:var(--gain);box-shadow:0 0 11px #66e8bc80}
-.connection[data-state="paused"]{color:var(--amber)}.connection[data-state="paused"] .light{background:var(--amber)}
-.headline{display:flex;align-items:flex-end;justify-content:space-between;gap:16px;margin:34px 0 19px}
-h1,h2,p{margin:0}
-h1{font-size:clamp(30px,4.6vw,52px);line-height:1;letter-spacing:-.065em;font-weight:760}
-h2{font-size:19px;letter-spacing:-.025em;line-height:1.25}
-#source{color:var(--muted);margin-top:10px;font-size:13px}
-.controls{display:flex;gap:9px;align-items:center}
-button,select,input{font:inherit;color:var(--ink)}
-button,a,input,select,summary{touch-action:manipulation}
-button{border:1px solid #334768;border-radius:9px;background:#15233a;padding:9px 15px;min-height:43px;font-weight:680;cursor:pointer;white-space:nowrap}
-button:hover:not(:disabled){border-color:var(--blue);background:#203353}
-button.primary{background:#a7c5ff;color:#0d1b35;border-color:#bdd3ff}
-button.primary:hover:not(:disabled){background:#c4d8ff}
-button:disabled{opacity:.48;cursor:default}
-button:focus-visible,a:focus-visible,input:focus-visible,select:focus-visible,summary:focus-visible{outline:2px solid var(--bright);outline-offset:3px}
-.metrics{display:grid;grid-template-columns:1.15fr 1fr 1fr;gap:12px}
-.metrics>div{display:grid;gap:6px;padding:16px 18px;border-radius:12px;border:1px solid var(--line);background:#101b2b}
-.metrics>div:first-child{border-color:#4b70aa;background:linear-gradient(115deg,#24416f,#132137 90%)}
-.metrics small{color:#bdcbe0;font-size:12px}
-.metrics strong{font-size:clamp(21px,3.5vw,34px);line-height:1.05;font-weight:700;letter-spacing:-.045em;font-variant-numeric:tabular-nums}
-.statusline{margin:11px 0 16px;color:var(--muted);font-size:13px;min-height:20px}
-.desk{display:grid;grid-template-columns:minmax(0,1fr) 282px;gap:15px;align-items:start}
-.panel{min-width:0;background:linear-gradient(150deg,#142137,#0d1727 80%);border:1px solid var(--line);border-radius:14px;overflow:hidden}
-.panel-head{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:17px 18px;border-bottom:1px solid var(--line)}
-.panel-head p{color:var(--muted);font-size:12px;margin-top:3px}
-.frame-tag{color:#c8d8f5;background:#1a2c47;border:1px solid #2f476e;border-radius:7px;padding:4px 8px;font-size:12px;white-space:nowrap}
-.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:11px;padding:13px}
-.asset{min-width:0;padding:12px;border-radius:10px;border:1px solid #30415f;background:#111e32}
-.asset.active{border-color:#ba8256;background:linear-gradient(142deg,#332a36,#172237 65%);box-shadow:inset 0 2px 0 #d38e5a55}
-.asset-header,.asset-core,.outcome-label{display:flex;align-items:center;justify-content:space-between;gap:7px}
-.asset-header strong{font-size:15px;letter-spacing:-.025em;overflow-wrap:anywhere}
-.asset-pill{font-size:10px;line-height:1.35;color:#c5d5ed;white-space:nowrap;padding:3px 6px;border-radius:5px;background:#22324e}
-.asset.active .asset-pill{color:var(--amber);background:#51372f}
-.asset.active .accuracy{color:var(--amber)}
-.asset-core{gap:4px;padding:13px 0 10px}
-.accuracy{font-size:29px;font-weight:720;letter-spacing:-.055em;line-height:1;font-variant-numeric:tabular-nums}
-.dir{font-size:11px;font-weight:750;border-radius:6px;padding:4px 7px;background:#1d2d48;white-space:nowrap}
-.dir.up{background:#103c38}.dir.down{background:#452732}
-.up{color:var(--gain)}.down{color:var(--loss)}.muted{color:var(--muted)}
-.outcome-label{color:var(--muted);font-size:11px;margin-bottom:6px}
-.outcome-label strong{font-size:11px;font-weight:620;color:var(--ink)}
-.strip{display:grid;grid-template-columns:repeat(20,minmax(0,1fr));gap:2px}
-.tick{height:10px;border-radius:2px;background:#263753}
-.tick.win{background:#52c29f}.tick.loss{background:#df7b83}.tick.tie{background:#bba177}
-.catalog-note{margin:0 14px 14px;font-size:12px;color:var(--faint)}
-.settings{scroll-margin-top:10px}
-.settings summary{list-style:none;cursor:pointer}
-.settings summary::-webkit-details-marker{display:none}
-.settings summary::after{content:"+";font:500 20px/1 system-ui;color:var(--blue)}
-.settings[open] summary::after{content:"−"}
-form{padding:14px}
-.inputs{display:grid;grid-template-columns:1fr 1fr;gap:11px}
-label{display:grid;min-width:0;gap:5px;color:#b8c9e1;font-size:12px}
-label.wide{grid-column:1/-1}
-input,select{min-width:0;width:100%;min-height:40px;border-radius:7px;border:1px solid #324567;background:#0e192b;padding:7px 9px;font-size:15px}
-form button{margin-top:13px;width:100%}
-#notice{color:var(--bright);font-size:12px;margin-top:6px}#notice:empty{display:none}
-.orders{margin-top:15px}
-.orders a{color:var(--bright);font-size:13px;font-weight:680;text-decoration:none;white-space:nowrap}
-.orders a:hover{text-decoration:underline}
-.scroll{overflow:auto}
-table{width:100%;border-collapse:collapse;text-align:left;font-variant-numeric:tabular-nums}
-th,td{padding:10px 18px;white-space:nowrap;border-bottom:1px solid #24344e}
-thead th{color:#9caec8;font-size:12px;font-weight:650;background:#101b2d}
-tbody td{font-size:13px}
-tbody tr:last-child td{border-bottom:0}
-tbody tr:hover{background:#19283f}
-td.symbol{font-weight:730;color:#e8f0ff}
-.result-open{color:var(--amber)}
-@media(min-width:1000px){.cards:has(.asset:nth-child(3n + 2):last-child){grid-template-columns:repeat(6,minmax(0,1fr))}.cards:has(.asset:nth-child(3n + 2):last-child) .asset{grid-column:span 2}.cards:has(.asset:nth-child(3n + 2):last-child) .asset:nth-last-child(-n+2){grid-column:span 3}}
-@media(max-width:999px){.shell{padding-inline:19px}.desk{grid-template-columns:minmax(0,1fr) 246px}.cards{grid-template-columns:repeat(2,minmax(0,1fr))}.nav{gap:14px}}
-@media(max-width:680px){.shell{padding-inline:12px}.masthead{min-height:63px}.nav{display:none}.headline{align-items:flex-start;flex-direction:column;gap:12px;margin:23px 0 13px}.controls{width:100%}.controls button{flex:1}.metrics{gap:6px}.metrics>div{padding:10px 7px}.metrics small{font-size:10px}.metrics strong{font-size:clamp(16px,4.9vw,23px)}.desk{display:block}.settings{margin-top:12px}.cards{gap:7px;padding:8px}.asset{padding:9px}.asset-header strong{font-size:12px}.asset-pill{font-size:8px;padding:3px 4px}.asset-core{padding:11px 0 8px}.accuracy{font-size:25px}.tick{height:8px}.strip{gap:1px}.outcome-label{font-size:10px}.outcome-label strong{font-size:10px}.panel-head{padding:12px}.panel-head h2{font-size:17px}.dir{font-size:10px;padding:3px 5px}.inputs{gap:9px}input,select{font-size:16px}.scroll{overflow:visible}thead{display:none}tbody,tr,table{display:block}tbody{padding:4px 11px}tbody tr{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr) minmax(0,1fr);gap:6px 10px;border-bottom:1px solid var(--line);padding:9px 0}tbody tr:last-child{border-bottom:0}tbody td{white-space:normal;border:0;padding:0;overflow-wrap:anywhere}tbody td[data-label]::before{content:attr(data-label);display:block;color:var(--muted);font-size:10px}tbody td.symbol{grid-column:span 2}tbody td:nth-child(2){text-align:right}tbody td.empty{grid-column:1/-1}}
-@media(max-width:350px){.asset-header{align-items:flex-start;flex-direction:column;gap:3px}}
+body{margin:0;background:radial-gradient(ellipse at 45% 5%,#243e83 0,#101b3e 38%,#070c1c 100%);color:var(--text);font:13px Arial,sans-serif}
+button,input,select{font:inherit}
+button{cursor:pointer;color:var(--text);border:1px solid #7790c8;background:linear-gradient(#294c94,#142958);border-radius:5px;padding:10px 14px}
+button:hover{filter:brightness(1.25)}
+button:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid var(--gold);outline-offset:2px}
+.app{max-width:1600px;margin:auto;display:grid;grid-template-columns:190px minmax(0,1fr);padding:12px;gap:14px}
+.sidebar{border:1px solid #6176a6;background:linear-gradient(135deg,#142753,#080e23);padding:18px 10px;display:flex;flex-direction:column;gap:8px;box-shadow:inset 0 0 20px #263d6f}
+.brand{text-align:center;color:var(--gold);font-size:23px;font-weight:900;letter-spacing:1px}
+.jc-brand-logo{display:block;width:156px;max-width:100%;height:auto;margin:0 auto;object-fit:contain}
+@media(max-width:600px){.jc-brand-logo{width:112px}}
+.brand small{display:block;color:var(--muted);font-size:9px;letter-spacing:3px;margin-top:5px}
+.tag{display:inline-block;font-size:10px;color:var(--green);border:1px solid #2a9e87;padding:5px 8px;border-radius:3px}
+.side-state{display:flex;justify-content:space-between;margin:18px 0 10px;font-size:10px}
+.nav{display:flex;flex-direction:column;gap:7px}
+.nav button{text-align:left;text-transform:uppercase;font-weight:700;font-size:11px;padding:12px 10px}
+.nav button.active{color:var(--gold);border-color:var(--gold);background:linear-gradient(100deg,#5a492a,#1e2540)}
+.nav button span{color:#90a9da;display:inline-block;width:24px}
+@property --ring-progress{syntax:"<percentage>";inherits:true;initial-value:0%}
+.mini-radar{position:relative;isolation:isolate;width:112px;max-width:100%;aspect-ratio:1;border-radius:50%;margin:30px auto 10px;padding:11px;display:grid;align-content:center;justify-items:center;gap:3px;text-align:center;background:radial-gradient(circle,#15295a,#08172e);box-shadow:0 0 24px #183a7e;--ring-color:var(--gold)}
+.mini-radar strong{color:var(--ring-color);font-size:24px;line-height:1;font-variant-numeric:tabular-nums}
+.mini-radar small{color:var(--muted);font-size:8px;line-height:1.2}
+.goal-amount{font-size:10px;font-variant-numeric:tabular-nums;overflow-wrap:anywhere;min-width:0}
+.mini-radar .ring-progress{
+  inset:2px;
+  background:conic-gradient(var(--ring-color) var(--ring-progress),#305181 var(--ring-progress));
+  mask:radial-gradient(farthest-side,transparent calc(100% - 7px),#000 calc(100% - 6px));
+}
+.goal-ticks,.goal-start,.goal-end,.goal-orbit{
+  position:absolute;border-radius:50%;pointer-events:none;
+}
+.goal-ticks{inset:-8px}
+.goal-ticks::before,.goal-ticks::after,.goal-orbit::before,.goal-orbit::after,
+.goal-start::before,.goal-end::before{content:"";position:absolute}
+.goal-ticks::before{
+  inset:3px;border-radius:50%;
+  background:repeating-conic-gradient(from 8deg,#7198d4a0 0deg 1.2deg,transparent 1.2deg 20deg);
+  mask:radial-gradient(farthest-side,transparent calc(100% - 3px),#000 calc(100% - 2px));
+}
+.goal-ticks::after{
+  inset:0;border-radius:50%;
+  background:repeating-conic-gradient(from 44deg,#dbe8f6 0deg 1.8deg,transparent 1.8deg 90deg);
+  mask:radial-gradient(farthest-side,transparent calc(100% - 5px),#000 calc(100% - 4px));
+}
+/* Independent goal sweep; progress remains fixed. */
+.goal-start,.goal-end{display:none}
+.sidebar .mini-radar .goal-orbit{inset:2px;animation:sweep 3s linear infinite;z-index:1;filter:drop-shadow(0 0 3px #ffd36b88)}
+.goal-orbit::before,.goal-orbit::after{display:none}
+.goal-orbit svg{display:block;width:100%;height:100%;overflow:visible}
+.mini-radar.goal-reached{--ring-color:var(--green);animation:goal-flash 1.2s ease-out}
+.mini-radar.goal-reached small{color:var(--green)}
+@keyframes goal-flash{50%{box-shadow:0 0 24px #56e9b698}}
+.sidebar footer{margin-top:auto;border-top:1px solid #354975;padding-top:18px;color:var(--muted);font-size:10px;line-height:1.8}
+.topbar{display:grid;grid-template-columns:repeat(4,1fr);border:1px solid var(--gold);background:linear-gradient(100deg,#234483,#131e3d);padding:13px 18px;gap:14px;border-radius:5px;box-shadow:0 4px 15px #020612}
+.topbar small,.label{font-size:9px;letter-spacing:1px;color:var(--muted);display:block;margin-bottom:6px}
+.topbar strong{font-size:12px}
+.feed-notice{margin:12px 0;color:#f9db8e;background:#45391f80;border:1px solid #8d7741;padding:9px 13px;border-radius:4px;font-size:11px}
+.section-title{background:linear-gradient(100deg,#254c9b,#131d3d);padding:12px 15px;border:1px solid #788bc0;margin:14px 0 12px;border-radius:5px;font-weight:bold;text-transform:uppercase;letter-spacing:1px}
+.section-title b{color:var(--gold);margin-right:15px}
+.panel{border:1px solid var(--line);border-left:3px solid var(--gold);background:linear-gradient(145deg,#1a3472aa,#0b132c 70%);border-radius:8px;box-shadow:inset 0 0 24px #112452,0 4px 12px #0005;overflow:hidden}
+.panel h2{margin:0;padding:12px 16px;font-size:11px;text-transform:uppercase;letter-spacing:1.2px;color:var(--gold);border-bottom:1px solid #3b5487}
+.body{padding:17px}
+.summary{display:grid;grid-template-columns:minmax(0,1fr) 240px;gap:12px}
+.radar-panel{text-align:center;position:relative}
+.radar-sub{font-size:10px;color:var(--muted);margin:10px}
+/* Session radar: the outer track follows the open position; the inner sweep shows market activity. */
+.radar{
+  position:relative;isolation:isolate;container-type:inline-size;width:min(340px,76%);aspect-ratio:1;
+  margin:25px auto;border:1px solid #416394;border-radius:50%;
+  background:radial-gradient(circle,
+    transparent 37%,#36577e 37.3% 37.75%,transparent 38% 54%,
+    #36577e 54.3% 54.75%,transparent 55% 65%,#456991 65.3% 65.7%,transparent 66%),
+    radial-gradient(circle,#0a1b38,#08152e 76%);
+  box-shadow:0 0 0 5px #0a1630,0 0 0 6px #345782,0 0 22px #12466d55;
+}
+.radar::before,.radar::after{content:"";position:absolute;background:#5d81b147;pointer-events:none}
+.radar::before{width:1px;height:100%;left:50%}
+.radar::after{height:1px;width:100%;top:50%;left:0}
+.sweep{
+  position:absolute;inset:2px;border-radius:50%;pointer-events:none;mix-blend-mode:screen;
+  background:conic-gradient(transparent 0deg 290deg,#219bb21a 305deg,#36c3d055 351deg,#77e5e977 359deg,transparent 360deg);
+  animation:sweep 12s linear infinite;
+}
+.radar.paused .sweep{animation-play-state:paused}
+.radar-ticks,.radar-progress,.radar-orbit,.radar-lead,.radar-close-wave{
+  position:absolute;border-radius:50%;pointer-events:none;
+}
+.radar-ticks{
+  inset:-9px;
+  background:repeating-conic-gradient(from 0deg,#7da4d39c 0deg .55deg,transparent .55deg 15deg);
+  mask:radial-gradient(farthest-side,transparent calc(100% - 4px),#000 calc(100% - 3px));
+}
+.ring-progress{position:absolute;border-radius:50%;pointer-events:none}
+.ring-progress{inset:0;background:conic-gradient(var(--ring-color) var(--ring-progress),#41639988 var(--ring-progress));mask:radial-gradient(farthest-side,transparent calc(100% - 4px),#000 calc(100% - 3px));transition:--ring-progress .55s ease-out,opacity .25s ease-out}
+.radar-progress{inset:-3px;z-index:3;filter:drop-shadow(0 0 4px #59ecc99e)}
+.radar .ring-progress{
+  --ring-color:#73f4d4;inset:0;opacity:0;
+  background:conic-gradient(var(--ring-color) var(--ring-progress),transparent var(--ring-progress));
+  mask:radial-gradient(farthest-side,transparent calc(100% - 5px),#000 calc(100% - 4px));
+}
+.radar.gaining .ring-progress,.radar.closed-win .ring-progress{opacity:1}
+.radar-lead{inset:0;opacity:0;transform:rotate(var(--radar-angle,0deg));transition:transform .55s ease-out,opacity .25s ease-out}
+.radar-lead::before,.radar-progress::before,.radar-orbit::before,.radar-orbit::after{content:"";position:absolute}
+.radar-lead::before,.radar-progress::before{
+  top:2.5px;left:50%;width:5px;height:5px;border-radius:50%;
+  transform:translate(-50%,-50%);background:#c6fff0;
+}
+.radar-lead::before{width:6px;height:6px;box-shadow:0 0 6px 2px #5bf3bab3}
+.radar-progress::before{opacity:0;background:#73f4d4}
+.radar.gaining .radar-lead,.radar.gaining .radar-progress::before{opacity:1}
+.radar.closed-win .radar-lead,.radar.closed-win .radar-progress::before{opacity:0}
+.radar-orbit{inset:-3px;z-index:3;animation:sweep 7s linear infinite;transition:opacity .25s ease-out}
+.radar-orbit::before{
+  inset:0;border-radius:50%;
+  background:conic-gradient(transparent 0deg 301deg,#c9914100 304deg,#d9ac5a55 321deg,#ffd785 350deg,#fff4d1 360deg);
+  mask:radial-gradient(farthest-side,transparent calc(100% - 4px),#000 calc(100% - 3px));
+}
+.radar-orbit::after{
+  top:2px;left:50%;width:7px;height:5px;border-radius:50%;transform:translate(-50%,-50%);
+  background:#fff4d1;box-shadow:0 0 9px 3px #ffc96e88;
+}
+.radar.gaining .radar-orbit,.radar.closed-win .radar-orbit{opacity:0}
+.radar.closed-win .ring-progress{--ring-progress:100%;transition:none}
+.radar-close-wave{
+  inset:-3px;border:1px solid #9effe5;box-shadow:0 0 10px #55f4bd88;
+  opacity:0;z-index:4;
+}
+.radar-close-spark{
+  position:absolute;top:0;left:50%;width:54px;height:54px;width:16cqw;height:16cqw;
+  z-index:5;opacity:0;pointer-events:none;transform:translate(-50%,-50%);
+  filter:drop-shadow(0 0 8px #68ffcf) drop-shadow(0 0 10px #68ffcf80);
+}
+.radar-close-spark::before,.radar-close-spark::after{content:"";position:absolute}
+.radar-close-spark::before{
+  inset:0;background:#d2fff0;
+  clip-path:polygon(50% 0%,55% 38%,81% 19%,62% 45%,100% 50%,62% 55%,81% 81%,55% 62%,
+    50% 100%,45% 62%,19% 81%,38% 55%,0% 50%,38% 45%,19% 19%,45% 38%);
+}
+.radar-close-spark::after{inset:40%;border-radius:50%;background:#f2fff9}
+.radar.closed-win .radar-close-spark{animation:radar-close-spark .9s ease-out both}
+.radar.closed-win .radar-close-wave{animation:radar-close-wave .82s ease-out both}
+@keyframes radar-close-spark{
+  0%{opacity:0;transform:translate(-50%,-50%) scale(.25)}
+  25%{opacity:1;transform:translate(-50%,-50%) scale(1)}
+  100%{opacity:0;transform:translate(-50%,-50%) scale(.45)}
+}
+@keyframes radar-close-wave{
+  0%{opacity:0;transform:scale(1)}
+  21%{opacity:.82}
+  100%{opacity:0;transform:scale(1.17)}
+}
+@keyframes sweep{to{transform:rotate(360deg)}}
+.radar-core{
+  position:absolute;inset:32%;border:1px solid #799bc7;border-radius:50%;z-index:2;
+  display:grid;place-items:center;text-align:center;
+  background:radial-gradient(circle,#101f3e,#091630);transition:background .25s,border-color .25s;
+}
+.radar-signal,.radar-waiting,.radar-outcome{
+  position:absolute;inset:0;display:grid;place-content:center;justify-items:center;
+  opacity:0;visibility:hidden;transition:opacity .26s ease,visibility .26s ease;
+}
+.radar-signal b{font-size:18px;font-size:clamp(14px,5.7cqw,23px);line-height:1;color:#edf6ff}
+.radar-core small{font-size:8px;font-size:clamp(6px,2.6cqw,10px);line-height:1.2}
+.radar-signal small{margin-top:5px;color:#b6cbe8;letter-spacing:.09em}
+.radar.waiting:not(.closed-win) .radar-core{background:transparent;border-color:transparent}
+.radar.waiting:not(.closed-win) .radar-waiting,
+.radar:not(.waiting):not(.closed-win) .radar-signal,
+.radar.closed-win .radar-outcome{opacity:1;visibility:visible}
+.radar-waiting img{position:absolute;width:100%;height:100%;inset:0;object-fit:contain}
+.radar-waiting small{
+  position:absolute;top:calc(100% + 8px);left:50%;width:max-content;
+  transform:translateX(-50%);color:#dceaff;letter-spacing:.2em;text-shadow:0 1px 5px #030b1e;
+}
+.radar-outcome{gap:4px;color:#80f4d6}
+.radar-outcome-title{font-size:12px;font-size:clamp(9px,4.05cqw,15px);font-weight:700;line-height:1}
+.rnum{position:absolute;color:#dbe5ff;font-size:10px;line-height:1;z-index:3;font-variant-numeric:tabular-nums}
+.n{top:7%;left:50%;transform:translateX(-50%)}
+.s{bottom:7%;left:50%;transform:translateX(-50%)}
+.e{right:7%;top:50%;transform:translateY(-50%)}
+.w{left:7%;top:50%;transform:translateY(-50%)}
+.radar-meta{display:flex;justify-content:space-between;gap:8px;padding:0 16px 15px}
+.chip{border:1px solid #6889bf;padding:8px 12px;background:#102b55;font-size:10px;border-radius:3px}
+.chip b{display:block;margin-top:5px;color:var(--green)}
+.position{text-align:center;display:flex;flex-direction:column;justify-content:center;min-height:340px}
+.position-money{display:grid;grid-template-columns:1fr 1fr;gap:12px;align-items:start}.position-money>div{min-width:0}.position .position-money .amount{font-size:clamp(20px,3vw,32px);overflow-wrap:anywhere}.position .amount{font-size:42px;font-weight:bold;margin:30px 0 4px}
+.muted{color:var(--muted)}
+.position hr{border:0;border-top:1px solid #354d79;width:80%;margin:22px auto}
+.position strong{font-size:12px}
+.position-target{margin:12px 0 0;font-size:10px;letter-spacing:.08em}
+.performance{margin-top:12px}
+.metrics{display:grid;grid-template-columns:repeat(4,1fr);gap:10px}
+.metrics strong{font-size:24px}
+.gold{color:var(--gold)}
+.green{color:var(--green)}
+.controls{display:grid;grid-template-columns:1fr 1fr 1fr;gap:10px;margin:13px 0}
+.controls button{padding:14px;font-weight:bold}
+.danger{background:linear-gradient(#c34a55,#78212b);border-color:#fc8490}
+.primary{background:linear-gradient(#ddbc6a,#8a682a);color:#101a30;border-color:#ffe29a}
+.settings-grid{display:grid;grid-template-columns:1.15fr 1fr;gap:12px}
+.field{display:flex;justify-content:space-between;gap:12px;align-items:center;padding:11px 0;border-bottom:1px solid #314369}
+.field label{font-size:11px;color:#e2eaff}
+.field small{display:block;color:var(--muted);font-size:10px;margin-top:4px}
+input[type=number],input[type=text],input[type=password],select{width:110px;background:#090f23;border:1px solid #a58d52;color:#fff;padding:9px;border-radius:4px}
+input[type=checkbox]{accent-color:#43e7b3;width:19px;height:19px}
+input[type=range]{accent-color:var(--gold);width:100%}
+.wide{width:100%!important}
+.save{width:100%;margin-top:15px}
+.table-wrap{overflow-x:auto}
+table{border-collapse:collapse;width:100%;font-size:11px;white-space:nowrap}
+th,td{text-align:left;padding:14px 12px;border-bottom:1px solid #2c4068}
+th{color:var(--muted);font-size:9px;text-transform:uppercase}
+.empty{text-align:center;color:var(--muted);padding:50px 20px}
+.hidden{display:none!important}
+.notice{padding:16px;border:1px solid #4a638d;margin-top:12px;line-height:1.6;color:var(--muted);font-size:11px;border-radius:5px}
+.toast{position:fixed;right:20px;bottom:20px;background:#163f3b;color:#b9ffe6;border:1px solid #4ce4b6;padding:15px 25px;border-radius:6px;z-index:10;box-shadow:0 6px 30px #0008}
+.strength{height:8px;border-radius:5px;background:#0b1630;margin:15px 0;overflow:hidden}
+.strength i{display:block;height:100%;width:0;background:var(--gold)}
+.top-controls{display:flex;align-items:center;justify-content:space-between}
+@media(max-width:850px){.app{grid-template-columns:145px minmax(0,1fr);gap:9px;padding:8px}
+.brand{font-size:18px}
+.summary{grid-template-columns:1fr 180px}
+.position .amount{font-size:30px}
+.settings-grid{grid-template-columns:1fr}
+.metrics{grid-template-columns:repeat(2,1fr)}}
+@media(max-width:600px){.app{display:block;min-height:100vh;padding:8px}
+.sidebar{padding:10px;margin-bottom:10px}
+.brand{font-size:19px}
+.side-state,.mini-radar,.sidebar footer{display:none}
+.nav{flex-direction:row;overflow-x:auto;margin-top:12px;gap:6px}
+.nav button{flex-shrink:0;padding:10px;font-size:10px}
+.nav button span{width:18px}
+.topbar{grid-template-columns:1fr 1fr;padding:12px;gap:15px}
+.summary{grid-template-columns:1fr}
+.position{min-height:190px}
+.position .amount{margin-top:18px}
+.position hr{margin:14px auto}
+.radar{width:240px;max-width:78%;margin:22px auto}
+.controls{gap:6px}
+.controls button{font-size:10px;padding:13px 5px}
+.metrics strong{font-size:22px}
+.radar-meta{padding:0 10px 14px}
+.chip{padding:8px;font-size:9px}}
+@media(prefers-reduced-motion:reduce){
+  .sweep,.radar-orbit,.goal-orbit,.mini-radar.goal-reached,.radar.closed-win .radar-close-spark,.radar.closed-win .radar-close-wave{animation:none}
+  .ring-progress,.radar-orbit,.radar-lead,.goal-end,.radar-core,.radar-signal,.radar-waiting,.radar-outcome{transition:none}
+}
+ .kalshi-probs{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;margin-top:12px}
+.kalshi-probs>div{border:1px solid #40577e;border-radius:13px;background:rgba(15,26,55,.65);text-align:center;padding:10px 6px}
+.kalshi-probs small{display:block;color:var(--muted);font-size:12px;margin-bottom:5px}
+.kalshi-probs strong{font-size:19px;font-variant-numeric:tabular-nums}
+#kalshiUp{color:#34d399}#kalshiDown{color:#f87171}
+.price-chart{margin-top:12px}
+.price-chart h2{display:flex;justify-content:space-between;gap:10px;align-items:center}
+.price-chart h2 span{color:var(--muted);text-transform:none;letter-spacing:0;font-weight:500}
+.chart-quotes{display:flex;gap:10px 16px;margin:0 0 10px;flex-wrap:wrap}
+.chart-quotes small{display:block;color:var(--muted);font-size:11px;margin-bottom:4px}
+.chart-quotes strong{font-size:clamp(16px,3vw,25px);font-variant-numeric:tabular-nums}
+.chart-round-clock{margin-left:auto;text-align:right;flex:none}
+.chart-round-clock strong{color:var(--gold)}
+#chartTarget{color:var(--gold)}
+#chartDistance{font-size:11px;margin-left:7px;white-space:nowrap;font-weight:700}
+#roundPriceCanvas{display:block;width:100%;height:clamp(290px,48vw,450px)}
+.martingale-levels{display:grid;gap:4px;padding:8px 0 12px;border-bottom:1px solid #314369}
+.martingale-row{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:5px 0;color:#e2eaff;font-size:11px}
+.martingale-row strong{color:var(--gold);font-variant-numeric:tabular-nums}
 
-label[hidden]{display:none}
-@font-face{font-family:"Barlow Compact";src:url(data:font/woff;base64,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) format("woff");font-weight:700;font-display:swap}
-:root{--bg:#080811;--panel:#110f1e;--ink:#f5f6ff;--muted:#b0afc4;--faint:#9695ae;--line:#302b49;--blue:#6285ff;--bright:#aabaff;--amber:#ffac65;--gain:#73f2a2;--loss:#ff8d9e}
-body{background:radial-gradient(ellipse at 72% -18%,#231960 0,transparent 34rem),radial-gradient(ellipse at 0 26%,#291528 0,transparent 31rem),var(--bg)}
-.masthead{border-bottom-color:#383054}
-.brand-mark{border:1px solid #ff9b58;color:#ffd0aa;border-radius:7px;background:linear-gradient(136deg,#422633,#1a1427 61%);box-shadow:inset 0 0 15px #ff642529;font-family:"Barlow Compact",system-ui,sans-serif;font-size:22px;letter-spacing:.015em}
-.brand strong,.panel h2{font-family:"Barlow Compact",system-ui,sans-serif;font-weight:700;letter-spacing:.04em;text-transform:uppercase}
-.brand strong{font-size:23px}
-.nav a{color:#b8b2cd}
-.connection{background:#171429;border-color:#383054}
-.connection[data-state="running"]{background:#14231f;border-color:#286345}
-.connection[data-state="paused"]{background:#271c22;border-color:#704b41}
-.headline{margin-top:29px}
-h1{font-family:"Barlow Compact",system-ui,sans-serif;font-size:clamp(37px,6.3vw,72px);line-height:.92;letter-spacing:.035em;text-transform:uppercase}
-button{background:#18142b;border-color:#403765;border-radius:6px}
-button:hover:not(:disabled){border-color:#728fff;background:#24204a}
-button.primary{color:white;background:linear-gradient(110deg,#496bff,#6745f0);border-color:#8d8eff;box-shadow:0 3px 14px #6245f466,inset 0 1px 0 #ffffff33}
-button.primary:hover:not(:disabled){background:linear-gradient(110deg,#5f7eff,#7756fb)}
-button.primary:disabled{background:#27214a;border-color:#41376c;box-shadow:none;opacity:1;color:#aca3cc}
-.metrics>div{position:relative;border-radius:8px;background:linear-gradient(155deg,#191429,#100e1d);border-color:#3b3158}
-.metrics>div:first-child{border-color:#6653aa;background:linear-gradient(115deg,#2c2054,#171229 80%)}
-.metrics>div:nth-child(2){border-color:#2d5248;background:linear-gradient(115deg,#162b28,#111a21 82%)}
-.metrics>div:nth-child(3){border-color:#62473f;background:linear-gradient(115deg,#30212b,#181322 80%)}
-.metrics>div:nth-child(3) strong{color:#ffbd89}
-.metrics strong,.accuracy{font-family:"Barlow Compact",system-ui,sans-serif;letter-spacing:.018em}
-.metrics strong{font-size:clamp(24px,4vw,38px)}
-.panel{border-radius:9px;background:linear-gradient(150deg,#18142c,#100d1e 80%);border-color:#3e325e}
-.panel-head{border-color:#3c3356;background:linear-gradient(100deg,#211943,#17132d 68%)}
-.panel h2{font-size:22px}
-.frame-tag{border-color:#6458b6;background:#2d245a;color:#dcd5ff;border-radius:4px}
-.asset{border-radius:7px;border-color:#463969;background:linear-gradient(152deg,#221a3c,#151226 73%)}
-.asset.active{border-color:#ff9761;background:radial-gradient(at 0 0,#512c3a,transparent 85%),#1e1830;box-shadow:0 0 0 1px #ff6e3542,inset 0 18px 26px -27px #ffac65}
-.asset-pill{background:#332555;color:#d6ccfb;border-radius:4px}.asset.active .asset-pill{color:#ffd0a8;background:#60372f}
-.accuracy,.asset.active .accuracy{color:var(--gain);text-shadow:0 0 16px #73f2a249;font-size:36px}
-.accuracy.low,.asset.active .accuracy.low{color:#e6d9ff;text-shadow:none}
-.dir{background:#392b58;color:#dfd4f5;border-radius:4px}
-.dir.up{color:#82ffb0;background:#153b33}.dir.down{color:#ffa4b4;background:#462738}
-.tick{border-radius:2px;background:#352a4e}.tick.win{background:#56d889}.tick.loss{background:#ea6d84}.tick.tie{background:#d8a567}
-.settings summary::after{color:#ad9aff}
-input,select{border-radius:6px;border-color:#473963;background:#0e0d1d}
-form button{border-color:#6654a5;background:linear-gradient(105deg,#31225c,#22183e)}
-.orders a{color:#c5b6ff}
-th,td{border-bottom-color:#332b49}
-thead th{background:#1c1531;color:#bdafdb}
-tbody tr:hover{background:#241a39}
-@media(max-width:680px){.headline{margin-top:22px}h1{font-size:clamp(43px,12vw,65px)}.metrics strong{font-size:clamp(19px,6vw,26px)}.accuracy,.asset.active .accuracy{font-size:30px}.panel-head h2{font-size:20px}}
-[hidden]{display:none!important}
-:root{--bg:#101018;--ink:#fbf8ff;--muted:#b7afc6;--line:#443c50;--blue:#68a4ff;--amber:#ff9c5a;--gain:#84ff91;--loss:#ff7b88}
-body{background:radial-gradient(ellipse at 60% 16%,#211a2b,transparent 47rem),#101018;font-size:14px}
-.terminal-shell{max-width:1450px;margin:auto;padding:0 23px 22px}
-.topbar{display:flex;justify-content:space-between;align-items:center;gap:12px;min-height:63px;border-bottom:1px solid #42394d}
-.identity{color:var(--ink);text-decoration:none;display:grid;line-height:.98}.identity strong{font:700 27px/1 "Barlow Compact",system-ui,sans-serif;letter-spacing:.12em}.identity b{color:#ff7d44}.identity small{color:#bfb7ce;margin-top:4px;font-size:10px;letter-spacing:.19em;text-transform:uppercase}
-.tabs{display:flex;gap:6px}.tabs a{font-weight:700;font-size:12px;letter-spacing:.035em;border-radius:5px;color:#bab0ca;text-decoration:none;padding:9px 14px;border:1px solid transparent}.tabs a[aria-current="page"]{border-color:#9f5547;background:#361f2a;color:#ffc09f}
-.connection{border-radius:5px;border-color:#3a5147;background:#1a2326;color:#bbe7cc}.connection[data-state="running"]{background:#192b25;color:var(--gain);border-color:#477657}
-.market-bar{display:flex;align-items:center;justify-content:space-between;gap:14px;padding:19px 0 14px}.market-bar h1{font:700 clamp(29px,4vw,47px)/.93 "Barlow Compact",system-ui,sans-serif;letter-spacing:.075em;text-transform:uppercase}.key{font-size:11px;color:#d0c7dd;margin-top:7px;display:flex;gap:6px;align-items:center}.key-win{color:var(--gain)}.key-loss{color:var(--loss);margin-left:6px}
-.volatility{display:flex;align-items:center;gap:10px;padding:8px 12px;border-radius:7px;background:#2a212a;border:1px solid #765543}.volatility strong,.volatility div span{display:block;font-size:11px}.volatility div span{color:#ffcf9e}.traffic{display:flex;gap:3px;padding:4px;border:1px solid #574a61;border-radius:12px;background:#191622}.traffic i{width:8px;height:8px;border-radius:50%;background:#59424c}.volatility[data-level="baja"] i:first-child{background:#69ed8e;box-shadow:0 0 7px #69ed8e}.volatility[data-level="media"] i:nth-child(2){background:#ffce69;box-shadow:0 0 7px #ffce69}.volatility[data-level="alta"] i:last-child{background:#ff677b;box-shadow:0 0 7px #ff677b}
-.filters{display:flex;gap:7px;align-items:stretch;flex-wrap:wrap;margin-bottom:5px}
-.filter,.trend-filter{display:flex;align-items:center;gap:8px;padding:5px 10px;border:1px solid #554768;background:linear-gradient(110deg,#323052,#272244);border-radius:5px;min-height:35px;color:#f1eaff;font-size:11px;font-weight:700;text-transform:uppercase}.filter select{min-height:26px;width:auto;background:#211b35;padding:3px 5px;font-size:11px;border-color:#5a4f73}.trend-filter input{width:14px;min-height:14px;height:14px;accent-color:#ff954d}
-.example-note{color:#bdb3cd;font-size:11px;padding:4px 0 9px}
-.tiles{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}
-.tile{min-width:0;background:linear-gradient(139deg,#2b2633,#231f2d 64%);border:1px solid #564b60;border-radius:8px;overflow:hidden;padding:10px 11px 11px;position:relative}.tile.active{border-color:#ff9457;background:radial-gradient(ellipse at 0 0,#4a2d37,transparent 80%),#292332;box-shadow:0 0 12px #ff873e36,inset 0 0 0 1px #fd87414a}
-.otc-tag{position:absolute;top:0;right:0;border-radius:0 0 0 6px;background:#ff9353;color:#2e1524;font-weight:800;font-size:9px;padding:2px 6px}
-.symbol-link{border:0;padding:0;background:none!important;min-height:0;color:#fff;white-space:normal;text-align:left;font:700 22px/1 "Barlow Compact",system-ui,sans-serif;text-decoration:none;letter-spacing:.04em}.symbol-link:hover{color:#ffc4a7;text-decoration:underline}
-.tile-head{display:flex;align-items:center;gap:8px}.market-icon{height:30px;width:30px;display:grid;place-items:center;flex:none;border:1px solid #62567a;background:#2b2843;border-radius:50%;color:#ff9b68;font-size:16px}.tile-heading{min-width:0;padding-right:18px}.tile-heading small{display:block;font-size:9px;font-weight:650;color:#c0b8cf;text-transform:uppercase;line-height:1.4}
-.tile .direction{font-size:10px;font-weight:800;letter-spacing:.025em;text-transform:uppercase}.metric-box{display:flex;justify-content:space-between;align-items:center;gap:7px;background:#161824;border:1px solid #4b4158;border-radius:5px;margin:8px 0 7px;padding:3px 7px;min-height:35px}.score{display:flex;align-items:center;gap:4px;color:#f1ecfa}.score b{font-size:10px;padding:2px 4px;border-radius:4px;background:#2c2838}.score .up{background:#1e392e}.score .down{background:#402630}.percent{font:700 27px/1 "Barlow Compact",system-ui,sans-serif;color:var(--gain);text-shadow:0 0 11px #80f09960}.percent.na{color:#c9bfd5;text-shadow:none}
-.strip-title{display:flex;align-items:center;justify-content:space-between;gap:5px;margin-bottom:4px;color:#eae2f6;font-size:9px;letter-spacing:.025em;text-transform:uppercase}.strip-title time{color:#c4b9d2}.tiles .strip{grid-template-columns:repeat(10,minmax(0,1fr));gap:3px}
-.signal-cell{display:grid;place-items:center;min-width:0;height:18px;border:1px solid #4e445c;border-radius:3px;background:#343044;color:#b7aec8;font-size:9px;font-weight:750}.signal-cell.win{background:#203a2a;border-color:#61bd73;color:#a6ffb7}.signal-cell.loss{background:#442834;border-color:#bf6474;color:#ffb9c2}.signal-cell.tie{background:#423427;border-color:#b29861;color:#ffe5a3}
-.terminal-page{display:grid;grid-template-columns:290px minmax(0,1fr);gap:10px;padding-top:10px}.side-console,.workspace{min-width:0;border:1px solid #3a4f7b;border-radius:7px;background:#0f1729;overflow:hidden}.side-console{padding:9px;background:linear-gradient(165deg,#1d2a53,#101629 55%)}
-.console-brand{display:grid;text-align:center;padding:8px 0 13px;letter-spacing:.13em;font-family:"Barlow Compact",system-ui,sans-serif}.console-brand strong{font-size:29px;line-height:1}.console-brand small{font-size:16px;font-weight:750;color:#74adff;margin-top:1px}.console-brand a{justify-self:center;margin-top:9px;padding:5px 11px;border-radius:5px;border:1px solid #a45159;background:#2a1b30;color:#ffa7a6;text-decoration:none;font:700 11px/1.4 system-ui,sans-serif;letter-spacing:.045em;text-transform:uppercase}
-.group{background:#10192e;border:1px solid #354b75;border-radius:6px;padding:9px 10px;margin-bottom:8px;box-shadow:inset 0 1px 0 #45558450}.group h2{font:700 16px/1.07 "Barlow Compact",system-ui,sans-serif;letter-spacing:.1em;color:#8dc8ff;text-transform:uppercase;margin:0 0 8px}.connected-label{border:1px solid #4a846d;border-radius:4px;background:#132a31;color:#a6f5ca;text-align:center;font-size:11px;padding:6px;line-height:1.3}
-.side-console form{padding:0}.side-console form button{margin-top:7px;min-height:33px;padding:4px 9px;font-size:12px;background:#202d4f;border-color:#49669d}.side-console form button:hover{background:#2d4574}.side-console .kv{display:grid;grid-template-columns:minmax(0,1fr) minmax(100px,1.1fr);gap:9px;align-items:center;color:#dddafa;font-size:11px;margin:5px 0}.side-console .kv strong{color:#b9ddff;text-align:right;font-size:12px}.side-console input,.side-console select{min-height:30px;padding:3px 6px;font-size:12px;background:#162138;border:1px solid #4b5c83;border-radius:4px;color:#d7ebff}.side-console .controls{justify-content:stretch;gap:7px}.side-console .controls button{flex:1;min-height:34px;border-radius:4px;padding:4px 8px;font-size:12px}.side-console #start{background:#172f53;border-color:#5c9eff;color:#9bd1ff;box-shadow:inset 0 0 15px #4388cf21}.side-console #pause{background:#2b1c2b;border-color:#885667;color:#ffc4ca}
-.workspace{background:#101728}.instrument{background:#1e2a45;border-bottom:1px solid #414f75;display:flex;align-items:center;justify-content:space-between;gap:12px;padding:10px 13px}.instrument h1{font:700 29px/1 "Barlow Compact",system-ui,sans-serif;letter-spacing:.035em;margin:2px 0 0}.caption,.asset-choice span,.balance span{color:#b9c4de;font-size:10px;display:block}.asset-choice select{min-height:30px;font-size:12px;margin-top:1px}.balance{text-align:right;white-space:nowrap}.balance strong{color:#8ff6a3;font:700 25px/1 "Barlow Compact",system-ui,sans-serif;letter-spacing:.03em}
-.plot-wrap{position:relative;height:clamp(275px,43vh,480px);background:radial-gradient(at 25% 15%,#1f2a48,#11172a 75%);border-bottom:1px solid #34415e}.plot-wrap canvas{display:block;width:100%;height:100%}.plot-wrap p{position:absolute;inset:0;display:grid;place-items:center;color:#d4dcef;font-size:12px;pointer-events:none}
-.order-head{display:flex;align-items:center;justify-content:space-between;gap:9px;padding:8px 12px;background:#1a2540;border-bottom:1px solid #3b4766}.order-head h2{font-size:14px}.order-head h2 span{display:inline-block;min-width:14px;margin-left:3px;color:#a6b7d9}.order-head a{text-decoration:none;font-size:11px;color:#b6d3ff}
-.workspace th,.workspace td{padding:8px 10px;border-color:#2b3853}.workspace thead th{background:#141e33;color:#aebbd7}.workspace tbody td{font-size:12px}
-.action-strip{display:grid;grid-template-columns:1fr 1fr auto;border-top:1px solid #426ab1;background:#131d35;margin-top:6px}.action-strip>div{min-width:0;padding:8px 10px;border-right:1px solid #3c4c70}.action-strip>div:last-child{border:0;text-align:right}.action-strip span{color:#c9dbf9;display:block;font-size:9px;font-weight:750;letter-spacing:.09em;text-transform:uppercase}.action-strip strong{display:block;margin-top:3px;font-size:12px;color:#a3c3ff;overflow-wrap:anywhere}.action-strip #profit{color:#7ff2aa;font-size:17px}.action-strip #profit.down{color:#ff9eab}.action-strip .trade-marks{display:flex;flex-wrap:wrap;gap:3px;margin-top:5px}.trade-marks .signal-cell{width:16px;height:15px}.workspace #status{padding:5px 10px}
-@media(max-width:780px){.terminal-shell{padding-inline:13px}.terminal-page{grid-template-columns:234px minmax(0,1fr)}.instrument{flex-wrap:wrap}.tiles{grid-template-columns:repeat(2,minmax(0,1fr))}}
-@media(max-width:535px){.terminal-shell{padding-inline:8px}.topbar{min-height:55px;gap:4px}.identity strong{font-size:21px}.identity small{font-size:8px}.tabs{gap:1px}.tabs a{font-size:10px;padding:6px 5px}.connection{font-size:9px;padding:4px 5px;gap:4px}.connection .light{width:5px;height:5px}.market-bar{padding:13px 2px 9px}.market-bar h1{font-size:30px}.volatility{padding:4px 6px;gap:4px}.volatility strong,.volatility div span{font-size:9px}.traffic{padding:3px}.traffic i{width:5px;height:5px}.filters{gap:4px}.filter,.trend-filter{min-height:28px;padding:2px 4px;font-size:9px;gap:3px}.filter select{min-height:22px;font-size:9px}.tiles{gap:5px}.tile{padding:8px 5px 7px}.tile-head{gap:4px}.market-icon{height:23px;width:23px;font-size:12px}.symbol-link{font-size:17px;letter-spacing:.01em}.tile-heading{padding-right:8px}.tile-heading small{font-size:8px}.tile .direction{font-size:8px}.metric-box{padding:2px 4px;gap:2px}.score{gap:2px}.score b{font-size:8px;padding:2px}.percent{font-size:23px}.strip-title{font-size:7px}.tiles .strip{gap:2px}.signal-cell{height:15px;font-size:8px}.terminal-page{display:flex;flex-direction:column;gap:7px}.workspace{order:-1}.plot-wrap{height:265px}.instrument h1{font-size:23px}.instrument{gap:5px;padding:7px}.asset-choice select{font-size:16px}.asset-choice span{display:none}.balance strong{font-size:21px}.action-strip>div{padding:5px}.action-strip span{font-size:8px}.side-console input,.side-console select{font-size:16px}}
+/* Condor-inspired visual skin; existing live controls and state bindings retained. */
+:root{--gold:#f5cd82;--line:#647da9;--panel:#141d3b}
+body{background:radial-gradient(ellipse at 35% 0%,#293f79,#0a1024 75%)}
+.app{max-width:1800px;gap:8px;padding:8px;grid-template-columns:17% minmax(0,1fr)}
+.sidebar,.panel,.topbar{border:2px solid transparent;border-radius:9px 2px;background:linear-gradient(145deg,#20386e,#11182f 70%) padding-box,linear-gradient(135deg,#f5d18b,#657ba5 13%,#354c79 65%,#e4bd78) border-box;box-shadow:inset 0 0 22px #080d2266,0 2px 5px #0008}
+.sidebar{padding:10px;gap:6px}.jc-brand-logo{width:88px}.side-state{margin:5px 0}.nav{gap:5px}.nav button{padding:10px 8px;background:linear-gradient(115deg,#303b57,#19213a);border-color:#53617e;box-shadow:inset 0 0 0 2px #ffffff08}.nav button.active{background:linear-gradient(110deg,#6a512d,#28273b);border-color:#e5c182}
+.topbar{padding:9px 13px}.feed-notice{margin:5px 0;padding:5px 9px}.section-title{margin:5px 0;padding:8px 12px;background:linear-gradient(100deg,#29477f,#151d35)}
+.summary{grid-template-columns:minmax(0,3.2fr) minmax(0,1fr);gap:7px}.radar-panel{background:radial-gradient(ellipse at 30% 5%,#294985,#18274f 45%,#10162d 85%) padding-box,linear-gradient(135deg,#f8d38b,#6a83ae 20%,#334b76 70%,#e9c17c) border-box}.panel h2{padding:8px 12px}.radar-panel h2{border:0;text-align:center;letter-spacing:2px}.radar-sub{margin:2px 0 8px}.radar{width:min(350px,58%);margin:8px auto 16px;border:3px solid #f2ce89;background:radial-gradient(circle,transparent 45%,#ee91a8 45.5%,#ee91a8 46%,transparent 47% 54%,#426da5 54.5%,transparent 55% 65%,#395b88 65.5%,transparent 66%),radial-gradient(circle,#1d4892,#152c5e 49%,#090e22 76%);box-shadow:0 0 0 4px #0c1730,0 0 0 8px #45618f,inset 0 0 20px #030817}.sweep{background:conic-gradient(transparent 0deg 280deg,#159c9e12 290deg,#2adac66e 330deg,#e8c68ba0 350deg,#fff0c5 359deg,transparent 360deg)}.radar-core{inset:34%;border:2px solid #f2a0b0;box-shadow:0 0 12px #f0849e99}.radar.waiting:not(.closed-win) .radar-core{border-color:#f2a0b0;background:#111a34}.radar-waiting img{border-radius:50%}.chip{background:linear-gradient(145deg,#244a81,#101a34);border:1px solid #83b5e0;border-radius:9px 2px;box-shadow:inset 0 0 0 3px #101a35;padding:7px 10px}.radar-meta{padding:0 12px 12px}.summary>article:nth-child(2){background:linear-gradient(145deg,#29314e,#181a31) padding-box,linear-gradient(145deg,#79e6cb,#536e8b 40%,#79e6cb) border-box}.summary>article:nth-child(2) h2{color:#a2f5df}.position{min-height:0;height:calc(100% - 34px);padding:10px}.position-money{grid-template-columns:1fr;gap:8px}.position .position-money .amount{margin:4px 0;font-size:26px}.position hr{margin:12px auto}.performance{margin-top:7px}.performance .body{padding:9px 12px}.metrics{grid-template-columns:repeat(4,minmax(0,1fr));gap:8px}.metrics strong{font-size:22px}.controls{gap:7px;margin:7px 0}.controls button{border-radius:10px 2px;box-shadow:inset 0 0 0 3px #ffffff18,inset 0 -6px 10px #0005;padding:12px}.primary{background:linear-gradient(#b98732,#6d440d);color:#fff0cb}.danger{background:linear-gradient(#b64350,#731e29)}.mini-radar{width:90px;margin:25px auto 18px;background:radial-gradient(circle,#192a50,#10182e);box-shadow:0 0 0 3px #364e7a,0 0 15px #263e7c}.mini-radar strong{font-size:20px}.mini-radar .ring-progress{mask:radial-gradient(farthest-side,transparent calc(100% - 3px),#000 calc(100% - 2px))}.goal-ticks{inset:-15px}.goal-ticks::before{background:repeating-conic-gradient(from 8deg,#b9c9e6 0deg 2deg,transparent 2deg 30deg)}.goal-orbit{inset:-13px}.sidebar footer{padding-top:9px}.pulse-line{width:100%;height:22px;margin:4px 0;color:#65e9b9}
+@media(max-width:850px){.app{grid-template-columns:17% minmax(0,1fr)}.nav button{font-size:9px;padding:7px 4px}.nav button span{width:15px}.metrics strong{font-size:17px}.position .position-money .amount{font-size:20px}.jc-brand-logo{width:65px}.chip{font-size:9px}.radar{width:min(330px,65%)}}
+@media(max-width:600px) and (orientation:portrait){.app{display:block}.summary{grid-template-columns:minmax(0,1fr)}.sidebar{margin-bottom:7px}.nav{flex-direction:row}.mini-radar{display:grid;margin:18px auto}.side-state{display:flex}.sidebar footer{display:block}.position-money{grid-template-columns:1fr 1fr}.metrics{grid-template-columns:repeat(2,minmax(0,1fr))}.radar{width:min(300px,72%)}.controls button{padding:10px 4px}}
 
-/* Catalog and terminal use the two palettes visible in the reference recording. */
-:root{--bg:#242128;--muted:#c2bbc9;--line:#514951;--blue:#81b9ff;--amber:#ff9132;--gain:#83ff91;--loss:#ff7d8e}
-body{background:#242128;color:#fcf7fb}
-body[data-view="terminal"]{background:#111426}
-.topbar{background:#201e25;border-bottom:1px solid #52434c;padding-inline:10px}
-.identity b{color:#ff7025}
-.identity strong{letter-spacing:.08em}
-.tabs a{background:#2a2730;border-color:#48404b;color:#e2d8e3}
-.tabs a[aria-current="page"]{color:#ffc39d;background:#35242a;border-color:#ee7848;box-shadow:inset 0 0 8px #dc611a29}
-.connection,.connection[data-state="running"]{background:#203027;color:#a1fab2;border-color:#4f865d}
-.market-bar h1{letter-spacing:.06em;text-shadow:0 1px #110e15}
-.volatility{background:#2b252b;border-color:#9a704b}
-.traffic{background:#292630;border-color:#665667}
-.traffic i{background:#48383d}
-.filter,.trend-filter{background:#2d366f;border-color:#686a96;color:#f0ecfb;box-shadow:inset 0 1px #8d8da454}
-.filter select{background:#242952;border-color:#656589}
-.trend-filter input{accent-color:#ff8b27}
-.tile{background:linear-gradient(155deg,#383039,#2e2930 88%);border-color:#625460;box-shadow:inset 0 0 0 1px #211d26}
-.tile.active{background:linear-gradient(155deg,#3b3038,#302830 88%);border-color:#ff751f;box-shadow:0 0 0 1px #fa601349,0 0 11px #ff53244c,inset 0 0 10px #9f3f2921}
-.otc-tag{background:#ff9c2e;color:#361b1d}
-.market-icon{background:#2b315f;border-color:#616890;color:#ffa44b}
-.tile .direction.up{color:#8dff92}.tile .direction.down{color:#ff8398}
-.metric-box{background:#1f2340;border-color:#57506b;box-shadow:inset 0 1px 5px #100e2360}
-.score .up{background:#184737;color:#94ffa5;box-shadow:inset 0 0 0 1px #406d5c}
-.score .down{background:#652b43;color:#ffa5b8;box-shadow:inset 0 0 0 1px #8c4f64}
-.percent{color:#79ff8d;text-shadow:0 0 9px #60ff788c}.percent.na{color:#c2bac9;text-shadow:none}
-.signal-cell{background:#363039;border-color:#5b505c;color:#e8dbe8}
-.signal-cell.win{background:#35613b;border-color:#85d584;color:#c8ffcc;box-shadow:inset 0 0 5px #a0f88e30}
-.signal-cell.loss{background:#662f41;border-color:#c2677c;color:#ffd0d6}
-.signal-cell.tie{background:#6b552f;border-color:#c1a46d;color:#fff0aa}
-body[data-view="terminal"] .topbar{background:#161a33;border-color:#434d7c}
-body[data-view="terminal"] .tabs a[aria-current="page"]{background:#283657;border-color:#5998fc;color:#c9e3ff}
-.side-console,.workspace{background:#1e223b;border-color:#414e86}
-.side-console{background:linear-gradient(155deg,#243464,#1b1e3d 55%,#171a32)}
-.console-brand a{background:#331d30;border-color:#e45360;color:#ff8490;box-shadow:0 0 7px #e6526350}
-.console-brand small,.group h2{color:#79baff;text-shadow:0 0 5px #398dff62}
-.group{background:#1e233c;border-color:#4664a2;box-shadow:inset 0 1px 2px #7bb1ff36}
-.connected-label{border-color:#6ef1c8;color:#acffe7;background:#1b3345;box-shadow:inset 0 0 7px #62eab125,0 0 7px #75ffcb32}
-.side-console input,.side-console select{background:#272943;border-color:#4f567c}
-.side-console form button{background:#243357;border-color:#527fc1}
-.side-console #start{background:#192e52;color:#97d6ff;border-color:#418fff;box-shadow:inset 0 0 9px #57b9ff30}
-.side-console #pause{background:#312136;border-color:#98566a;color:#ffd0d6}
-.instrument,.order-head{background:#293658;border-color:#475583}
-.plot-wrap{background:radial-gradient(at 36% 19%,#354275,#202a50 95%);border-color:#43517b}
-.workspace th,.workspace td{border-color:#3e496c}
-.workspace thead th{background:#252d4a;color:#c5cae0}
-.workspace tbody tr:nth-child(even){background:#202745}
-.action-strip{background:#1b2443;border-color:#4e7bcd}
 
-/* Horizontal catalog toolbar and one-minute terminal layout. */
-.terminal-shell{max-width:1376px;padding-inline:17px}
-.topbar{min-height:58px;padding-inline:11px}
-.identity{margin-right:auto}.identity strong{font-family:system-ui,sans-serif;font-size:21px;font-weight:900;letter-spacing:.045em}
-.identity small{font-size:9px;font-weight:750;letter-spacing:.125em;color:#eee4f4}
-.tabs{margin-left:5px}.tabs a{border-radius:4px;font-size:11px;letter-spacing:.055em;text-transform:uppercase;padding:7px 10px}
-.connection{border-radius:999px;padding:5px 9px;font-size:10px;font-weight:750;text-transform:uppercase}
-.market-bar{padding:13px 0 8px;display:grid;grid-template-columns:1fr minmax(150px,.72fr) minmax(175px,1.25fr);gap:8px}
-.market-bar h1{font-family:system-ui,sans-serif;font-size:clamp(18px,2.5vw,31px);font-weight:900;letter-spacing:.02em;line-height:1}
-.key{margin-top:5px;font-size:10px;font-weight:750;text-transform:uppercase}.signal-banner{display:flex;align-items:center;gap:8px;border:1px solid #4f9af8;border-radius:6px;min-height:42px;padding:5px 9px;background:linear-gradient(110deg,#10549e,#16325f);box-shadow:inset 0 0 12px #4697ff38;color:#f6fcff}.signal-banner b,.signal-banner small{display:block;font-size:10px;line-height:1.2}.signal-banner b{text-transform:uppercase;letter-spacing:.05em}.signal-banner i{display:grid;place-items:center;min-width:21px;height:21px;background:#228ef0;border-radius:50%;font-style:normal;font-weight:900;color:white}
-.volatility{min-height:42px;border-color:#ac794f;background:linear-gradient(113deg,#36251e,#30272a);min-width:0}
-.volatility strong{text-transform:uppercase;letter-spacing:.05em}.volatility div span{color:#ffe0a2}
-.filters{display:grid;grid-template-columns:minmax(150px,1.7fr) repeat(4,minmax(96px,1fr));gap:5px;margin:0 0 4px}
-.filter,.trend-filter{background:linear-gradient(#343b73,#283261);font-size:10px;border-radius:4px;min-height:34px}
-.filter select{width:100%;background:transparent;border:0;border-radius:0;padding:0;color:#fff}.filter select option{color:#fff;background:#232846}
-.filter>span:first-child{white-space:nowrap}.trend-filter{font-weight:800}
-.example-note{min-height:7px;padding-top:2px;font-size:10px}
-.tiles{grid-template-columns:repeat(4,minmax(0,1fr));gap:8px}
-.tile{border-radius:6px;padding:10px 7px 8px}
-.tile.active{border-color:#ff6825;box-shadow:0 0 6px #fe601ab0,inset 0 0 7px #fa69354a}
-.otc-tag{padding:2px 5px;font-size:8px;font-weight:900}
-.tile-head{gap:6px}.market-icon{font-size:14px;height:25px;width:25px}.tile-heading{padding-right:16px}.symbol-link{font-family:system-ui,sans-serif;font-size:15px;font-weight:900;letter-spacing:.025em;text-transform:uppercase}.tile .direction{font-size:9px}.tile-heading small{font-size:8px}.tile-rank{color:#ffe59b;display:grid;place-items:center;position:absolute;right:10px;top:23px;min-width:20px;height:20px;line-height:1;border-radius:50%;background:#554625;border:1px solid #b69a57;font:900 10px system-ui,sans-serif;text-shadow:0 0 5px #f9bc5480;box-shadow:0 0 7px #f9bc5435}.tile-rank.silver{background:#4b4657;border-color:#a8a0be;color:#efedff;box-shadow:none}.tile:has(.tile-rank) .tile-heading{padding-right:25px}
-.metric-box{padding:4px 5px;min-height:33px;margin:7px 0 5px}.score b{font-size:9px}.percent{font:900 clamp(19px,2.3vw,27px)/1 system-ui,sans-serif;font-style:italic;letter-spacing:-.07em}.strip-title{font-size:8px}
-.tiles .strip{gap:2px}.signal-cell{height:16px;font-size:8px;box-shadow:none}.signal-cell.win{box-shadow:inset 0 0 5px #a0f88e30}
-.terminal-page{grid-template-columns:259px minmax(0,1fr);gap:7px;padding-top:7px}
-.console-brand{padding:7px 0 11px}.console-brand strong{font:900 23px/1 system-ui,sans-serif;letter-spacing:.045em}.console-brand small{font:900 15px/1.2 system-ui,sans-serif;letter-spacing:.13em;margin-top:4px;color:#579aff}.console-brand a{font-weight:900;font-size:10px}
-.side-console .group{margin-bottom:7px}.group h2{font-family:system-ui,sans-serif;font-size:11px;line-height:1.2;font-weight:900;letter-spacing:.12em;color:#8bbffb}
-.side-console .kv{font-size:10px;text-transform:uppercase;font-weight:800;margin:5px 0}.side-console .kv select,.side-console .kv input{font-size:11px;font-weight:700;text-transform:none}.side-console .kv strong{font-size:11px}.side-console .toggle-row{display:flex;align-items:center;justify-content:space-between;min-height:25px;gap:6px;text-transform:uppercase;font-weight:780;font-size:8px;color:#e6e4ff}.side-console .toggle-row input{appearance:none;position:relative;flex:0 0 31px;width:31px;min-height:0;height:15px;padding:0;border-radius:15px;border:1px solid #7887ab;background:#424963;cursor:pointer}.side-console .toggle-row input::after{content:"";display:block;position:absolute;top:1px;left:2px;width:11px;height:11px;border-radius:50%;background:#c8cce0;transition:transform .12s}.side-console .toggle-row input:checked{border-color:#56bfff;background:#1d70ca;box-shadow:0 0 9px #2696ff66}.side-console .toggle-row input:checked::after{transform:translateX(14px);background:#67e6ff}
-.side-console .continuous{border-top:1px solid #384367;padding-top:5px;color:#f6b37a}.side-console .continuous strong{text-transform:none;color:#f3cfaf}
-.instrument{padding:8px 10px}.instrument h1{font:900 21px/1.1 system-ui,sans-serif;letter-spacing:.02em}
-.plot-wrap{height:clamp(287px,45vh,490px);background:radial-gradient(ellipse at 20% 5%,#303b6d,#20284d 92%)}
-.chart-timeframe{position:absolute;left:11px;bottom:27px;padding:3px 5px;font-weight:800;font-size:9px;color:#eaf3ff;background:#313e64;border:1px solid #586c9b;border-radius:3px;pointer-events:none}
-@media(max-width:1080px){.tiles{grid-template-columns:repeat(3,minmax(0,1fr))}}
-@media(max-width:780px){.terminal-shell{padding-inline:9px}.terminal-page{grid-template-columns:229px minmax(0,1fr)}.market-bar{grid-template-columns:minmax(0,1fr) minmax(120px,.64fr) minmax(138px,.77fr)}.tiles{grid-template-columns:repeat(2,minmax(0,1fr))}}
-@media(max-width:535px){.terminal-shell{padding-inline:6px}.topbar{padding-inline:4px;min-height:48px}.identity strong{font-size:15px}.identity small{font-size:7px}.tabs a{font-size:8px;padding:5px}.connection{font-size:8px;padding:3px 4px}.market-bar{grid-template-columns:minmax(0,1fr) auto;gap:5px;padding:9px 0 6px}.market-bar h1{font-size:21px}.signal-banner{grid-column:1;grid-row:2;padding:3px 5px;min-height:26px}.signal-banner i{min-width:15px;height:15px;font-size:10px}.signal-banner small{font-size:8px}.signal-banner b{font-size:8px}.volatility{grid-column:2;grid-row:1/3;min-height:29px;align-self:stretch}.volatility div span,.volatility strong{font-size:8px}.filters{grid-template-columns:repeat(2,minmax(0,1fr));gap:4px}.filter,.trend-filter{font-size:8px;min-height:26px}.filter select{font-size:10px}.filter-hide-mobile{display:none}.tile{padding:7px 4px 6px}.tile-heading{padding-right:10px}.tile:has(.tile-rank) .tile-heading{padding-right:17px}.tile-rank{right:4px;top:18px;min-width:14px;height:14px;font-size:8px}.symbol-link{font-size:12px}.tile .direction,.tile-heading small{font-size:7px}.percent{font-size:22px}.market-icon{width:20px;height:20px}.strip-title{font-size:7px}.score b{font-size:8px}.signal-cell{height:14px;font-size:7px}.terminal-page{display:flex}.side-console .kv select,.side-console .kv input{font-size:16px}.plot-wrap{height:270px}.instrument h1{font-size:16px}}
+/* Sidebar only: restore JC reference proportions and blue finish. */
+.sidebar{padding:12px 10px;gap:8px;background:linear-gradient(155deg,#183b83 0%,#102b64 52%,#183e86 100%) padding-box,linear-gradient(135deg,#dceaff,#6489d1 50%,#e4edff) border-box;box-shadow:inset 0 0 24px #3179d82b}
+.sidebar .jc-brand-logo{width: min(112px,88%);margin:0 auto 5px}
+.sidebar .brand small{font-size:10px;line-height:1.4;letter-spacing:3px;max-width:110px;margin:6px auto 0}
+.sidebar .side-state{align-items:center;gap:5px;margin:14px 0 5px}
+.sidebar .side-state .tag{min-width:0;overflow-wrap:anywhere;padding:6px 5px;line-height:1.35}
+.sidebar .nav{gap:7px}
+.sidebar .nav button{width:100%;min-height:38px;padding:9px 7px;font-size:11px;border:1px solid #91b9ef;border-radius:5px;background:linear-gradient(115deg,#1265bc,#11438b);box-shadow:inset 0 0 9px #63b4ff25;text-align:left;white-space:nowrap}
+.sidebar .nav button.active{background:linear-gradient(115deg,#74613b,#25375b);border-color:#ffe19b;color:#ffe6a5}
+.sidebar .nav button span{width:17px;color:#d6eaff}
+.sidebar .mini-radar{width:min(120px,85%);margin:26px auto 18px;padding:10px 7px;gap:4px;background:radial-gradient(circle,#193f7d,#10254f);box-shadow:0 0 0 3px #1e4b8d,0 0 20px #398aff66}
+.sidebar .mini-radar strong{font-size:24px}.sidebar .goal-amount{font-size:10px;line-height:1.15;max-width:100%;overflow-wrap:normal}.sidebar .mini-radar small{font-size:8px;max-width:75px;color:#eef4ff}
+.sidebar .mini-radar .ring-progress{background:conic-gradient(var(--ring-color) var(--ring-progress),#4489d5 var(--ring-progress));mask:radial-gradient(farthest-side,transparent calc(100% - 7px),#000 calc(100% - 6px))}
+.sidebar .goal-ticks{inset:-10px}.sidebar .goal-orbit{inset:-10px}.sidebar .pulse-line{margin:8px 0 0}
+@media(min-width:601px) and (max-width:850px){.sidebar{padding:10px 7px}.sidebar .nav button{font-size:10px;min-height:35px;padding:8px 4px}.sidebar .nav button span{width:14px}.sidebar .mini-radar strong{font-size:21px}.sidebar .goal-amount{font-size:9px}}
+@media(max-width:600px) and (orientation:portrait){.sidebar .nav button{width:auto;flex-shrink:0}.sidebar .jc-brand-logo{width:90px}}
+/* Unified dark navy palette, matching the session radar. */
+body{background:radial-gradient(ellipse at 30% 5%,#203b76,#101b3c 48%,#090f24 100%)}
+.sidebar,.panel,.topbar,.summary>article:nth-child(2){background:radial-gradient(ellipse at 30% 5%,#294985,#18274f 45%,#10162d 85%) padding-box,linear-gradient(135deg,#f5d18b,#657ba5 13%,#354c79 65%,#e4bd78) border-box;box-shadow:inset 0 0 22px #080d2266,0 2px 5px #0008}
+.summary>article:nth-child(2){background:radial-gradient(ellipse at 30% 5%,#294985,#18274f 45%,#10162d 85%) padding-box,linear-gradient(145deg,#79e6cb,#536e8b 40%,#79e6cb) border-box}
+.sidebar .nav button,button:not(.primary):not(.danger){background:linear-gradient(145deg,#294985,#18274f 55%,#10162d);box-shadow:inset 0 0 8px #7398dc22}
+.sidebar .nav button.active,.nav button.active{background:linear-gradient(115deg,#74613b,#25375b);border-color:#ffe19b;color:#ffe6a5}
+.section-title,.chip{background:linear-gradient(145deg,#294985,#18274f 55%,#10162d)}
+.sidebar .mini-radar{background:radial-gradient(circle,#294985,#18274f 55%,#10162d);box-shadow:0 0 0 3px #354f80,0 0 16px #315b9b66}
+.sidebar .mini-radar .ring-progress{background:conic-gradient(var(--ring-color) var(--ring-progress),#416399 var(--ring-progress))}
+
+/* Phone portrait: compact header matching the previous mobile layout. */
+@media (max-width:600px) and (orientation:portrait){
+ .app{display:block;width:100%;padding:8px;min-height:0}
+ .app>main{min-width:0;width:100%}
+ .sidebar{padding:12px 9px 9px;margin:0 0 9px;gap:0;min-width:0}
+ .sidebar .brand{margin:0 0 10px}
+ .sidebar .jc-brand-logo{width:96px;margin:0 auto 7px}
+ .sidebar .brand small{max-width:none;white-space:nowrap;font-size:9px;letter-spacing:3px;margin:0 auto}
+ .sidebar .side-state,.sidebar .mini-radar,.sidebar .pulse-line,.sidebar footer{display:none}
+ .sidebar .nav{display:flex;flex-direction:row;flex-wrap:nowrap;overflow-x:auto;gap:5px;margin:0;padding:0 0 2px;scrollbar-width:none;-webkit-overflow-scrolling:touch}
+ .sidebar .nav::-webkit-scrollbar{display:none}
+ .sidebar .nav button{flex:0 0 auto;width:auto;min-height:36px;padding:8px 9px;font-size:10px;white-space:nowrap}
+ .sidebar .nav button span{width:14px}
+ .topbar{grid-template-columns:repeat(2,minmax(0,1fr));padding:12px;gap:12px}
+ .summary{grid-template-columns:minmax(0,1fr);gap:10px}
+ .radar{width:min(280px,72%);margin:16px auto 18px}
+ .position{min-height:190px}
+ .metrics{grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
+ .controls{grid-template-columns:repeat(3,minmax(0,1fr));gap:5px}
+ .controls button{min-width:0;font-size:10px;padding:12px 4px}
+}
+
+/* Radar: expanding cyan scan rings, independent of trading state. */
+.radar-scan-waves{position:absolute;inset:2px;border-radius:50%;overflow:hidden;pointer-events:none;z-index:1}
+.radar-scan-waves i{position:absolute;inset:2%;border-radius:50%;border:2.5px solid #75f4ed;box-shadow:0 0 5px #65f4edaa,inset 0 0 3px #65f4ed88;opacity:0;animation:jc-scan-wave 2.4s linear infinite;transform-origin:center}
+.radar-scan-waves i:nth-child(2){display:none}
+@keyframes jc-scan-wave{0%{transform:scale(.32);opacity:0} 8%{opacity:1} 78%{opacity:.95} 100%{transform:scale(1);opacity:0}}
+.radar.paused .radar-scan-waves i{animation-play-state:paused}
+.radar.closed-win .radar-scan-waves{opacity:0}
+@media(prefers-reduced-motion:reduce){.radar-scan-waves i{animation:none;opacity:0}}
+
+.sidebar .mini-radar .goal-orbit{inset:0;z-index:4;animation:sweep 3s linear infinite;filter:drop-shadow(0 0 5px #ffd36b);overflow:visible}
+.sidebar .mini-radar .goal-orbit svg{overflow:visible}
 </style>
-<!-- Copyright 2017 The Barlow Project Authors (https://github.com/jpt/barlow)
-
-This Font Software is licensed under the SIL Open Font License, Version 1.1.
-This license is copied below, and is also available with a FAQ at:
-http://scripts.sil.org/OFL
-
-
------------------------------------------------------------
-SIL OPEN FONT LICENSE Version 1.1 - 26 February 2007
------------------------------------------------------------
-
-PREAMBLE
-The goals of the Open Font License (OFL) are to stimulate worldwide
-development of collaborative font projects, to support the font creation
-efforts of academic and linguistic communities, and to provide a free and
-open framework in which fonts may be shared and improved in partnership
-with others.
-
-The OFL allows the licensed fonts to be used, studied, modified and
-redistributed freely as long as they are not sold by themselves. The
-fonts, including any derivative works, can be bundled, embedded,
-redistributed and/or sold with any software provided that any reserved
-names are not used by derivative works. The fonts and derivatives,
-however, cannot be released under any other type of license. The
-requirement for fonts to remain under this license does not apply
-to any document created using the fonts or their derivatives.
-
-DEFINITIONS
-"Font Software" refers to the set of files released by the Copyright
-Holder(s) under this license and clearly marked as such. This may
-include source files, build scripts and documentation.
-
-"Reserved Font Name" refers to any names specified as such after the
-copyright statement(s).
-
-"Original Version" refers to the collection of Font Software components as
-distributed by the Copyright Holder(s).
-
-"Modified Version" refers to any derivative made by adding to, deleting,
-or substituting -- in part or in whole -- any of the components of the
-Original Version, by changing formats or by porting the Font Software to a
-new environment.
-
-"Author" refers to any designer, engineer, programmer, technical
-writer or other person who contributed to the Font Software.
-
-PERMISSION & CONDITIONS
-Permission is hereby granted, free of charge, to any person obtaining
-a copy of the Font Software, to use, study, copy, merge, embed, modify,
-redistribute, and sell modified and unmodified copies of the Font
-Software, subject to the following conditions:
-
-1) Neither the Font Software nor any of its individual components,
-in Original or Modified Versions, may be sold by itself.
-
-2) Original or Modified Versions of the Font Software may be bundled,
-redistributed and/or sold with any software, provided that each copy
-contains the above copyright notice and this license. These can be
-included either as stand-alone text files, human-readable headers or
-in the appropriate machine-readable metadata fields within text or
-binary files as long as those fields can be easily viewed by the user.
-
-3) No Modified Version of the Font Software may use the Reserved Font
-Name(s) unless explicit written permission is granted by the corresponding
-Copyright Holder. This restriction only applies to the primary font name as
-presented to the users.
-
-4) The name(s) of the Copyright Holder(s) or the Author(s) of the Font
-Software shall not be used to promote, endorse or advertise any
-Modified Version, except to acknowledge the contribution(s) of the
-Copyright Holder(s) and the Author(s) or with their explicit written
-permission.
-
-5) The Font Software, modified or unmodified, in part or in whole,
-must be distributed entirely under this license, and must not be
-distributed under any other license. The requirement for fonts to
-remain under this license does not apply to any document created
-using the Font Software.
-
-TERMINATION
-This license becomes null and void if any of the above conditions are
-not met.
-
-DISCLAIMER
-THE FONT SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
-EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO ANY WARRANTIES OF
-MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT
-OF COPYRIGHT, PATENT, TRADEMARK, OR OTHER RIGHT. IN NO EVENT SHALL THE
-COPYRIGHT HOLDER BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY,
-INCLUDING ANY GENERAL, SPECIAL, INDIRECT, INCIDENTAL, OR CONSEQUENTIAL
-DAMAGES, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
-FROM, OUT OF THE USE OR INABILITY TO USE THE FONT SOFTWARE OR FROM
-OTHER DEALINGS IN THE FONT SOFTWARE.
- -->
-<main class="terminal-shell">
-  <header class="topbar">
-    <a class="identity" href="#catalogador"><strong>JC <b>ALPHA</b></strong><small>Catalogador OTC</small></a>
-    <nav class="tabs" aria-label="Vistas del bot">
-      <a id="catalog-tab" href="#catalogador">Catalogador</a>
-      <a id="terminal-tab" href="#terminal">Terminal</a>
-    </nav>
-    <span class="connection" id="connection" data-state="waiting"><span class="light" aria-hidden="true"></span><span id="connection-label">Conectando</span></span>
-  </header>
-
-  <div class="catalog-page" id="catalog-page">
-    <div class="market-bar">
-      <div><h1>Mercado en vivo</h1><div class="key"><span class="key-win">●</span> Acierto <span class="key-loss">●</span> Fallo</div></div>
-      <div class="signal-banner"><i aria-hidden="true">↗</i><div><b>Señales OTC</b><small id="catalog-count">Esperando datos</small></div></div>
-      <div class="volatility" id="volatility"><span class="traffic" aria-hidden="true"><i></i><i></i><i></i></span><div><strong>Semáforo de volatilidad</strong><span id="volatility-label">Sin datos</span></div></div>
-    </div>
-    <div class="filters">
-      <label class="trend-filter"><input id="trend-only" type="checkbox"> Solo con tendencia</label>
-      <label class="filter"><span>Orden</span><select id="market-sort"><option value="performance">Por aciertos</option><option value="name">Por activo</option></select></label>
-      <label class="filter"><select id="clock-zone" aria-label="Zona horaria"><option value="Etc/GMT+6">UTC −6 (Centro)</option><option value="America/New_York">Este (Nueva York)</option><option value="UTC">UTC</option><option value="local">Hora del dispositivo</option></select></label>
-      <span class="filter filter-hide-mobile">Mercado global · OTC</span><span class="filter">Reloj 1 minuto</span>
-    </div>
-    <p class="example-note" id="catalog-status"></p>
-    <section class="tiles" id="cards" aria-label="Pares OTC"></section>
-  </div>
-
-  <div class="terminal-page" id="terminal-page" hidden>
-    <aside class="side-console">
-      <div class="console-brand"><strong>JC ALPHA</strong><small>BINARY BOT</small><a href="#catalogador">Ver catalogador</a></div>
-      <div class="group">
-        <h2>Conexión IQ Option</h2>
-        <p class="connected-label" id="console-state">Conectando</p>
-      </div>
-      <form id="form">
-        <div class="group">
-          <h2>Configuración operativa</h2>
-          <label class="kv">Modo<select name="auto"><option value="true">Catalogador</option><option value="false">Par fijo</option></select></label>
-          <label class="kv" id="fixed-label">Activo<select name="fixed"></select></label>
-          <label class="kv">Simultáneos<select name="maximum"><option value="1">1 par</option><option value="2">2 pares</option><option value="3">3 pares</option></select></label>
-          <div class="kv"><span>Cuenta</span><strong>Práctica</strong></div>
-          <label class="toggle-row">Actualizar al mejor par en tiempo real<input id="auto-switch" type="checkbox"></label>
-          <div class="kv continuous"><span>Modo de sesión</span><strong>Hasta detener</strong></div>
-          <label class="toggle-row">Habilitar stop loss y take profit<input id="limits-switch" type="checkbox"></label>
-        </div>
-        <div class="group">
-          <h2>Gestión de capital</h2>
-          <label class="kv">Importe<input name="stake" type="number" min=".01" step=".01" required></label>
-          <label class="kv">Martingala<select name="steps"><option value="0">Apagada</option><option value="1">1 nivel</option><option value="2">2 niveles</option></select></label>
-          <label class="kv session-limit">Take profit<input name="target" type="number" min="0" step=".01" required></label>
-          <label class="kv session-limit">Stop loss<input name="loss" type="number" min="0" step=".01" required></label>
-          <button class="save">Guardar ajustes</button><p id="notice" role="status"></p>
-        </div>
-      </form>
-      <div class="controls"><button id="start" class="primary">Iniciar</button><button id="pause">Detener</button></div>
-    </aside>
-    <section class="workspace" aria-label="Terminal de operaciones">
-      <div class="instrument"><div><span class="caption" id="source">IQ Option · Binarias OTC · Práctica</span><h1 id="chart-name">Mercado OTC</h1></div>
-        <label class="asset-choice"><span>Activo</span><select id="chart-symbol"></select></label>
-        <div class="balance"><span>Saldo de práctica</span><strong id="cash">—</strong></div>
-      </div>
-      <div class="plot-wrap"><canvas id="plot" role="img" aria-label="Velas OTC de un minuto"></canvas><p id="plot-empty" hidden>Esperando velas del activo.</p><span class="chart-timeframe">1m</span></div>
-      <div class="order-head"><h2>Operaciones <span id="opened">—</span></h2><a href="/trades.csv">Descargar CSV</a></div>
-      <div class="scroll">
-        <table><thead><tr><th>Activo</th><th>Señal</th><th>Hora</th><th>ID de orden</th><th>Importe</th><th>Resultado</th><th>Ganancia</th></tr></thead><tbody id="trades"></tbody></table>
-      </div>
-      <footer class="action-strip">
-        <div><span>Operando</span><strong id="running-assets">—</strong></div>
-        <div><span>Resultados recientes</span><div id="trade-marks" class="trade-marks"></div></div>
-        <div><span>Profit actual</span><strong id="profit">—</strong></div>
-      </footer>
-      <p class="example-note" id="status" aria-live="polite"></p>
-    </section>
-  </div>
-</main>
+</head>
+<body>
 <script>
-const $=id=>document.getElementById(id);
-const dollars=new Intl.NumberFormat('es-US',{style:'currency',currency:'USD'});
-let tradeTime;
-const localTime=value=>value?tradeTime.format(new Date(value*1000)):'—';
-function clockZone(){
-  const zone=$('clock-zone').value;
-  tradeTime=new Intl.DateTimeFormat('es-US',{hour:'2-digit',minute:'2-digit',hour12:false,
-     ...(zone==='local'?{}:{timeZone:zone})});
-}
-let data=null,busy=false,loaded=false,plotKey='';
-const node=(tag,txt,cls)=>{const e=document.createElement(tag);if(txt!==undefined)e.textContent=txt;if(cls)e.className=cls;return e};
-const sideClass=side=>side==='UP'?'up':side==='DOWN'?'down':'muted';
-const shade=result=>result==='Ganó'?'win':result==='Perdió'?'loss':result==='Empate'?'tie':'';
-const cell=(result)=>{
-  const item=node('span',result==='Ganó'?'✓':result==='Perdió'?'×':result?'–':'','signal-cell '+shade(result));
-  if(result)item.title=result;
-  else item.setAttribute('aria-hidden','true');
-  return item;
-};
-function showView(){
-  const terminal=location.hash==='#terminal';
-  document.body.dataset.view=terminal?'terminal':'catalog';
-  $('catalog-page').hidden=terminal;
-  $('terminal-page').hidden=!terminal;
-  $('catalog-tab').setAttribute('aria-current',terminal?'false':'page');
-  $('terminal-tab').setAttribute('aria-current',terminal?'page':'false');
-  if(terminal)drawChart();
-}
-function renderCatalog(){
-  if(!data)return;
-  const cards=data.cards.filter(card=>!$('trend-only').checked||card.side);
-  cards.sort((a,b)=>$('market-sort').value==='name'?a.symbol.localeCompare(b.symbol):
-    (b.accuracy??-1)-(a.accuracy??-1)||a.symbol.localeCompare(b.symbol));
-  $('catalog-status').textContent=cards.length?(data.preview?'Vista previa · Datos de ejemplo':''):
-    'No hay pares con tendencia en este momento.';
-  const ratios=Object.values(data.charts||{}).filter(bars=>bars.length>=24).map(bars=>{
-    const width=bar=>bar.high-bar.low;
-    const recent=bars.slice(-4).reduce((sum,bar)=>sum+width(bar),0)/4;
-    const average=bars.slice(-24,-4).reduce((sum,bar)=>sum+width(bar),0)/20;
-    return average?recent/average:1;
-  });
-  const average=ratios.length?ratios.reduce((a,b)=>a+b,0)/ratios.length:null;
-  const level=average===null?'':average>1.35?'alta':average<.75?'baja':'media';
-  $('volatility').dataset.level=level;
-  $('volatility-label').textContent=level?'Volatilidad '+level:'Sin datos suficientes';
-  $('catalog-count').textContent=data.cards.length+' activos · '+data.cards.filter(c=>c.side).length+' con tendencia';
-  const ranked=data.cards.filter(c=>c.accuracy!==null).sort((a,b)=>b.accuracy-a.accuracy||b.wins-a.wins||a.symbol.localeCompare(b.symbol));
-  const leaders=ranked.slice(0,2).map(c=>c.symbol);
-  $('cards').replaceChildren(...cards.map(c=>{
-    const tile=node('article',undefined,'tile'+(c.active?' active':''));
-    const tag=node('span','OTC','otc-tag');
-    const header=node('div',undefined,'tile-head');
-    const icon=node('span','⌁','market-icon');icon.setAttribute('aria-hidden','true');
-    const heading=node('div',undefined,'tile-heading');
-    const link=node('a',c.symbol,'symbol-link');link.href='#terminal';
-    link.onclick=()=>{$('chart-symbol').value=c.symbol;plotKey='';if(location.hash==='#terminal')drawChart()};
-    const dir=c.side==='UP'?'↑ Tendencia alcista':c.side==='DOWN'?'↓ Tendencia bajista':c.available===false?'Sin datos':'En espera';
-    heading.append(link,node('small',c.active?'En operación · 1 minuto':'Reloj: 1 minuto'),node('div',dir,'direction '+sideClass(c.side)));
-    header.append(icon,heading);
-    const metrics=node('div',undefined,'metric-box');
-    const score=node('span',undefined,'score');
-    score.append(node('b','G: '+c.wins,'up'),node('b','P: '+c.losses,'down'));
-    metrics.append(score,node('strong',c.accuracy===null?'—':c.accuracy+'%','percent'+(c.accuracy===null?' na':'')));
-    const stripTitle=node('div',undefined,'strip-title');
-    stripTitle.append(node('strong','Últimas 20 señales'),node('time',c.last?'Última '+localTime(c.last):''));
-    const strip=node('div',undefined,'strip');
-    strip.append(...Array(Math.max(0,20-c.results.length)).fill(null).concat(c.results.slice(-20)).map(cell));
-    tile.append(tag,header,metrics,stripTitle,strip);
-    const rank=leaders.indexOf(c.symbol)+1;
-    if(rank){const badge=node('span',String(rank),'tile-rank'+(rank===2?' silver':''));
-      badge.title='Puesto '+rank+' por aciertos';tile.append(badge)}
-    return tile;
-  }));
-}
-function drawChart(){
-  if(!data||$('terminal-page').hidden)return;
-  const symbol=$('chart-symbol').value;
-  const bars=(data.charts?.[symbol]||[]).slice(-25);
-  const selected=data.cards.find(card=>card.symbol===symbol);
-  $('chart-name').textContent=symbol||'Mercado OTC';
-  $('plot-empty').hidden=bars.length>1;
-  const plot=$('plot'), rect=plot.getBoundingClientRect();
-  const scale=window.devicePixelRatio||1;
-  const key=JSON.stringify([symbol,rect.width,rect.height,scale,bars,selected?.side]);
-  if(key===plotKey||!rect.width||!rect.height)return;
-  plotKey=key;
-  plot.width=Math.floor(rect.width*scale);plot.height=Math.floor(rect.height*scale);
-  const ctx=plot.getContext('2d');ctx.scale(scale,scale);
-  if(bars.length<2)return;
-  const W=rect.width,H=rect.height, left=14,right=W>540?67:52,top=18,bottom=29;
-  const gap=(W-left-right)/bars.length;
-  const high=Math.max(...bars.map(b=>b.high)),low=Math.min(...bars.map(b=>b.low));
-  const range=(high-low)||Math.max(Math.abs(high)*.0001,1e-8);
-  const y=p=>top+(high+range*.11-p)*(H-top-bottom)/(range*1.22);
-  const fmt=new Intl.NumberFormat('en-US',{useGrouping:false,maximumSignificantDigits:6});
-  ctx.font='10px system-ui';ctx.lineWidth=1;
-  for(let i=0;i<=5;i++){
-    const price=high+range*.11-range*1.22*i/5;
-    const row=y(price);ctx.strokeStyle='#4b5781';
-    ctx.beginPath();ctx.moveTo(left,row);ctx.lineTo(W-right,row);ctx.stroke();
-    ctx.fillStyle='#acb9d7';ctx.fillText(fmt.format(price),W-right+4,row+3);
-  }
-  const tickEvery=W>650?5:7;
-  bars.forEach((bar,index)=>{
-    const x=left+(index+.5)*gap;
-    if(index%tickEvery===0){
-      ctx.strokeStyle='#414d75';ctx.beginPath();ctx.moveTo(x,top);ctx.lineTo(x,H-bottom);ctx.stroke();
-      ctx.fillStyle='#abb9d6';ctx.fillText(localTime(bar.time),x-7,H-9);
-    }
-    ctx.strokeStyle=ctx.fillStyle=bar.close>=bar.open?'#89f548':'#ff4947';
-    ctx.beginPath();ctx.moveTo(x,y(bar.high));ctx.lineTo(x,y(bar.low));ctx.stroke();
-    const width=Math.min(27,Math.max(3,gap*.66));
-    ctx.fillRect(x-width/2,Math.min(y(bar.open),y(bar.close)),width,Math.max(1.5,Math.abs(y(bar.open)-y(bar.close))));
-  });
-  const last=bars.at(-1);
-  const priceY=y(last.close);
-  ctx.strokeStyle='#c0d0f3';ctx.setLineDash([4,4]);ctx.beginPath();ctx.moveTo(left,priceY);ctx.lineTo(W-right,priceY);ctx.stroke();ctx.setLineDash([]);
-  ctx.fillStyle='#4566ae';ctx.fillRect(W-right,priceY-8,right,16);
-  ctx.fillStyle='white';ctx.fillText(fmt.format(last.close),W-right+4,priceY+3);
-  if(selected?.side){
-    const label=selected.side==='UP'?'↑ Señal UP':'↓ Señal DOWN';
-    const textY=selected.side==='UP'?Math.min(H-bottom-5,y(last.low)+16):Math.max(12,y(last.high)-8);
-    ctx.font='bold 11px system-ui';
-    ctx.fillStyle=selected.side==='UP'?'#9affad':'#ffa0a9';
-    ctx.fillText(label,Math.max(left,W-right-ctx.measureText(label).width-3),textY);
-  }
-}
-function render(state){
-  data=state;
-  $('source').textContent=state.source;
-  $('status').textContent=state.status;
-  $('connection').dataset.state=state.running?'running':state.ready?'paused':'waiting';
-  $('connection-label').textContent=state.running?'Operando':state.ready?'Conectado':'Pendiente';
-  $('console-state').textContent=state.preview?'Cuenta de práctica · Vista previa':state.ready?'Conexión exitosa':state.status;
-  $('start').disabled=state.running||!state.ready;
-  $('pause').disabled=!state.running;
-  $('cash').textContent=state.cash===null?'—':dollars.format(state.cash);
-  $('profit').textContent=dollars.format(state.profit);
-  $('profit').className=state.profit>0?'up':state.profit<0?'down':'';
-  $('opened').textContent=state.open;
-  $('running-assets').textContent=state.cards.filter(c=>c.active).map(c=>c.symbol).join(' / ')||'En espera';
-  $('trade-marks').replaceChildren(...state.trades.filter(t=>shade(t.result)).slice(0,14).reverse().map(t=>cell(t.result)));
-  const rows=state.trades.map(t=>{
-    const tr=node('tr');
-    const values=[t.symbol,t.side,localTime(t.opened),t.order_id||'—',dollars.format(t.stake),t.result,t.pnl==null?'—':dollars.format(t.pnl)];
-    const labels=['','','Hora','ID de orden','Importe','Resultado','Ganancia'];
-    values.forEach((value,i)=>{
-      const style=i===0?'symbol':i===1?sideClass(t.side):i===5?(t.result==='Ganó'?'up':t.result==='Perdió'?'down':'result-open'):i===6&&t.pnl!=null?(t.pnl>0?'up':t.pnl<0?'down':''):'';
-      const td=node('td',value,style);if(labels[i])td.dataset.label=labels[i];tr.append(td);
-    });
-    return tr;
-  });
-  if(!rows.length){const tr=node('tr');const td=node('td','Todavía no hay operaciones.','empty muted');td.colSpan=7;tr.append(td);rows.push(tr)}
-  $('trades').replaceChildren(...rows);
-  if(!loaded){
-    const fields=$('form').elements;
-    for(const card of state.cards){
-      fields.fixed.append(new Option(card.symbol,card.symbol));
-      $('chart-symbol').append(new Option(card.symbol,card.symbol));
-    }
-    for(const [key,value] of Object.entries(state.config))fields[key].value=value;
-    $('limits-switch').checked=Number(fields.target.value)>0||Number(fields.loss.value)>0;
-    syncOptions();
-    loaded=true;
-  }
-  renderCatalog();drawChart();
-}
-async function refresh(){
-  if(busy)return;
-  busy=true;
-  try{const r=await fetch('/state',{cache:'no-store'});if(!r.ok)throw Error();render(await r.json())}
-  catch{$('status').textContent='Sin conexión con el bot local.'}
-  finally{busy=false}
-}
-async function post(action,payload={}){
-  try{const res=await fetch('/'+action,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
-    const result=await res.json();$('notice').textContent=result.message;await refresh();
-  }catch{$('notice').textContent='No se pudo contactar al bot local.'}
-}
-$('start').onclick=()=>post('start');
-$('pause').onclick=()=>post('pause');
-$('trend-only').onchange=renderCatalog;
-$('market-sort').onchange=renderCatalog;
-$('chart-symbol').onchange=drawChart;
-function syncOptions(){
-  const isAuto=$('form').elements.auto.value==='true';
-  $('auto-switch').checked=isAuto;
-  $('fixed-label').hidden=isAuto;
-  document.querySelectorAll('.session-limit').forEach(label=>{label.hidden=!$('limits-switch').checked});
-}
-$('form').elements.auto.onchange=syncOptions;
-$('auto-switch').onchange=()=>{$('form').elements.auto.value=String($('auto-switch').checked);syncOptions()};
-$('limits-switch').onchange=syncOptions;
-$('clock-zone').onchange=()=>{clockZone();plotKey='';if(data)render(data)};
-$('form').onsubmit=event=>{event.preventDefault();const values=Object.fromEntries(new FormData(event.target));values.auto=values.auto==='true';if(!$('limits-switch').checked){values.target='0';values.loss='0'};post('settings',values)};
-window.addEventListener('hashchange',()=>{showView();window.scrollTo(0,0)});
-window.addEventListener('resize',drawChart);
-clockZone();showView();refresh();setInterval(refresh,1000);
+window.addEventListener('DOMContentLoaded',function(){var a=document.querySelector('.app');window.parent.postMessage({isStreamlitMessage:true,type:'streamlit:setFrameHeight',height:Math.max(650,a?Math.ceil(a.getBoundingClientRect().height):650)},'*')});
 </script>
-</html>
+<div class="app">
+<aside class="sidebar">
+<div class="brand"><img class="jc-brand-logo" src="data:image/webp;base64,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" alt="JC ALPHA EDGE" width="156" height="156"><small>PRECISIÓN · CONTROL</small>
+</div>
+<div class="side-state">
+<span class="muted">ESTADO</span>
+<span class="tag" id="sideStatus">PAUSADO</span>
+</div>
+<nav class="nav">
+<button class="active" data-page="resumen">
+<span>◈</span>Resumen</button>
+<button data-page="operacion">
+<span>⚙</span>Operación</button>
+<button data-page="entradas">
+<span>↗</span>Entradas</button>
+<button data-page="registro">
+<span>▤</span>Registro</button>
+<button data-page="senal">
+<span>◎</span>Señal</button>
+<button data-page="conexion">
+<span>⌁</span>Conexión</button>
+</nav>
+<div class="mini-radar">
+<span class="goal-ticks" aria-hidden="true"></span>
+<span class="ring-progress" aria-hidden="true"></span>
+<span class="goal-start" aria-hidden="true"></span>
+<span class="goal-end" aria-hidden="true"></span>
+<span class="goal-orbit" aria-hidden="true"><svg viewBox="0 0 202 202"><defs><linearGradient id="goalSweepGold" x1="0" y1="1" x2="1" y2="0"><stop offset="0" stop-color="#e9b846" stop-opacity="0"/><stop offset=".55" stop-color="#f4c75a"/><stop offset="1" stop-color="#fff4c5"/></linearGradient></defs><path d="M 5.20 89.37 L 5.36 87.98 L 5.53 86.59 L 5.72 85.20 L 5.93 83.82 L 6.15 82.43 L 6.39 81.05 L 6.64 79.67 L 6.92 78.30 L 7.21 76.92 L 7.53 75.55 L 7.86 74.19 L 8.21 72.82 L 8.58 71.47 L 8.96 70.11 L 9.37 68.76 L 9.79 67.42 L 10.24 66.08 L 10.70 64.74 L 11.18 63.42 L 11.68 62.09 L 12.20 60.78 L 12.74 59.47 L 13.29 58.17 L 13.86 56.87 L 14.46 55.58 L 15.07 54.30 L 15.70 53.03 L 16.34 51.76 L 17.01 50.51 L 17.69 49.26 L 18.39 48.02 L 19.11 46.79 L 19.85 45.57 L 20.61 44.36 L 21.38 43.15 L 22.17 41.96 L 22.98 40.78 L 23.80 39.61 L 24.64 38.45 L 25.50 37.30 L 26.38 36.17 L 27.27 35.04 L 28.18 33.93 L 29.10 32.83 L 30.04 31.74 L 31.00 30.66 L 31.97 29.60 L 32.96 28.55 L 33.97 27.51 L 34.99 26.49 L 36.02 25.48 L 37.07 24.48 L 38.14 23.50 L 39.22 22.54 L 40.31 21.58 L 41.42 20.65 L 42.55 19.73 L 43.68 18.82 L 44.84 17.93 L 46.00 17.05 L 47.18 16.19 L 48.37 15.35 L 49.57 14.52 L 50.79 13.71 L 52.02 12.92 L 53.26 12.14 L 54.51 11.38 L 55.78 10.64 L 57.06 9.92 L 58.35 9.21 L 59.65 8.52 L 60.96 7.85 L 62.28 7.20 L 63.61 6.56 L 64.95 5.95 L 66.30 5.35 L 67.66 4.77 L 69.03 4.21 L 70.41 3.67 L 71.80 3.15 L 73.20 2.65 L 74.60 2.17 L 76.02 1.71 L 77.44 1.27 L 78.87 0.84 L 80.30 0.44 L 81.74 0.06 L 83.19 -0.30 L 84.65 -0.64 L 86.11 -0.96 L 87.58 -1.26 L 89.05 -1.54 L 90.53 -1.79 L 92.01 -2.03 L 93.50 -2.24 L 94.99 -2.44 L 96.49 -2.61 L 97.99 -2.76 L 99.49 -2.89 L 101.00 -3.00 L 101.00 13.00 L 99.72 12.91 L 98.44 12.84 L 97.16 12.79 L 95.88 12.76 L 94.59 12.75 L 93.30 12.76 L 92.01 12.78 L 90.73 12.83 L 89.44 12.89 L 88.15 12.97 L 86.86 13.08 L 85.57 13.20 L 84.28 13.34 L 82.99 13.50 L 81.70 13.68 L 80.42 13.88 L 79.13 14.10 L 77.85 14.33 L 76.57 14.59 L 75.30 14.86 L 74.02 15.16 L 72.75 15.47 L 71.49 15.81 L 70.22 16.16 L 68.96 16.53 L 67.71 16.92 L 66.46 17.33 L 65.22 17.76 L 63.98 18.21 L 62.74 18.67 L 61.52 19.16 L 60.29 19.66 L 59.08 20.18 L 57.87 20.72 L 56.67 21.28 L 55.48 21.86 L 54.29 22.45 L 53.11 23.07 L 51.94 23.70 L 50.78 24.35 L 49.63 25.01 L 48.48 25.70 L 47.35 26.40 L 46.22 27.12 L 45.11 27.86 L 44.00 28.61 L 42.91 29.38 L 41.82 30.17 L 40.75 30.98 L 39.69 31.80 L 38.64 32.64 L 37.60 33.49 L 36.58 34.36 L 35.56 35.25 L 34.56 36.15 L 33.57 37.07 L 32.60 38.00 L 31.63 38.95 L 30.68 39.91 L 29.75 40.89 L 28.83 41.88 L 27.92 42.89 L 27.03 43.91 L 26.15 44.95 L 25.29 45.99 L 24.44 47.06 L 23.61 48.13 L 22.79 49.22 L 21.99 50.32 L 21.21 51.44 L 20.44 52.57 L 19.69 53.71 L 18.95 54.86 L 18.23 56.02 L 17.53 57.20 L 16.85 58.38 L 16.18 59.58 L 15.54 60.79 L 14.91 62.00 L 14.29 63.23 L 13.70 64.47 L 13.13 65.72 L 12.57 66.98 L 12.03 68.24 L 11.51 69.52 L 11.01 70.80 L 10.54 72.09 L 10.08 73.39 L 9.64 74.70 L 9.22 76.01 L 8.82 77.33 L 8.44 78.66 L 8.08 80.00 L 7.74 81.34 L 7.43 82.68 L 7.13 84.04 L 6.86 85.39 L 6.62 86.75 L 6.39 88.12 L 6.20 89.49 Z" fill="url(#goalSweepGold)"/></svg></span>
+<strong>0%</strong>
+<span class="goal-amount" id="goalAmount"></span>
+<small id="goalStatus">EFECTIVIDAD</small>
+</div>
+<svg class="pulse-line" viewBox="0 0 160 22" aria-hidden="true" style="overflow:hidden"><defs><linearGradient id="jcSweepLight" x1="0" x2="1" y1="0" y2="0"><stop offset="0" stop-color="#52e8ae" stop-opacity="0"/><stop offset=".30" stop-color="#52e8ae" stop-opacity=".18"/><stop offset=".65" stop-color="#73efbd" stop-opacity=".95"/><stop offset=".82" stop-color="#91ffd0"/><stop offset="1" stop-color="#52e8ae" stop-opacity="0"/></linearGradient><mask id="jcFixedWave" maskUnits="userSpaceOnUse" x="0" y="0" width="160" height="22"><path d="M0 11 H15 L18 9 L20 12 L23 11 H27 L29 8 L31 15 L33 5 L35 14 L37 9 L40 11 H56 L58 8 L60 15 L62 5 L64 14 L66 9 L69 11 H85 L87 8 L89 15 L91 5 L93 14 L95 9 L98 11 H114 L116 8 L118 15 L120 5 L122 14 L124 9 L127 11 H143 L145 8 L147 15 L149 5 L151 14 L153 9 L156 11 H160" fill="none" stroke="white" stroke-width="1.15" stroke-linejoin="round" stroke-linecap="round"/></mask></defs><path d="M0 11 H15 L18 9 L20 12 L23 11 H27 L29 8 L31 15 L33 5 L35 14 L37 9 L40 11 H56 L58 8 L60 15 L62 5 L64 14 L66 9 L69 11 H85 L87 8 L89 15 L91 5 L93 14 L95 9 L98 11 H114 L116 8 L118 15 L120 5 L122 14 L124 9 L127 11 H143 L145 8 L147 15 L149 5 L151 14 L153 9 L156 11 H160" fill="none" stroke="#5ba69a" stroke-opacity=".22" stroke-width=".85"/><g mask="url(#jcFixedWave)"><rect x="-48" y="0" width="48" height="22" fill="url(#jcSweepLight)"><animate attributeName="x" values="-48;160;160" keyTimes="0;.78;1" dur="2.2s" repeatCount="indefinite"/></rect></g></svg><footer>
+<span class="gold" id="executionFooter"></span>
+<br>BTC · Rondas de 15 minutos<br><span id="accountTypeLabel"></span><br>
+<span class="green"><span id="feedStatus">● Esperando datos</span></span>
+</footer>
+</aside>
+<main>
+<header class="topbar">
+<div>
+<small>ESTADO DEL BOT</small>
+<strong id="status">PAUSADO</strong>
+</div>
+<div>
+<small>MERCADO</small>
+<strong>BTC · 15 MINUTOS</strong>
+</div>
+<div>
+<small>SESIÓN</small>
+<strong><span id="sessionTime">HORA DE MIAMI</span></strong>
+</div>
+<div>
+<small>MODO</small>
+<strong class="green" id="executionModeLabel"></strong>
+</div>
+</header>
+<div class="feed-notice"><span id="liveMessage">Conectando el motor con Kalshi y Coinbase…</span></div>
+<div class="section-title">
+<b id="pageNum">01</b>
+<span id="pageTitle">Resumen</span>
+</div>
+<section id="resumen" class="page">
+<div class="summary">
+<article class="panel radar-panel">
+<h2>Radar de sesión</h2>
+<p class="radar-sub">Lectura de mercado · Confirmación · Ejecución</p>
+<div class="top-controls body" style="padding-top:0;padding-bottom:0">
+<span class="chip">MERCADO<span class="gold" id="marketLabel"> · ESPERANDO</span>
+</span>
+<span class="chip">LÍMITE DE ENTRADA <b id="entryLimit">60 ¢</b>
+</span>
+</div>
+<div class="radar paused waiting" id="radar">
+<div class="sweep" aria-hidden="true"></div>
+<div class="radar-scan-waves" aria-hidden="true"><i></i><i></i></div>
+<span class="radar-ticks" aria-hidden="true"></span>
+<span class="radar-progress" aria-hidden="true">
+<span class="ring-progress"></span>
+<span class="radar-lead"></span>
+</span>
+<span class="radar-orbit" aria-hidden="true"></span>
+<span class="radar-close-wave" aria-hidden="true"></span>
+<span class="radar-close-spark" aria-hidden="true"></span>
+<span class="rnum n">00</span>
+<span class="rnum e">15</span>
+<span class="rnum s">30</span>
+<span class="rnum w">45</span>
+<div class="radar-core">
+<span class="radar-waiting" aria-hidden="true"><img class="radar-emblem" alt=""><small>ESPERANDO</small></span>
+<span class="radar-signal"><b id="radarSignal"></b><small>CONFIRMADA</small></span>
+<span class="radar-outcome" role="status"><span class="radar-outcome-title">CERRADA</span><small>CON GANANCIA</small></span>
+</div>
+</div>
+<div class="radar-meta">
+<span class="chip">DIRECCIÓN<b id="activeSignal">ESPERANDO</b>
+</span>
+<span class="chip">PRIMERA SEÑAL<b id="firstSignal">—</b>
+</span>
+<span class="chip">RONDA<b id="roundClock">— / 15:00</b>
+</span>
+</div>
+</article>
+<article class="panel">
+<h2>Posición</h2>
+<div class="position">
+<div class="position-money">
+<div><span class="label">PAGÓ</span><div class="amount" id="positionPaid">$0.00</div></div>
+<div><span class="label" id="positionResultLabel">GANANCIA / PÉRDIDA ACTUAL</span><div class="amount" id="unrealized">—</div></div>
+</div>
+<span class="muted" id="positionNote">Sin operaciones</span>
+<hr>
+<strong id="openContracts" hidden>0 CONTRATOS</strong>
+<hr>
+<strong class="gold" id="positionSide">SIN POSICIÓN</strong>
+<small class="position-target"><span class="muted">STOP PROFIT</span> <b class="gold" id="positionTarget">—</b></small>
+</div>
+</article>
+</div>
+<article class="panel performance">
+<h2>Performance</h2>
+<div class="body metrics">
+<div>
+<span class="label">RESULTADO ACUMULADO</span>
+<strong data-metric="result">$0.00</strong>
+</div>
+<div>
+<span class="label">GANANCIA REALIZADA</span>
+<strong data-metric="result">$0.00</strong>
+</div>
+<div>
+<span class="label">META ACUMULADA</span>
+<strong class="gold" id="goalDisplay">$50</strong>
+</div>
+<div>
+<span class="label">PROGRESO DE LA META</span>
+<div class="strength">
+<i>
+</i>
+</div>
+<small class="muted" id="progressText">0% · Sin operaciones</small>
+</div>
+</div>
+</article>
+<div class="controls">
+<button class="primary" id="start" disabled>▶ INICIAR</button>
+<button id="pause">Ⅱ PAUSAR</button>
+<button class="danger" id="close">□ CERRAR TODO</button>
+</div>
+<div class="notice"><span id="radarNotice">El radar sigue las señales confirmadas. Pausar entradas conserva la gestión de salidas.</span></div>
+<div class="kalshi-probs" aria-label="Precios de compra de Kalshi">
+<div><small>UP · Sube</small><strong id="kalshiUp">—</strong></div>
+<div><small>Baja · DOWN</small><strong id="kalshiDown">—</strong></div>
+</div>
+<article class="panel price-chart">
+<h2>BTC · Ronda actual <span id="chartStatus">Esperando precios de Kalshi</span></h2>
+<div class="body">
+<div class="chart-quotes">
+<div><small>Target Kalshi</small><strong id="chartTarget">—</strong></div>
+<div><small id="chartPriceSource">BTC actual</small><strong id="chartPrice">—</strong><span id="chartDistance"></span></div>
+<div class="chart-round-clock"><small>Tiempo restante</small><strong id="chartRoundClock" role="timer">—</strong></div>
+</div>
+<canvas id="roundPriceCanvas" role="img" aria-label="Precio de BTC durante la ronda frente al target de Kalshi"></canvas>
+</div>
+</article>
+</section>
+<section id="operacion" class="page hidden">
+<article class="panel" style="margin-bottom:12px">
+<h2>Plan de operación</h2>
+<div class="body">
+<div class="top-controls">
+<span>BTC · 15 minutos</span>
+<span class="gold"><span id="savedState">AJUSTES DEL SERVIDOR</span></span>
+</div>
+<div class="strength">
+<i style="width:100%">
+</i>
+</div>
+<div class="metrics">
+<span>01 · Lectura</span>
+<span>02 · Señal</span>
+<span>03 · Entrada</span>
+<span>04 · Salida</span>
+</div>
+</div>
+</article>
+<form id="settings">
+<div class="settings-grid">
+<article class="panel">
+<h2>Control principal</h2><small>Saldo de prueba · No se envían órdenes reales.</small>
+<div class="body">
+<div class="field">
+<label>Capital asignado al bot ($)<small><span id="cashLabel">Capital asignado</span></small>
+</label>
+<input type="number" name="balance" value="50" min="1" max="1000000" required>
+</div>
+<div class="field">
+<label>Meta de ganancia acumulada ($)</label>
+<input type="number" name="goal" value="50" min="0" required><small>No se reinicia cada día. Ejemplo: capital $20 + meta $10 = saldo objetivo $30. Al alcanzarla se detienen las entradas.</small>
+</div>
+<input type="hidden" name="contracts" value="1">
+<input type="hidden" name="maxTrade" value="10">
+
+<div class="field">
+<label>Porcentaje del saldo por apuesta (%)</label>
+<select name="riskPct"><option value="5">5%</option><option value="10" selected>10%</option><option value="15">15%</option><option value="20">20%</option><option value="25">25%</option><option value="30">30%</option><option value="40">40%</option><option value="50">50%</option><option value="60">60%</option><option value="70">70%</option><option value="80">80%</option><option value="85">85%</option><option value="90">90%</option><option value="95">95%</option><option value="100">100%</option></select>
+</div>
+<div class="field">
+<label for="martingaleEnabled">Martingala ×2</label>
+<input id="martingaleEnabled" type="checkbox" name="martingale" aria-controls="martingaleFields">
+</div>
+<div id="martingaleFields" class="hidden">
+<div class="field">
+<label for="martingaleInitial">Monto inicial ($)</label>
+<input id="martingaleInitial" name="martingaleInitial" type="number" value="0.50" min="0.01" max="100000" step="0.01" inputmode="decimal" required>
+</div>
+<div class="field">
+<label for="martingaleLevels">Máximo de niveles</label>
+<input id="martingaleLevels" type="number" name="martingaleLevels" value="4" min="1" max="12" step="1" inputmode="numeric" required>
+</div>
+<div class="martingale-levels" id="martingaleRows"></div>
+</div>
+<div class="field">
+<label>Máximo de entradas por ronda</label>
+<input type="number" name="entries" value="1" min="1" max="100" required>
+</div>
+</div>
+</article>
+<article class="panel">
+<h2>Precios y protección</h2>
+<div class="body">
+<div class="field">
+<label>Precio máximo de compra (¢)</label>
+<input type="number" name="maxEntry" value="60" min="1" max="99" required>
+</div>
+<div class="field">
+<label>Tomar profit (%)<small>Porcentaje del contrato en Kalshi: 90% = vender a 90¢ o más. Se aplica al guardar, también a posiciones abiertas.</small></label>
+<select name="tp"><option value="0">Desactivado</option><option value="5">5%</option><option value="10">10%</option><option value="15">15%</option><option value="20">20%</option><option value="25">25%</option><option value="30">30%</option><option value="40">40%</option><option value="50">50%</option><option value="60">60%</option><option value="70">70%</option><option value="80">80%</option><option value="85">85%</option><option value="90">90%</option><option value="95">95%</option><option value="100">100%</option></select>
+</div>
+<div class="field">
+<label>Stop loss (%)<small>Porcentaje de pérdida sobre lo pagado; 0 desactiva.</small></label>
+<select name="sl"><option value="0">Desactivado</option><option value="5">−5%</option><option value="10">−10%</option><option value="15">−15%</option><option value="20">−20%</option><option value="25">−25%</option><option value="30">−30%</option><option value="40">−40%</option><option value="50">−50%</option><option value="60">−60%</option><option value="70">−70%</option><option value="80">−80%</option><option value="85">−85%</option><option value="90">−90%</option><option value="95">−95%</option><option value="100">−100%</option></select>
+</div>
+<div class="field">
+<label>Cerrar por señal contraria<small>Ajuste de salida; no fija la dirección del cerebro</small>
+</label>
+<input type="checkbox" name="reverse" checked>
+</div>
+<input type="hidden" name="fee" value="2">
+</div>
+</article>
+</div>
+<button type="submit" class="primary save">GUARDAR Y APLICAR AJUSTES</button>
+</form>
+<div class="notice">La meta usa la ganancia acumulada. El historial se conserva al cambiar el capital.</div>
+</section>
+<section id="entradas" class="page hidden">
+<article class="panel">
+<h2>Entradas de la sesión <button id="exportCSV" style="float:right;padding:4px 10px;font-size:10px">EXPORTAR CSV</button></h2>
+<div class="table-wrap">
+<table>
+<thead>
+<tr>
+<th>Hora</th>
+<th>Ronda</th>
+<th>Dirección</th>
+<th>Contratos</th>
+<th>Precio</th>
+<th>Estado</th>
+</tr>
+</thead><tbody id="entriesRows"></tbody>
+</table>
+</div>
+<div class="empty" id="entriesEmpty">Aún no hay compras ejecutadas.</div>
+</article>
+</section>
+<section id="registro" class="page hidden">
+<article class="panel">
+<h2>Registro de operaciones y eventos</h2>
+<div class="table-wrap">
+<table>
+<thead>
+<tr>
+<th>Hora local</th>
+<th>Acción</th>
+<th>Detalle</th>
+</tr>
+</thead>
+<tbody id="logs">
+</tbody>
+</table>
+</div>
+</article>
+</section>
+<section id="senal" class="page hidden">
+<div class="settings-grid">
+<article class="panel">
+<h2>Lectura del cerebro</h2>
+<div class="body">
+<div class="empty">
+<div class="gold" style="font-size:28px;margin-bottom:15px"><span id="signalTitle">ESPERANDO DATOS</span></div><span id="signalDetail">El motor está arrancando.</span></div>
+<div class="field">
+<label>Dirección actual</label>
+<strong id="signalDirection">—</strong>
+</div>
+<div class="field">
+<label>Primera señal de la ronda</label>
+<strong id="signalFirst">—</strong>
+</div>
+<div class="field">
+<label>Precio de BTC</label>
+<strong id="btcPrice">—</strong>
+</div>
+<div class="field">
+<label>Objetivo de la ronda</label>
+<strong id="targetPrice">—</strong>
+</div>
+</div>
+</article>
+
+</div>
+</section>
+<section id="conexion" class="page hidden">
+<article class="panel">
+<h2>Conexión Kalshi <span>App 134 · revisión 4</span></h2>
+<div class="body">
+<p class="muted">Conectar verifica la cuenta y deja las entradas pausadas; INICIAR activa las operaciones.</p>
+<div class="field">
+<label>Cuenta de prueba · conexión privada deshabilitada</label>
+</div>
+<div class="field">
+<label>API Key ID</label>
+<input id="apiKey" class="wide" style="max-width:360px" type="text" placeholder="API Key ID de Kalshi" autocomplete="off">
+</div>
+<div class="field">
+<label>Clave privada</label>
+<textarea id="privateKey" class="wide" style="-webkit-text-security:disc;max-width:360px;min-height:100px;background:#090f23;color:white;border:1px solid #a58d52;padding:9px" placeholder="Clave privada PEM de Kalshi" spellcheck="false" autocomplete="off"></textarea>
+</div>
+<p class="muted">Para reconectar tras reinicios, configura KALSHI_API_KEY (o KALSHI_API_KEY_ID) y KALSHI_PRIVATE_KEY en los secretos del servidor. No se requiere contraseña de ALPHA EDGE.</p>
+<div style="display:flex;gap:10px;flex-wrap:wrap;margin-top:15px"><button id="testApi" class="primary">CONECTAR</button></div><div class="notice"><span id="connectionNotice">Cuenta sin conectar.</span></div>
+</div>
+</article>
+</section>
+</main>
+</div>
+<div class="toast hidden" id="toast" role="status">
+</div>
+<script>
+const $=s=>document.querySelector(s),esc=v=>String(v??'—').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+$('.radar-emblem').src=$('.jc-brand-logo').src;
+const money=v=>v==null?'—':new Intl.NumberFormat('en-US',{style:'currency',currency:'USD'}).format(v),cents=v=>v==null?'—':Number(v).toFixed(1)+'¢';
+const localtime=v=>v?new Date(v).toLocaleTimeString('es-US',{timeZone:'America/New_York',hour12:true}):'—';
+const names={balance:'starting_balance',goal:'daily_goal_dollars',contracts:'contracts',maxTrade:'max_trade_dollars',riskPct:'risk_pct',martingale:'martingale_enabled',martingaleLevels:'martingale_levels',martingaleInitial:'martingale_initial',entries:'max_entries_round',maxEntry:'max_entry_cents',tp:'take_profit_pct',sl:'stop_loss_pct',reverse:'close_on_reverse',fee:'fee_cents_per_contract'};
+const titles={resumen:'Resumen',operacion:'Operación y ajustes',entradas:'Entradas',registro:'Registro',senal:'Señal',conexion:'Conexión'};
+let dirty=false,loaded=false,current=null,pending=null,sequence=0,acknowledged=new Set(),endAt=null;
+function post(type,extra={}){window.parent.postMessage({isStreamlitMessage:true,type,...extra},'*')}
+const phoneLayout=window.matchMedia('(max-width:600px)');
+let lastHeight=0;
+function height(){
+  // The two-column panel must be able to shrink when its iframe is taller than its content.
+  const h=Math.max(650,Math.ceil($('.app').getBoundingClientRect().height));
+  if(h!==lastHeight){
+    lastHeight=h;
+    post('streamlit:setFrameHeight',{height:h});
+  }
+}
+function toast(msg){$('#toast').textContent=msg;$('#toast').classList.remove('hidden');clearTimeout(window.toastTimer);window.toastTimer=setTimeout(()=>$('#toast').classList.add('hidden'),4500)}
+function busy(on){for(const s of ['#start','#pause','#close','#testApi','#exportCSV','#settings button[type=submit]'])$(s).disabled=on}
+function action(action,payload={}){if(pending){toast('Esperando confirmación del servidor.');return}let id=Date.now()+'-'+(++sequence)+'-'+Math.random().toString(36).slice(2);pending=id;busy(true);post('streamlit:setComponentValue',{value:{id,action,payload},dataType:'json'});setTimeout(()=>{if(pending===id){pending=null;busy(false);toast('Sin confirmación del servidor. Revisa Registro antes de repetir.')}},25000)}
+document.querySelectorAll('[data-page]').forEach((b,i)=>b.onclick=()=>{document.querySelectorAll('.page').forEach(p=>p.classList.add('hidden'));$('#'+b.dataset.page).classList.remove('hidden');document.querySelectorAll('[data-page]').forEach(n=>n.classList.remove('active'));b.classList.add('active');$('#pageTitle').textContent=titles[b.dataset.page];$('#pageNum').textContent=String(i+1).padStart(2,'0');height()});
+$('#start').onclick=()=>action('command',{command:'start'});$('#pause').onclick=()=>action('command',{command:'pause'});$('#close').onclick=()=>{if(confirm('¿Pausar compras y cerrar las posiciones del bot?'))action('command',{command:'close'})};
+const form=$('#settings');
+let levelLayout='';
+function martingalePreview(){
+  const {martingale,martingaleLevels,martingaleInitial}=form.elements;
+  const enabled=martingale.checked;
+  $('#martingaleFields').classList.toggle('hidden',!enabled);
+  martingaleLevels.disabled=!enabled;
+  martingaleInitial.disabled=!enabled;
+  if(!enabled)return;
+  const levels=martingaleLevels.validity.valid?martingaleLevels.valueAsNumber:0;
+  const initial=martingaleInitial.validity.valid?martingaleInitial.valueAsNumber:NaN;
+  const layout=JSON.stringify([levels,initial]);
+  if(layout===levelLayout)return;
+  levelLayout=layout;
+  const rows=$('#martingaleRows');rows.replaceChildren();
+  for(let i=0;i<levels;i++){
+    const row=document.createElement('div');row.className='martingale-row';
+    const label=document.createElement('span');label.textContent='Nivel '+(i+1);
+    const amount=document.createElement('strong');amount.textContent=Number.isFinite(initial)?money(initial*2**i):'—';
+    row.append(label,amount);rows.append(row);
+  }
+}
+form.oninput=()=>{dirty=true;$('#savedState').textContent='CAMBIOS SIN GUARDAR';martingalePreview()};
+form.onsubmit=e=>{
+  e.preventDefault();const cfg={};
+  for(const name of ['goal','riskPct','entries','maxEntry','tp','sl','reverse','martingale','martingaleLevels','martingaleInitial']){
+    const el=form.elements[name];
+    if(!el.disabled)cfg[names[name]]=el.type==='checkbox'?el.checked:Number(el.value);
+  }
+  if(!form.elements.balance.disabled)cfg.starting_balance=Number(form.elements.balance.value);
+  action('settings',cfg);
+};
+$('#testApi').disabled=true;$('#testApi').onclick=()=>{const key_id=$('#apiKey').value.trim(),pem=$('#privateKey').value;if(!key_id||!pem.trim()){toast('Para REAL completa el API Key ID y la clave privada PEM.');return}if(pending)return;let browser_token;
+try {
+  if(!current?.portal_connection){
+  const saved=localStorage.getItem(kalshiBrowserKey);
+  browser_token=/^[0-9a-f]{64}$/.test(saved||'')?saved:Array.from(crypto.getRandomValues(new Uint8Array(32)),b=>b.toString(16).padStart(2,'0')).join('');
+  localStorage.setItem(kalshiBrowserKey,browser_token);
+  }
+} catch {
+  browser_token=undefined;
+  browserNotice='Este navegador bloqueó guardar la conexión.';
+}
+action('connect_real',{environment:'live',accept_real:true,key_id,pem,browser_token})};
+$('#exportCSV').onclick=()=>action('export');
+function setText(el,value){
+  const text=String(value??'');
+  if(el.textContent!==text)el.textContent=text;
+}
+function setRows(el,html){
+  if(el.lastRenderedRows===html)return;
+  el.innerHTML=html;
+  el.lastRenderedRows=html;
+}
+const chartClock=new Intl.DateTimeFormat('en-US',{timeZone:'America/New_York',hour:'2-digit',minute:'2-digit',second:'2-digit',hourCycle:'h23'});
+// In the reference plot, an existing feature moves about 1/30 of the width per second.
+const chartWindowSeconds=30;
+const chartFinalWindowSeconds=30;
+const chartStrongDistanceFraction=.0005;
+function chartNearClose(series,latest,now){
+  const secondsRemaining=series?.end-now/1000;
+  return !!latest&&secondsRemaining>0&&secondsRemaining<=chartFinalWindowSeconds
+    &&now-latest[0]*1000<=10000;
+}
+const reducedChartMotion=window.matchMedia('(prefers-reduced-motion: reduce)');
+let chartModel=null, chartFrame=0, chartKey='';
+const mixChart=(a,b,f)=>a+(b-a)*f;
+function chartBounds(series,latest){
+  const start=latest[0]-chartWindowSeconds;
+  const prices=series.points.filter(point=>point[0]>=start).map(point=>point[1]);
+  prices.push(chartTip(series.points,start)[1]);
+  const min=Math.min(...prices),max=Math.max(...prices),pad=Math.max((max-min)*.12,.5);
+  return {low:min-pad,high:max+pad};
+}
+function chartFrameAt(model,now){
+  const p=model.duration?Math.min(1,Math.max(0,(now-model.began)/model.duration)):1;
+  const progress=1-(1-p)**2;
+  const position=mixChart(model.fromTime,model.latest[0],p);
+  const bounds={
+    low:mixChart(model.from.low,model.to.low,progress),
+    high:mixChart(model.from.high,model.to.high,progress)
+  };
+  return {position,bounds,done:p>=1};
+}
+function chartSlope(points,i){
+  const [t,p]=points[i],before=points[i-1],after=points[i+1];
+  const left=before?(p-before[1])/(t-before[0]):null;
+  const right=after?(after[1]-p)/(after[0]-t):null;
+  if(left===null||right===null)return left??right??0;
+  if(left*right<=0)return 0;
+  const dtLeft=t-before[0],dtRight=after[0]-t;
+  const a=2*dtRight+dtLeft,b=dtRight+2*dtLeft;
+  return (a+b)/(a/left+b/right);
+}
+function chartTip(points,stamp){
+  if(stamp<=points[0][0])return points[0];
+  for(let i=1;i<points.length;i++){
+    const [a,p]=points[i-1],[b,q]=points[i];
+    if(stamp<=b){
+      const dt=b-a,t=(stamp-a)/dt,u=1-t;
+      const p1=p+chartSlope(points,i-1)*dt/3;
+      const q1=q-chartSlope(points,i)*dt/3;
+      const price=u*u*u*p+3*u*u*t*p1+3*u*t*t*q1+t*t*t*q;
+      return [stamp,price];
+    }
+  }
+  return points.at(-1);
+}
+function animatePriceChart(now){
+  chartFrame=0;
+  const model=chartModel;
+  if(!model)return;
+  const frame=chartFrameAt(model,now);
+  paintRoundPrice(model.state,model.fresh,frame,model.nearClose);
+  if(!frame.done)chartFrame=requestAnimationFrame(animatePriceChart);
+}
+function drawRoundPrice(state,now=Date.now()){
+  const series=state?.price_chart;
+  const points=series?.points||[], latest=points.at(-1);
+  const canvas=$('#roundPriceCanvas');
+  if(!canvas.clientWidth||!canvas.clientHeight)return;
+  const fresh=latest&&now-latest[0]*1000<=30000&&now<series.end*1000;
+  const nearClose=chartNearClose(series,latest,now);
+  const key=JSON.stringify([canvas.clientWidth,canvas.clientHeight,window.devicePixelRatio,series,state?.target,!!fresh,nearClose]);
+  if(key===chartKey)return;
+  chartKey=key;
+  const source=series?.source==='COINBASE'?'Coinbase':'Kalshi';
+  setText($('#chartStatus'),fresh?source+' en vivo':latest?'Último dato de '+source:'Esperando precio BTC');
+  setText($('#chartPriceSource'),latest?'BTC actual · '+source:'BTC actual');
+  setText($('#chartTarget'),money(state?.target));
+  setText($('#chartPrice'),money(latest?.[1]));
+  const target=state?.target;
+  const distance=latest&&Number.isFinite(target)?latest[1]-target:null;
+  setText($('#chartDistance'),distance===null?'':(distance>0?'+':'')+money(distance));
+  $('#chartDistance').style.color=distance>0?'#34d399':distance<0?'#f87171':'#efc864';
+  if(chartFrame){cancelAnimationFrame(chartFrame);chartFrame=0;}
+  if(!latest){chartModel=null;paintRoundPrice(state,false,null);return;}
+  const began=performance.now();
+  const priorSeries=chartModel?.state.price_chart;
+  const previousModel=priorSeries?.ticker===series.ticker&&priorSeries?.source===series.source?chartModel:null;
+  const previous=previousModel?chartFrameAt(previousModel,began):null;
+  const to=chartBounds(series,latest);
+  const fromTime=previous?Math.max(points[0][0],previous.position):latest[0];
+  const gap=latest[0]-fromTime;
+  const animate=previous&&previousModel.fresh&&fresh&&!reducedChartMotion.matches&&gap>0&&gap<=5;
+  chartModel={state,fresh,nearClose,latest,to,from:animate?previous.bounds:to,
+    fromTime:animate?fromTime:latest[0],began,duration:animate?gap*1000:0};
+  animatePriceChart(began);
+}
+function paintRoundPrice(state,fresh,frame,nearClose=false){
+  const series=state?.price_chart,points=series?.points||[],latest=points.at(-1);
+  const target=state?.target;
+  const canvas=$('#roundPriceCanvas'),w=canvas.clientWidth,h=canvas.clientHeight;
+  if(!w||!h)return;
+  const ratio=Math.min(2,window.devicePixelRatio||1);
+  if(canvas.width!==Math.round(w*ratio))canvas.width=Math.round(w*ratio);
+  if(canvas.height!==Math.round(h*ratio))canvas.height=Math.round(h*ratio);
+  const ctx=canvas.getContext('2d');
+  ctx.setTransform(ratio,0,0,ratio,0,0);ctx.clearRect(0,0,w,h);
+  ctx.font='11px system-ui,sans-serif';
+  const green='#34d399',red='#f87171',gold='#efc864',muted='#a6b8df';
+  const directionColor=price=>!Number.isFinite(target)||price===target?gold:price>target?green:red;
+  if(!latest){
+    ctx.fillStyle=muted;ctx.textAlign='center';ctx.fillText('Esperando datos de la ronda',w/2,h/2);
+    return;
+  }
+  const left=20,right=w-82,top=25,bottom=h-24;
+  if(right<=left)return;
+  const end=frame.position,start=end-chartWindowSeconds;
+  const tip=chartTip(points,end);
+  const low=Math.min(frame.bounds.low,tip[1]-.25);
+  const high=Math.max(frame.bounds.high,tip[1]+.25);
+  const x=t=>left+(t-start)/chartWindowSeconds*(right-left);
+  const y=price=>top+(high-price)/(high-low)*(bottom-top);
+  const tipX=x(tip[0]),tipY=y(tip[1]);
+  const visibleTarget=Number.isFinite(target)&&target>=low&&target<=high;
+  const railX=3,railWidth=6,railHeight=bottom-top;
+  ctx.fillStyle='#253957';
+  ctx.beginPath();
+  ctx.roundRect(railX,top,railWidth,railHeight,railWidth/2);
+  ctx.fill();
+  if(Number.isFinite(target)&&tip[1]!==target){
+    const above=tip[1]>target;
+    const range=above?high-target:target-low;
+    const distance=Math.abs(tip[1]-target);
+    const strongDistance=target*chartStrongDistanceFraction;
+    const latestDistance=(latest[1]-target)*(above?1:-1);
+    const fillRange=nearClose&&strongDistance>0&&latestDistance>=strongDistance
+      ?Math.min(range,strongDistance):range;
+    const fillHeight=railHeight*Math.min(1,distance/fillRange);
+    const fillTop=above?bottom-fillHeight:top;
+    const barColor=ctx.createLinearGradient(0,above?bottom:top,0,above?fillTop:fillTop+fillHeight);
+    barColor.addColorStop(0,above?'#08735a':'#8a243b');
+    barColor.addColorStop(1,above?'#37ffb6':'#ff4869');
+    ctx.save();
+    ctx.shadowColor=above?'#37ffb6':'#ff4869';
+    ctx.shadowBlur=7;
+    ctx.fillStyle=barColor;
+    ctx.beginPath();
+    ctx.roundRect(railX,fillTop,railWidth,fillHeight,railWidth/2);
+    ctx.fill();
+    ctx.restore();
+  }
+  ctx.strokeStyle='#253957';ctx.fillStyle=muted;ctx.textAlign='left';ctx.lineWidth=1;
+  for(let i=0;i<4;i++){
+    const rate=i/3, py=top+(bottom-top)*rate;
+    ctx.beginPath();ctx.moveTo(left,py);ctx.lineTo(right,py);ctx.stroke();
+    if(!fresh||Math.abs(py-tipY)>14)ctx.fillText(money(high-(high-low)*rate),right+10,py+4);
+  }
+  ctx.textAlign='center';
+  const tickSeconds=w<480?10:5;
+  for(let t=Math.ceil(start/tickSeconds)*tickSeconds;t<=end;t+=tickSeconds){
+    const tx=x(t);
+    if(tx>=left+23&&tx<=right-23)ctx.fillText(chartClock.format(new Date(t*1000)),tx,h-5);
+  }
+  if(Number.isFinite(target)){
+    const ty=visibleTarget?y(target):target>high?top-9:bottom+5;
+    ctx.strokeStyle=gold;ctx.setLineDash(visibleTarget?[5,5]:[]);
+    ctx.beginPath();ctx.moveTo(left,ty);ctx.lineTo(right,ty);ctx.stroke();ctx.setLineDash([]);
+    const label=visibleTarget?'Target Kalshi':target>high?'Target Kalshi ↑':'Target Kalshi ↓';
+    ctx.textAlign=visibleTarget?'left':'center';
+    const width=ctx.measureText(label).width+10;
+    const labelX=visibleTarget?left+5:(left+right)/2;
+    ctx.fillStyle='#0b132c';
+    ctx.fillRect(visibleTarget?left:labelX-width/2,ty-8,width,16);
+    ctx.fillStyle=gold;ctx.fillText(label,labelX,ty+4);
+  }
+  const firstIndex=Math.max(0,points.findIndex(point=>point[0]>=start)-1);
+  const [firstTime,firstPrice]=points[firstIndex],firstX=x(firstTime),firstY=y(firstPrice);
+  const curve=new Path2D(),area=new Path2D();
+  curve.moveTo(firstX,firstY);
+  area.moveTo(firstX,firstY);
+  let lastX=firstX;
+  for(let i=firstIndex+1;i<points.length&&points[i-1][0]<end;i++){
+    const [a,p]=points[i-1],[b,q]=points[i];
+    const dt=b-a,ax=x(a),bx=x(b),drift=(bx-ax)/3;
+    const p1=p+chartSlope(points,i-1)*dt/3;
+    const q1=q-chartSlope(points,i)*dt/3;
+    for(const path of [curve,area])path.bezierCurveTo(ax+drift,y(p1),bx-drift,y(q1),bx,y(q));
+    lastX=bx;
+  }
+  area.lineTo(lastX,bottom);area.lineTo(firstX,bottom);area.closePath();
+  ctx.save();ctx.beginPath();ctx.rect(left,top,Math.max(0,tipX-left),bottom-top);ctx.clip();
+  const fill=ctx.createLinearGradient(0,top,0,bottom);
+  fill.addColorStop(0,directionColor(tip[1])+'30');fill.addColorStop(1,'#0b132c00');
+  ctx.fillStyle=fill;ctx.fill(area);
+  function stroke(color,from,to){
+    if(to<=from)return;
+    ctx.save();ctx.beginPath();ctx.rect(left-4,from,right-left+8,to-from);ctx.clip();
+    ctx.strokeStyle=color;ctx.lineWidth=2.4;ctx.lineCap='round';ctx.stroke(curve);ctx.restore();
+  }
+  if(visibleTarget){const split=y(target);stroke(green,top,split);stroke(red,split,bottom);}
+  else stroke(directionColor(tip[1]),top,bottom);
+  ctx.restore();
+  if(fresh){
+    ctx.globalAlpha=.22;ctx.fillStyle=directionColor(tip[1]);
+    ctx.beginPath();ctx.arc(tipX,tipY,8,0,Math.PI*2);ctx.fill();ctx.globalAlpha=1;
+  }
+  ctx.fillStyle=directionColor(tip[1]);
+  ctx.beginPath();ctx.arc(tipX,tipY,4,0,Math.PI*2);ctx.fill();
+  if(fresh){
+    ctx.textAlign='left';ctx.font='600 11px system-ui,sans-serif';
+    ctx.fillText(money(tip[1]),right+10,tipY+4);
+  }
+}
+if(typeof ResizeObserver!=='undefined' && $('#roundPriceCanvas'))new ResizeObserver(()=>drawRoundPrice(current)).observe($('#roundPriceCanvas'));
+function updateGoalRing(stats){
+  const indicator=$('.mini-radar');
+  const wins=Number(stats?.wins||0), losses=Number(stats?.losses||0), total=wins+losses;
+  const progress=total?wins/total*100:0;
+  indicator.style.setProperty('--ring-progress',progress+'%');
+  indicator.style.setProperty('--goal-angle',progress*3.6+'deg');
+  indicator.style.setProperty('--ring-color',total?'#39e6a0':'var(--gold)');
+  indicator.querySelector('.ring-progress').style.background=total?'conic-gradient(#39e6a0 '+progress+'%, #ef5350 '+progress+'%)':'';
+  setText($('.mini-radar strong'),total?progress.toFixed(0)+'%':'—');
+  setText($('#goalAmount'),total?'WIN '+progress.toFixed(0)+'% · LOSS '+(100-progress).toFixed(0)+'%': 'WIN 0 · LOSS 0');
+  setText($('#goalStatus'),'EFECTIVIDAD');
+  indicator.title='Primera señal por ronda · WIN: '+wins+' · LOSS: '+losses+' · Pendientes: '+Number(stats?.pending||0);
+}
+function showRadarSignal(signal){
+  $('#radar').classList.toggle('waiting',!signal);
+  setText($('#radarSignal'),signal||'');
+}
+function showRadarProgress(progress){
+  const radar=$('#radar');
+  radar.classList.toggle('gaining',progress>0);
+  radar.style.setProperty('--ring-progress',progress+'%');
+  radar.style.setProperty('--radar-angle',progress*3.6+'deg');
+}
+function tradeGroup(trade){
+  // Partial fills keep the original entry evidence when the remaining row is split off.
+  try{
+    const entry=JSON.parse(trade.entry_evidence||'{}');
+    const order=entry?.client_order_id||entry?.order_id;
+    if(order)return 'entry:'+order;
+  }catch{}
+  return 'trade:'+trade.id;
+}
+function recentWinningClose(snapshot,now){
+  if(!(snapshot.execution_mode==='paper'))return null;
+  const openGroups=new Set(snapshot.positions.map(tradeGroup));
+  const closedGroups=new Map();
+  for(const trade of snapshot.trades){
+    if(!trade.closed)continue;
+    const group=tradeGroup(trade);
+    if(openGroups.has(group))continue;
+    const summary=closedGroups.get(group)||{pnl:0,closedAt:0};
+    summary.pnl+=trade.pnl||0;
+    summary.closedAt=Math.max(summary.closedAt,Date.parse(trade.closed)||0);
+    closedGroups.set(group,summary);
+  }
+  let latest=null;
+  for(const [group,{pnl,closedAt}] of closedGroups){
+    if(pnl>0&&now-closedAt>=0&&now-closedAt<8000&&(!latest||closedAt>latest.closedAt)){
+      latest={key:group+'@'+closedAt,closedAt,pnl};
+    }
+  }
+  return latest;
+}
+let lastRadarClose=null,radarFlashTimer;
+function updateRadarPosition(snapshot,net,netAtTarget){
+  // A winning position gets a short green marker when no profitable target is set.
+  const progress=snapshot.positions.length&&net>0
+    ? (netAtTarget>0?Math.min(98,net/netAtTarget*100):10)
+    : 0;
+  showRadarProgress(progress);
+  const radar=$('#radar');
+  if(!(snapshot.execution_mode==='paper')){
+    clearTimeout(radarFlashTimer);
+    radar.classList.remove('closed-win');
+    return null;
+  }
+  const close=recentWinningClose(snapshot,Date.now());
+  if(close&&close.key!==lastRadarClose){
+    lastRadarClose=close.key;
+    clearTimeout(radarFlashTimer);
+    if(radar.classList.contains('closed-win')){
+      radar.classList.remove('closed-win');
+      // Restart the visual effect if a second close arrives before the first animation ends.
+      void radar.offsetWidth;
+    }
+    radar.classList.add('closed-win');
+    radarFlashTimer=setTimeout(()=>radar.classList.remove('closed-win'),1800);
+  }
+  return close;
+}
+let settingsSignature='';
+function update(s){current=s;const fresh=s.updated&&Date.now()-Date.parse(s.updated)<15000&&s.status!=='SIN DATOS',active=fresh?s.signal:null;
+const entryStatus=!(s.execution_mode==='paper')?'SIN CONEXIÓN A KALSHI':s.running?'ACTIVO':'ENTRADAS PAUSADAS';
+setText($('#status'),entryStatus);setText($('#sideStatus'),entryStatus);$('#radar').classList.toggle('paused',!fresh);showRadarSignal(active);setText($('#activeSignal'),active||'ESPERANDO');setText($('#firstSignal'),s.first_signal||'—');setText($('#marketLabel'),fresh?(s.book?.source==='websocket'?' · WEBSOCKET ACTIVO':' · DATOS ACTIVOS'):' · SIN DATOS');setText($('#feedStatus'),fresh?'● Mercado conectado':'● Esperando datos');const linked=(s.execution_mode==='paper');
+const pauseDetails=linked&&!s.running&&s.pause_reason?s.pause_reason+' · ':'';
+const positionDetails=linked&&!s.running&&s.positions.length?'Posición abierta registrada · ':'';
+setText($('#liveMessage'),pauseDetails+positionDetails+s.message);$('#start').disabled=!!pending||!linked;setText($('#executionModeLabel'),'');setText($('#executionFooter'),'');setText($('#accountTypeLabel'),'');$('#positionNote').dataset.connected=String(linked);
+setText($('#radarNotice'),(s.retention||'Pausar entradas mantiene las salidas. Cerrar todo espera liquidez y precios actuales.')+' · '+(s.market?.ticker||'Sin ronda verificada'));setText($('#entryLimit'),s.settings.max_entry_cents+' ¢');setText($('#goalDisplay'),money(s.settings.daily_goal_dollars));setText($('#sessionTime'),'MIAMI · '+localtime(new Date().toISOString()));
+let metrics=document.querySelectorAll('[data-metric]');[s.totals.accumulated,s.totals.realized].forEach((value,i)=>{setText(metrics[i],(value>0?'+':'')+money(value));metrics[i].style.color=value>0?'#34d399':value<0?'#f87171':'inherit'});let progress=s.settings.daily_goal_dollars?Math.max(0,Math.min(100,s.totals.accumulated/s.settings.daily_goal_dollars*100)):0;$('.performance .strength i').style.width=progress+'%';setText($('#progressText'),progress.toFixed(0)+'% · '+s.totals.completed+' cerradas');updateGoalRing(s.signal_stats);
+let count=s.positions.reduce((n,p)=>n+p.quantity,0);setText($('#openContracts'),count+' CONTRATOS');let net=0,netAtTarget=0,hasTarget=true,marked=true;for(const p of s.positions){if(!fresh||p.ticker!==s.market?.ticker){marked=false;break}let left=p.quantity,value=0;for(const [price,n]of s.book?.[p.side]?.bids||[]){let take=Math.min(left,n);left-=take;value+=take*price;if(left<=0)break}if(left>0){marked=false;break}const fees=p.entry_fee+s.settings.fee_cents_per_contract*p.quantity/100;
+  net+=(value-p.entry*p.quantity)/100-fees;
+  const target=p.tp_pct??s.settings.take_profit_pct;
+  hasTarget=hasTarget&&target>0&&target<=100;
+  netAtTarget+=(target-p.entry)*p.quantity/100-fees;
+}
+const recentClose=updateRadarPosition(s,marked?net:null,hasTarget?netAtTarget:null);
+const openPosition=s.positions[0];
+const closedPosition=openPosition?null:recentClose;
+const target=openPosition?.tp_pct??s.settings.take_profit_pct;
+setText($('#positionTarget'),target>0?target+' %':'DESACTIVADO');
+setText($('#positionSide'),openPosition?.side||(closedPosition?'CERRADA CON GANANCIA':'SIN POSICIÓN'));
+setText($('#positionResultLabel'),closedPosition?'GANANCIA REALIZADA':'GANANCIA / PÉRDIDA ACTUAL');
+setText($('#positionPaid'),money(s.positions.reduce((total,p)=>total+p.entry*p.quantity/100+p.entry_fee,0)));
+setText($('#unrealized'),closedPosition?'+'+money(closedPosition.pnl):marked?((net>0?'+':'')+money(net)):'—');
+$('#unrealized').style.color=closedPosition||(marked&&openPosition&&net>0)?'#34d399':marked&&openPosition&&net<0?'#f87171':'inherit';
+setText($('#positionNote'),closedPosition?'Cierre registrado':openPosition?(marked?'Neto estimado · comisiones de salida estimadas':'Esperando liquidez / liquidación'):'Sin operaciones');
+setText($('#cashLabel'),'Disponible del bot: '+money(s.totals.cash)+(linked?' · Cuenta: '+money(s.account_balance):''));
+const signature=JSON.stringify(s.settings);
+if(!loaded||(!dirty&&settingsSignature!==signature)){settingsSignature=signature;for(const [name,key]of Object.entries(names)){let el=form.elements[name];if(el.type==='checkbox')el.checked=s.settings[key];else {let raw=s.settings[key];let value=(raw!==undefined&&raw!==null&&Number.isFinite(Number(raw)))?Number(raw):(name==='tp'?90:name==='sl'?10:Number(el.value)||0);if(el.tagName==='SELECT'){for(const o of Array.from(el.options)){if(!Number.isFinite(Number(o.value))||o.textContent.includes('undefined')||o.textContent.includes('NaN'))o.remove()}if(!Array.from(el.options).some(o=>Number(o.value)===value)){let option=document.createElement('option');option.value=String(value);option.textContent=value===0?'Desactivado':(name==='sl'?'−':'+')+value+'%';el.add(option)}}if(el.value!==String(value))el.value=String(value)}}loaded=true;setText($('#savedState'),'AJUSTES DEL SERVIDOR')}form.elements.balance.disabled=s.running||s.positions.length>0;
+martingalePreview();
+setRows($('#entriesRows'),s.trades.map(t=>'<tr><td>'+localtime(t.opened)+'</td><td>'+esc(t.ticker)+'</td><td>'+esc(t.side)+'</td><td>'+t.quantity+'</td><td>'+cents(t.entry)+'</td><td>'+esc(t.reason||'ABIERTA')+(t.closed?' · '+money(t.pnl):'')+'</td></tr>').join(''));$('#entriesEmpty').classList.toggle('hidden',s.trades.length>0);
+setRows($('#logs'),s.events.map(e=>'<tr><td>'+localtime(e.at)+'</td><td>'+esc(e.kind)+'</td><td>'+esc(e.message)+'</td></tr>').join(''));
+setText($('#signalTitle'),active||(!fresh?'ESPERANDO DATOS':'ANALIZANDO'));setText($('#signalDetail'),s.quality||s.message);setText($('#signalDirection'),active||'—');setText($('#signalFirst'),s.first_signal||'—');setText($('#btcPrice'),money(s.price));setText($('#targetPrice'),money(s.target));
+endAt=s.market?.close_time?Date.parse(s.market.close_time):null;setText($('#connectionNotice'),(browserNotice||s.connection?.message||'Cuenta sin conectar.')+(s.pending_orders?' · ÓRDENES PENDIENTES: '+s.pending_orders:''));height();tick()}
+function tick(){
+  const now=Date.now();
+  drawRoundPrice(current,now);
+  const m=current?.market;
+  const prices=current?.panel_quotes;
+  const quoteFresh=prices && m && prices.ticker===m.ticker && now<prices.expires && now<Date.parse(m.close_time);
+  const quote=side=>{
+    const n=prices?.[side];
+    return quoteFresh && Number.isFinite(n) && n>=0 && n<=100 ? n+'%' : '—';
+  };
+  setText($('#kalshiUp'),quote('UP'));
+  setText($('#kalshiDown'),quote('DOWN'));
+
+  const sec=Number.isFinite(endAt)?Math.max(0,Math.floor((endAt-now)/1000)):null;
+  const remaining=sec===null?'—':String(Math.floor(sec/60)).padStart(2,'0')+':'+String(sec%60).padStart(2,'0');
+  setText($('#roundClock'),remaining+' / 15:00');
+  setText($('#chartRoundClock'),remaining);
+  if(current?.updated&&now-Date.parse(current.updated)>15000){
+    setText($('#marketLabel'),' · DATOS ATRASADOS');
+    setText($('#activeSignal'),'ESPERANDO');
+    $('#radar').classList.add('paused');
+    showRadarSignal(null);
+    showRadarProgress(0);
+  }
+}
+const kalshiBrowserKey='alpha-edge-kalshi-connection-v1';
+let restoreAttempted=false;
+let browserNotice='';
+function setBrowserNotice(message){
+  browserNotice=message;
+  setText($('#connectionNotice'),message);
+}
+function restoreKalshiConnection(snapshot){
+  if(restoreAttempted||!snapshot||snapshot.portal_connection||(snapshot.execution_mode==='paper')||pending)return;
+  restoreAttempted=true;
+  try {
+    const token=localStorage.getItem(kalshiBrowserKey);
+    if(token)action('restore_connection',{token});
+    else setBrowserNotice('Este navegador todavía no tiene una conexión guardada.');
+  } catch {
+    setBrowserNotice('Este navegador bloqueó recuperar la conexión.');
+  }
+}
+window.addEventListener('message',e=>{if(e.source!==window.parent||e.data?.type!=='streamlit:render')return;window.__lastRender=Date.now();const args=e.data.args||{};let reply=args.reply;if(reply&&acknowledged.has(reply.id))reply=null;if(reply?.ok&&reply.kind==='connect_real'){
+  $('#privateKey').value='';
+  $('#apiKey').value='';
+  if(reply.browser_connection_saved)setBrowserNotice('Conexión guardada en este navegador.');
+}if(reply?.kind==='restore_connection'){
+  setBrowserNotice(reply.message);
+}if(reply&&reply.ok&&reply.kind==='settings'){dirty=false;loaded=false;if(reply.saved_settings){if(args.snapshot)args.snapshot.settings=reply.saved_settings;form.elements.goal.value=String(reply.saved_settings.daily_goal_dollars);$('#goalDisplay').textContent=money(reply.saved_settings.daily_goal_dollars)}}if(args.snapshot)update(args.snapshot);if(reply&&reply.id&&!acknowledged.has(reply.id)){acknowledged.add(reply.id);if(acknowledged.size>100)acknowledged.delete(acknowledged.values().next().value);if(pending===reply.id){pending=null;busy(false)}if(reply.csv){let a=document.createElement('a');a.href=URL.createObjectURL(new Blob(['\ufeff'+reply.csv],{type:'text/csv;charset=utf-8'}));a.download='alpha_historial.csv';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),2000)}toast(reply.message);post('streamlit:setComponentValue',{value:{id:'ack-'+reply.id,action:'ack',payload:{}},dataType:'json'})}restoreKalshiConnection(args.snapshot);});
+window.addEventListener('resize',height);if(typeof ResizeObserver!=='undefined')new ResizeObserver(height).observe(document.body);setInterval(tick,1000);post('streamlit:componentReady',{apiVersion:1});height();requestAnimationFrame(()=>{lastHeight=0;height()});setTimeout(()=>{lastHeight=0;height()},500);
+/* Vigilante de conexión: si el servidor deja de enviar datos (iPhone en segundo plano, red caída), recarga sola. */
+window.__lastRender=Date.now();window.__lastRevive=0;
+function revive(){if(pending||Date.now()-window.__lastRevive<20000)return;window.__lastRevive=Date.now();try{window.parent.location.reload()}catch(_){try{location.reload()}catch(__){}}}
+setInterval(()=>{const quiet=Date.now()-window.__lastRender;if(quiet>30000){const fs=document.getElementById('feedStatus');if(fs)fs.textContent='● Reconectando…';revive()}},5000);
+document.addEventListener('visibilitychange',()=>{if(!document.hidden&&Date.now()-window.__lastRender>8000)revive()});
+
+</script></body></html>
 """
 
+class PanelQuotes:
+    """Solo para las tarjetas. Comparte una consulta pública entre sesiones."""
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.public = MarketData()
+        self.cached = None
+        self.busy = False
+        self.next_read = 0
 
-def make_handler(catalog):
-    class Handler(BaseHTTPRequestHandler):
-        def log_message(self, *_):
-            pass
-
-        def send(self, content, mime, status=200, filename=None):
-            raw = content.encode("utf-8")
-            self.send_response(status)
-            self.send_header("Content-Type", mime + "; charset=utf-8")
-            self.send_header("Content-Length", str(len(raw)))
-            self.send_header("Cache-Control", "no-store")
-            self.send_header("X-Content-Type-Options", "nosniff")
-            self.send_header("X-Frame-Options", "DENY")
-            if filename:
-                self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
-            self.end_headers()
-            self.wfile.write(raw)
-
-        def send_json(self, data, status=200):
-            self.send(json.dumps(data, default=float, ensure_ascii=False), "application/json", status)
-
-        def valid_host(self):
-            host = self.headers.get("Host")
-            return host in {f"127.0.0.1:{self.server.server_port}", f"localhost:{self.server.server_port}"}
-
-        def do_GET(self):
-            if not self.valid_host():
-                self.send_json({"message": "Dirección no válida."}, 403)
-                return
-            path = urlsplit(self.path).path
-            if path == "/":
-                self.send(HTML, "text/html")
-            elif path == "/state":
-                self.send_json(catalog.view())
-            elif path == "/trades.csv":
-                self.send(catalog.export(), "text/csv", filename="operaciones_otc.csv")
-            else:
-                self.send_json({"message": "Ruta no disponible."}, 404)
-
-        def do_POST(self):
-            if not self.valid_host() or self.headers.get("Origin") != f"http://{self.headers.get('Host')}":
-                self.send_json({"message": "Abre el panel en el navegador local."}, 403)
-                return
-            try:
-                length = int(self.headers.get("Content-Length", 0))
-                if not 0 < length <= 8192:
-                    raise ValueError("Solicitud inválida.")
-                payload = json.loads(self.rfile.read(length))
-                path = urlsplit(self.path).path
-                if path == "/settings":
-                    catalog.configure(payload)
-                    message = "Ajustes guardados."
-                elif path in ("/start", "/pause"):
-                    catalog.toggle(path == "/start")
-                    message = "Bot iniciado." if catalog.running else "Bot pausado."
-                else:
-                    self.send_json({"message": "Ruta no disponible."}, 404)
-                    return
-                self.send_json({"message": message})
-            except (ValueError, KeyError, TypeError, ArithmeticError) as exc:
-                self.send_json({"message": str(exc) or "Ajuste inválido."}, 400)
-
-    return Handler
-
-
-
-
-def run_iq(catalog, email, password, stop):
-    connection = Connection(email, password)
-    try:
-        account = connection.call("connect", timeout=45)
-        catalog.bind(account)
-        warm = {}
-        balance = connection.call("balance")
-        with catalog.lock:
-            catalog.cash = balance
-            catalog.connected = True
-            catalog.status = "Cuenta de práctica conectada."
-        while not stop.is_set():
-            catalog.close_orders(connection)
-            now = connection.call("clock")
-            minute = now // SECOND * SECOND
-            if minute > catalog.minute and 2 <= now - minute < 20:
-                available = connection.call("market", catalog.symbols)
-                balance = connection.call("balance")
-                with catalog.lock:
-                    catalog.available = set(available)
-                    catalog.cash = balance
-                histories = {}
-                for symbol in available:
-                    old = warm.setdefault(symbol, {})
-                    count = HISTORY_BARS if len(old) < max(PERIODS) else 5
-                    candles = connection.call("candles", symbol, count, now)
-                    old.update((row["time"], Bar.from_row(row)) for row in candles)
-                    recent = sorted(old)[-HISTORY_BARS:]
-                    warm[symbol] = {stamp: old[stamp] for stamp in recent}
-                    histories[symbol] = [old[stamp] for stamp in recent]
-                candidates = catalog.collect(minute, histories)
-                with catalog.lock:
-                    if not catalog.available:
-                        catalog.status = "Ningún par configurado está abierto para binarias de 1 minuto."
-                    elif catalog.running and not candidates:
-                        catalog.status = "Escaneando pares OTC."
-                catalog.place(connection, minute, candidates)
-            stop.wait(0.8)
-    except (BrokerError, ValueError, KeyError, OSError, sqlite3.Error) as exc:
-        catalog.report(str(exc), disconnect=True)
-    finally:
-        connection.close()
-
-
-def main():
-    parser = argparse.ArgumentParser(description="Bot automático para la cuenta de práctica de IQ Option.")
-    parser.add_argument("--symbols", default=DEFAULT_SYMBOLS,
-                        help="Activos OTC separados por comas, con los nombres de IQ Option.")
-    parser.add_argument("--data", type=Path, help="Archivo SQLite para esta cuenta de práctica.")
-    parser.add_argument("--no-browser", action="store_true")
-    args = parser.parse_args()
-    symbols = tuple(dict.fromkeys(s.strip().upper() for s in args.symbols.split(",")))
-    if not symbols or not all(re.fullmatch(r"[A-Z0-9/#._-]+-OTC", s) for s in symbols):
-        parser.error("Usa identificadores de IQ Option terminados en -OTC.")
-    email = os.environ.get("IQ_OPTION_EMAIL") or input("Correo de IQ Option: ").strip()
-    password = os.environ.get("IQ_OPTION_PASSWORD") or getpass.getpass("Contraseña de IQ Option: ")
-    if not email or not password:
-        parser.error("Se requiere el acceso a la cuenta de práctica.")
-    account_key = hashlib.sha256(email.lower().encode()).hexdigest()[:14]
-    data = args.data or Path.home() / ".jc_alpha_iq" / f"practica_{account_key}.sqlite3"
-    data.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    stop = threading.Event()
-    catalog = Catalog(symbols, data)
-    with ThreadingHTTPServer(("127.0.0.1", 8765), make_handler(catalog)) as server:
-        url = f"http://127.0.0.1:{server.server_port}"
-        print(f"Panel listo en {url}", flush=True)
-        thread = threading.Thread(target=run_iq, args=(catalog, email, password, stop), daemon=True)
-        thread.start()
-        if not args.no_browser:
-            threading.Thread(target=webbrowser.open, args=(url,), daemon=True).start()
+    def refresh(self, ticker, started):
         try:
-            server.serve_forever()
-        except KeyboardInterrupt:
+            book = self.public.book(ticker, depth=1)
+            with self.lock:
+                self.cached = dict(book, at=started)
+        except Exception:
+            # La última lectura caduca aunque Kalshi deje de responder.
             pass
         finally:
-            stop.set()
-            thread.join(10)
+            with self.lock:
+                self.busy = False
+                self.next_read = max(self.next_read, self.public.retry_at)
+
+    def read(self, feed, state):
+        market = state.get('market') or {}
+        ticker = market.get('ticker')
+        if not ticker or not engine.get_seconds_remaining(market):
+            return None
+        stream = getattr(feed, 'stream', None)
+        live = stream.latest(ticker) if stream else None
+        now = time.monotonic()
+        with self.lock:
+            candidates = [b for b in (live, self.cached, state.get('book'))
+                          if b and b.get('ticker') == ticker and 0 <= now-b['at'] < 3]
+            if (not live or now-live['at'] >= 1) and not self.busy and now >= self.next_read:
+                self.busy = True
+                self.next_read = now + 0.9
+                threading.Thread(target=self.refresh, args=(ticker, now), daemon=True).start()
+        if not candidates:
+            return None
+        best = max(candidates, key=lambda b: b['at'])
+        result = {'ticker':ticker, 'expires':int((time.time()+3-(now-best['at']))*1000)}
+        for side in ('UP','DOWN'):
+            asks = best[side]['asks']
+            result[side] = round(asks[0][0], 2) if asks else None
+        return result
+
+
+_panel_quotes = PanelQuotes()
+
+
+class Controller:
+    def __init__(self,bot):
+        self.bot=bot
+        self.connection_root=bot
+        self.seen={}
+        self.connection={'message':'Cuenta REAL de Kalshi pendiente de conectar.'}
+    def restore_browser_connection(self, token):
+        if getattr(self.connection_root, 'portal_account_locks', None) is not None:
+            raise ValueError('La conexión del portal se recupera con tu sesión privada.')
+        if not isinstance(token,str) or len(token) not in (43,64) or not token.isascii():
+            raise ValueError('Conecta Kalshi de nuevo.')
+        digest=hashlib.sha256(token.encode()).hexdigest()
+        root=self.connection_root
+        with root.lock:
+            for linked in getattr(root,'connected_accounts',{}).values():
+                stored=getattr(linked,'browser_token_hash','')
+                if not linked.stop_event.is_set() and hmac.compare_digest(stored,digest):
+                    self.bot=linked
+                    self.connection={'message':'Cuenta REAL recuperada en este navegador.',
+                                     'environment':'live'}
+                    return
+        raise ValueError('Conecta Kalshi de nuevo. La conexión anterior ya no está disponible.')
+
+    def handle(self,event):
+        if not isinstance(event,dict) or event.get('action')=='ack':
+            return None
+        action=event.get('action');event_id=event.get('id')
+        if not isinstance(event_id,str) or len(event_id)>160:
+            return None
+        if event_id in self.seen:
+            return self.seen[event_id]
+        reply={'id':event_id,'ok':True,'kind':action}
+        try:
+            payload=event.get('payload',{})
+            if not isinstance(payload,dict):raise ValueError('Solicitud inválida.')
+            if action in ('connect_real','restore_connection','sync_account'):
+                raise ValueError('Este archivo es de prueba y no admite cuentas reales.')
+            if action=='command':
+                if type(self.bot) is not Bot:raise ValueError('Cuenta de prueba requerida.')
+                command=payload.get('command')
+                self.bot.command(command)
+                reply['message']={'start':'Operaciones activadas.','pause':'Entradas pausadas; salidas vigiladas.',
+                                  'close':'Cierre solicitado; esperando liquidez actual.'}[command]
+            elif action=='settings':
+                self.bot.save_settings(payload);reply['saved_settings']=dict(self.bot.settings);reply['message']='Ajustes guardados. Meta acumulada: $'+str(self.bot.settings['daily_goal_dollars'])+' de ganancia; no se reinicia cada día.'
+            elif action=='public':
+                market=self.bot.feed.current();book=self.bot.feed.book(market['ticker'])
+                reply['message']='Kalshi responde: '+market['ticker']
+                self.connection={'message':'Consulta pública verificada: '+market['ticker'],'verified_at':stamp()}
+            elif action=='connect_real':
+                self.auto_disabled=False
+                self.connection=_connect_kalshi(self,payload)
+                token=payload.get('browser_token')
+                valid_token=getattr(self.connection_root,'portal_account_locks',None) is None and isinstance(token,str) and len(token)==64 and all(c in '0123456789abcdef' for c in token)
+                if valid_token:
+                    with self.connection_root.lock:
+                        self.bot.browser_token_hash=hashlib.sha256(token.encode()).hexdigest()
+                reply.update(message=self.connection['message'], browser_connection_saved=valid_token)
+            elif action=='restore_connection':
+                if not isinstance(self.bot,ConnectedBot):
+                    self.restore_browser_connection(payload.get('token'))
+                reply['message']='Cuenta REAL recuperada.'
+            elif action=='sync_account':
+                if not isinstance(self.bot,ConnectedBot):raise ValueError('Primero conecta una cuenta de Kalshi.')
+                with self.bot.lock:
+                    self.bot.reconcile_orders()
+                    self.bot.account_cash=self.bot.account.balance();self.bot.balance_at=time.monotonic()
+                    unresolved=len(self.bot.pending_orders())
+                reply['message']=f'Sincronizado. Órdenes por confirmar: {unresolved}.'
+            elif action=='export':
+                stream=io.StringIO();writer=csv.writer(stream)
+                with self.bot.lock:
+                    cursor=self.bot.db.execute('SELECT * FROM trades ORDER BY id')
+                    writer.writerow([x[0] for x in cursor.description]);writer.writerows(cursor.fetchall())
+                reply.update(csv=stream.getvalue(),message='Historial completo exportado.')
+            else:
+                raise ValueError('Acción desconocida.')
+        except ValueError as e:
+            reply.update(ok=False,message=str(e))
+        except Exception as exc:
+            if action=='connect_real':
+                stage=getattr(self,'connection_stage','preparar la conexión')
+                if isinstance(exc,ImportError):
+                    message='Falta cryptography en el servidor. Añade cryptography>=43,<47 a requirements.txt y vuelve a desplegar.'
+                elif isinstance(exc,(OSError,sqlite3.Error)):
+                    message=f'No se pudo preparar el historial de Kalshi ({type(exc).__name__}). Comprueba que ALPHA_DB apunte a una carpeta escribible.'
+                else:
+                    # Report type/stage only: raw exceptions may contain credentials.
+                    message=f'No se pudo conectar al {stage} ({type(exc).__name__}). No se activaron compras.'
+                reply.update(ok=False,message=message)
+            else:
+                reply.update(ok=False,message='No se pudo completar la operación. No se confirmó el cambio.')
+        if action=='connect_real':
+            self.connection={**self.connection,'message':reply['message'],
+                             'state':'connected' if reply['ok'] else 'error','checked_at':stamp()}
+        self.seen[event_id]=reply
+        if len(self.seen)>500:self.seen.pop(next(iter(self.seen)))
+        return reply
+    def snapshot(self):
+        result=self.bot.view()
+        result["panel_quotes"] = _panel_quotes.read(self.bot.feed, result)
+        with self.bot.lock:
+            result['has_trades']=bool(self.bot.db.execute('SELECT 1 FROM trades LIMIT 1').fetchone())
+        result['portal_connection'] = getattr(self.connection_root, 'portal_account_locks', None) is not None
+        result['connection']=self.connection.copy()
+        if getattr(self.bot, 'auth_error', None):
+            result['connection'].update(message=self.bot.auth_error, state='error')
+        result.update(mode='DEMO',execution_mode='paper',account_balance=result['totals']['cash'])
+        result['connection']={'message':'Cuenta de prueba · sin órdenes reales.'}
+        # Strategy inputs remain server-side, never sent to the terminal.
+        for key in ('rsi', 'ema', 'metrics', 'candidate'):
+            result.pop(key, None)
+        result['quality'] = 'SEÑAL CONFIRMADA' if result.get('signal') in ('UP', 'DOWN') else 'ANALIZANDO MERCADO'
+        for event in result.get('events', []):
+            if isinstance(event.get('message'), str):
+                event['message'] = event['message'].replace('Esperando señal vigente y UT a favor.', 'Esperando señal vigente.').replace('UT + IMPULSO RÁPIDO', 'SEÑAL CONFIRMADA').replace('esperando UT a favor o datos válidos', 'esperando condiciones de entrada')
+        return result
+
+
+
+def _saved_kalshi_credentials(secrets_source=None):
+    def read(name):
+        value=os.environ.get(name)
+        if value is None and secrets_source is not None:
+            try:value=secrets_source.get(name,'')
+            except Exception:value=''
+        return value.strip() if isinstance(value,str) else ''
+    # Accept both common names for the Kalshi API key ID.
+    key_id=read('KALSHI_API_KEY') or read('KALSHI_API_KEY_ID')
+    pem=read('KALSHI_PRIVATE_KEY')
+    # Accept multiline secrets as well as escaped newlines in environment values.
+    return key_id,pem.replace('\\n','\n')
+
+def _auto_connect_saved(controller,credentials):
+    if getattr(controller,'auto_disabled',False) or isinstance(controller.bot,ConnectedBot):return
+    key_id,pem=credentials
+    root=controller.connection_root
+    with root.lock:
+        if not key_id and not pem:
+            live_accounts = [bot for bot in getattr(root, 'connected_accounts', {}).values()
+                             if not bot.stop_event.is_set()]
+            if len(live_accounts) == 1:
+                controller.bot = live_accounts[0]
+                controller.connection = {
+                    'message': 'Cuenta REAL recuperada al volver a Streamlit.',
+                    'environment': 'live',
+                }
+            elif len(live_accounts) > 1:
+                controller.connection = {
+                    'message': 'Hay varias cuentas activas en el servidor. Selecciona una al conectar.',
+                }
+            return
+        if time.monotonic()<getattr(root,'saved_retry_at',0):return
+        if not key_id or not pem:
+            controller.connection={'message':'Completa KALSHI_API_KEY_ID y KALSHI_PRIVATE_KEY en los secretos del servidor.'}
+            return
+        if root.running:return
+        identity=hashlib.sha256(('live:'+key_id).encode()).hexdigest()[:24]
+        linked=getattr(root,'connected_accounts',{}).get(identity)
+        if linked is not None and not linked.stop_event.is_set():
+            controller.bot=linked
+            controller.connection={'message':'Cuenta REAL conectada con las claves guardadas en el servidor.','environment':'live'}
+            return
+        try:
+            controller.connection=_connect_kalshi(controller,dict(environment='live',accept_real=True,key_id=key_id,pem=pem))
+            controller.connection['message']='Cuenta REAL conectada automáticamente. Entradas pausadas; pulsa INICIAR para comprar.'
+        except Exception as exc:
+            root.saved_retry_at=max(time.monotonic()+30,getattr(controller,'connect_retry_at',0))
+            message=str(exc) if isinstance(exc,ValueError) else 'No se pudo completar la conexión automática.'
+            controller.connection={'message':message+' Se reintentará automáticamente en al menos 30 segundos.','state':'error'}
+
+
+
+def _refresh_runtime_bot(root):
+    """Rebind cached resources after Streamlit re-executes class definitions."""
+    with root.lock:
+        root.__class__=Bot
+        root.settings={key:root.settings.get(key,value) for key,value in DEFAULTS.items()}
+        root.feed.__class__=MarketData
+        for linked in getattr(root,'connected_accounts',{}).values():
+            with linked.lock:
+                linked.__class__=ConnectedBot
+                linked.account.__class__=KalshiAccount
+                linked.feed.__class__=AccountMarketData
+                if not hasattr(linked, 'credentials_lock'):
+                    linked.credentials_lock = threading.RLock()
+                    linked.auth_error = None
+                if linked.feed.stream and not hasattr(linked.feed.stream, 'retired'):
+                    linked.feed.stream.retired = threading.Event()
+    root.start_worker()
+    return root
+
+
+
+def _runtime_registry():
+    # This module survives Streamlit script reruns and cache invalidation.
+    import sys
+    candidate=types.ModuleType('_alpha_edge_runtime_real_only')
+    candidate.lock=threading.RLock()
+    candidate.bots={}
+    return sys.modules.setdefault(candidate.__name__,candidate)
+
+
+def _shared_runtime_bot(db_path=None):
+    db=Path(db_path or os.environ.get('ALPHA_DB',ROOT/'data'/'alpha.sqlite3'))
+    db=db.with_name(db.stem+'.virtual100.sqlite3').resolve()
+    key=str(db)
+    registry=_runtime_registry()
+    with registry.lock:
+        bot=registry.bots.get(key)
+        if bot is not None:
+            return _refresh_runtime_bot(bot)
+        # Recover a worker from the preceding script version in this process.
+        # Keep its ledger and file lock; never bypass a lock held elsewhere.
+        matches={}
+        for worker in threading.enumerate():
+            owner=getattr(getattr(worker,'_target',None),'__self__',None)
+            held=getattr(owner,'_process_lock',None)
+            if (owner is None or held is None or held.closed or
+                    type(owner).__name__ != 'Bot'):
+                continue
+            if Path(held.name).resolve()==Path(key+'.lock'):
+                matches[id(owner)]=owner
+        if len(matches)>1:
+            raise RuntimeError('Hay motores antiguos duplicados. Reinicia la app una vez para cargar esta versión.')
+        if matches:
+            bot=next(iter(matches.values()))
+            workers=[t for t in threading.enumerate()
+                     if getattr(getattr(t,'_target',None),'__self__',None) is bot]
+            if len(workers)>1:
+                raise RuntimeError('Hay motores antiguos duplicados. Reinicia la app una vez para cargar esta versión.')
+            registry.bots[key]=bot
+            return _refresh_runtime_bot(bot)
+        db.parent.mkdir(parents=True,exist_ok=True)
+        held=open(key+'.lock','a+')
+        bot=None
+        try:
+            if os.name=='nt':
+                import msvcrt
+                held.seek(0);held.write('0');held.flush();held.seek(0)
+                msvcrt.locking(held.fileno(),msvcrt.LK_NBLCK,1)
+            else:
+                import fcntl
+                fcntl.flock(held,fcntl.LOCK_EX|fcntl.LOCK_NB)
+            bot=Bot(db)
+            bot._process_lock=held
+            bot.start_worker()
+        except Exception:
+            if bot is not None:
+                bot.stop_event.set()
+                if bot.thread is not None:
+                    bot.thread.join(timeout=10)
+                if bot.thread is not None and bot.thread.is_alive():
+                    # Retain ownership if a worker has not stopped yet.
+                    registry.bots[key]=bot
+                    raise
+                bot.db.close()
+            held.close()
+            raise
+        registry.bots[key]=bot
+        return bot
+
+
+def streamlit_main(*, db_path=None, access_allowed=None, session_allowed=None):
+    import streamlit as st
+    import streamlit.components.v1 as components
+    import tempfile
+    if db_path is None:
+        st.set_page_config(page_title='ALPHA EDGE · BTC 15 MIN',layout='wide',initial_sidebar_state='collapsed')
+    st.markdown(
+        '''
+        <style>
+        .block-container{padding:0!important;max-width:100%!important}
+        header,footer{display:none!important}
+        .stApp{background:#080e22}
+        /* Keep the terminal visible at full opacity while Streamlit refreshes it. */
+        :is(.element-container,[data-testid="stElementContainer"],[data-stale="true"]):has(iframe[title$=".alpha_edge_terminal"]),
+        iframe[title$=".alpha_edge_terminal"] {
+            opacity:1!important;
+        }
+        </style>
+        ''',
+        unsafe_allow_html=True,
+    )
+    try:
+        bot=_shared_runtime_bot(db_path)
+        bot.access_allowed = access_allowed
+        if db_path is not None:
+            bot.portal_account_locks = Path(db_path).parent.parent / "kalshi-locks"
+    except (OSError,RuntimeError):
+        st.error('El motor anterior sigue ocupando el historial. Reinicia la app para cargar esta versión.')
+        st.stop()
+    controller=st.session_state.get('alpha_controller')
+    if controller is None or controller.connection_root is not bot or controller.bot is not bot:
+        controller=Controller(bot)
+        st.session_state.alpha_controller=controller
+        st.session_state.alpha_reply=None
+    controller.__class__=Controller
+    if False:
+        with bot.lock:
+            linked = getattr(bot, 'portal_connection', None)
+            if linked is None:
+                accounts = list(getattr(bot, 'connected_accounts', {}).values())
+                linked = accounts[0] if len(accounts) == 1 else None
+            if linked is not None and not linked.stop_event.is_set():
+                controller.bot = linked
+                controller.connection = {'message':'Conexión de Kalshi recuperada para tu usuario.', 'environment':'live'}
+    # Leer las credenciales guardadas al iniciar; ALPHA EDGE no requiere contraseña.
+    credentials = None
+    digest=hashlib.sha256(_TERMINAL_HTML.encode()).hexdigest()[:16]
+    directory=Path(tempfile.gettempdir())/('alpha_terminal_'+digest)
+    directory.mkdir(parents=True,exist_ok=True)
+    index=directory/'index.html'
+    if not index.exists() or index.read_text(encoding='utf-8') != _TERMINAL_HTML:index.write_text(_TERMINAL_HTML,encoding='utf-8')
+    terminal=components.declare_component('alpha_edge_terminal',path=str(directory))
+
+    @st.fragment(run_every=0.5)
+    def live_terminal():
+        if ((session_allowed is not None and not session_allowed())
+                or (access_allowed is not None and not access_allowed())):
+            st.session_state.pop('portal_bot_open', None)
+            st.rerun()
+        if credentials is not None:
+            _auto_connect_saved(controller,credentials)
+        event=terminal(snapshot=controller.snapshot(),reply=st.session_state.get('alpha_reply'),key='alpha_terminal',default=None)
+        if isinstance(event,dict) and event.get('action')=='ack':
+            st.session_state.alpha_reply=None
+        elif isinstance(event,dict) and event.get('id') not in controller.seen:
+            if ((session_allowed is not None and not session_allowed())
+                    or (access_allowed is not None and not access_allowed())):
+                st.session_state.pop('portal_bot_open', None)
+                st.rerun()
+            reply=controller.handle(event)
+            if reply:
+                st.session_state.alpha_reply=reply
+    live_terminal()
 
 
 if __name__ == "__main__":
-    mp.freeze_support()
-    main()
+    streamlit_main()
