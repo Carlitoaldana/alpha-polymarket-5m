@@ -515,7 +515,7 @@ class Bot:
             merged = dict(self.settings)
             merged.update(raw)
             settings = valid_settings(merged)
-            reset_progression = isinstance(self,ConnectedBot) and any(
+            reset_progression = any(
                 settings[key] != self.settings[key] for key in (*MARTINGALE_SETTINGS, 'starting_balance')
             )
             if reset_progression and (self.running or self.positions()):
@@ -556,7 +556,7 @@ class Bot:
                                  'close':'Cierre solicitado; esperando liquidez actual. Entradas pausadas.'}[name])
 
     def positions(self):
-        if not isinstance(self,ConnectedBot):return []
+        
         return [dict(r) for r in self.db.execute('SELECT * FROM trades WHERE closed IS NULL')]
 
     def totals(self):
@@ -574,8 +574,14 @@ class Bot:
                     completed=sum(bool(r['closed']) for r in rows), wins=sum((r['pnl'] or 0)>0 for r in rows),
                     open_cost=round(sum(r['entry']*r['quantity']/100 for r in rows if not r['closed']),4))
 
-    def _close(self, *args, **kwargs):
-        raise ValueError("Conecta la cuenta REAL de Kalshi antes de operar.")
+    def _close(self,p,price,reason,settlement=False):
+        fee=0 if settlement else self.settings['fee_cents_per_contract']*p['quantity']/100
+        pnl=(price-p['entry'])*p['quantity']/100-p['entry_fee']-fee
+        cur=self.db.execute('UPDATE trades SET exit=?,exit_fee=?,closed=?,reason=?,pnl=? WHERE id=? AND closed IS NULL',(price,fee,stamp(),reason,pnl,p['id']))
+        if cur.rowcount:
+            self._advance_level(p)
+            self.event('VENTA VIRTUAL',f"{p['side']} · {price:g}¢ · ${pnl:.2f}")
+
 
     def _arm_take_profit(self, p, market, book=None):
         """Dispara automáticamente el Take Profit en cuanto el porcentaje en Kalshi alcanza el objetivo."""
@@ -627,8 +633,6 @@ class Bot:
             self._close(p,price,reason)
 
     def enter(self,market,book,side,remaining,signal=None):
-        if not isinstance(self,ConnectedBot):
-            return 'Lectura activa · conecta una cuenta solo para operar en real.'
         s=self.settings
         if not self.running or self.close_requested or self.positions() or side not in ('UP','DOWN'):
             return 'Entradas pausadas o posición en gestión.'
@@ -645,13 +649,16 @@ class Bot:
         total=self.totals()
         if s['daily_goal_dollars'] and total['accumulated']>=s['daily_goal_dollars']:
             return 'Meta de ganancia acumulada alcanzada.'
-        count = self.db.execute(
-            "SELECT COUNT(*) FROM account_orders AS orders JOIN rounds USING (ticker) "
-            "WHERE orders.action='buy' AND json_extract(rounds.state, '$.round_close')=? "
-            "AND (orders.status='pending' OR EXISTS (SELECT 1 FROM trades "
-            "WHERE json_extract(trades.entry_evidence, '$.client_order_id')=orders.client_id))",
-            (market['round_close'],),
-        ).fetchone()[0]
+        if not isinstance(self,ConnectedBot):
+            count=self.db.execute("SELECT COUNT(*) FROM trades JOIN rounds USING(ticker) WHERE json_extract(rounds.state, '$.round_close')=?",(market['round_close'],)).fetchone()[0]
+        else:
+            count = self.db.execute(
+                "SELECT COUNT(*) FROM account_orders AS orders JOIN rounds USING (ticker) "
+                "WHERE orders.action='buy' AND json_extract(rounds.state, '$.round_close')=? "
+                "AND (orders.status='pending' OR EXISTS (SELECT 1 FROM trades "
+                "WHERE json_extract(trades.entry_evidence, '$.client_order_id')=orders.client_id))",
+                (market['round_close'],),
+            ).fetchone()[0]
         if count>=s['max_entries_round']:return 'Máximo de entradas de esta ronda alcanzado.'
         progression = self.martingale_plan()
         allocation = progression['budget'] if progression['enabled'] else total['cash']*s['risk_pct']/100
@@ -669,8 +676,21 @@ class Bot:
         if cost>budget+1e-8 or cost>total['cash']+1e-8:return 'La compra supera el importe o el saldo disponible.'
         return self._execute_entry(market,book,side,quantity,price,fee,cost,signal,routes)
 
-    def _execute_entry(self, *args, **kwargs):
-        raise ValueError("Conecta la cuenta REAL de Kalshi antes de operar.")
+    def martingale_plan(self):
+        return ConnectedBot.martingale_plan(self)
+    def reset_martingale(self):
+        return ConnectedBot.reset_martingale(self)
+    def _advance_level(self,p):
+        return ConnectedBot._advance_level(self,p)
+    def _execute_entry(self,market,book,side,quantity,price,fee,cost,signal,routes):
+        import uuid
+        s=self.settings
+        plan=self.martingale_plan()
+        evidence=dumps({'client_order_id':str(uuid.uuid4()),'mode':'virtual','martingale_level':plan['level'] if plan['enabled'] else None})
+        self.db.execute('INSERT INTO trades(ticker,side,quantity,entry,entry_fee,opened,tp,sl,exit_seconds,reverse,tp_pct,sl_pct,entry_evidence) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)',(market['ticker'],side,quantity,price,fee,stamp(),0,0,0,int(s['close_on_reverse']),s['take_profit_pct'],s['stop_loss_pct'],evidence))
+        self.event('COMPRA VIRTUAL',f'{side} · {quantity} contratos · {price:g}¢')
+        return f'Compra virtual {side} a {price:g}¢.'
+
 
     def step(self):
         with self.lock:
@@ -713,7 +733,7 @@ class Bot:
         signal_at = time.monotonic()
         book = None
         book_message = None
-        if isinstance(self, ConnectedBot):
+        if True:
             try:
                 book = observed_books.get(market['ticker'])
                 if book is None or time.monotonic() - book['at'] > 5:
@@ -759,8 +779,6 @@ class Bot:
                         self.event('ERROR DE ENTRADA',message[:400])
             if not self.positions() and self.close_requested:
                 self.close_requested=False
-            if not isinstance(self, ConnectedBot) and buy_side and ask is not None:
-                message = f"{sig['quality']} · {market['asset']} {buy_side} a {ask:g}¢."
             self.snapshot={'status':'ACTIVO' if self.running else 'PAUSADO','message':message,
                            'mode':'REAL','signal':active,'candidate':sig.get('candidate'),
                            'first_signal':None,'market':market,'seconds_left':remaining,
@@ -1449,6 +1467,7 @@ def _lock_kalshi_file(path):
 
 
 def _connect_kalshi(controller,payload):
+    raise ValueError("Conexión real desactivada en esta versión virtual.")
     if time.monotonic()<getattr(controller,'connect_retry_at',0):
         raise ValueError(f'Espera {math.ceil(controller.connect_retry_at-time.monotonic())} segundos antes de volver a conectar (HTTP 429).')
     controller.connection_stage='validar el modo y el estado del bot'
@@ -1912,8 +1931,8 @@ window.addEventListener('DOMContentLoaded',function(){var a=document.querySelect
 <small id="goalStatus">OBJETIVO ACUMULADO</small>
 </div>
 <svg class="pulse-line" viewBox="0 0 160 22" aria-hidden="true" style="overflow:hidden"><defs><linearGradient id="jcSweepLight" x1="0" x2="1" y1="0" y2="0"><stop offset="0" stop-color="#52e8ae" stop-opacity="0"/><stop offset=".30" stop-color="#52e8ae" stop-opacity=".18"/><stop offset=".65" stop-color="#73efbd" stop-opacity=".95"/><stop offset=".82" stop-color="#91ffd0"/><stop offset="1" stop-color="#52e8ae" stop-opacity="0"/></linearGradient><mask id="jcFixedWave" maskUnits="userSpaceOnUse" x="0" y="0" width="160" height="22"><path d="M0 11 H15 L18 9 L20 12 L23 11 H27 L29 8 L31 15 L33 5 L35 14 L37 9 L40 11 H56 L58 8 L60 15 L62 5 L64 14 L66 9 L69 11 H85 L87 8 L89 15 L91 5 L93 14 L95 9 L98 11 H114 L116 8 L118 15 L120 5 L122 14 L124 9 L127 11 H143 L145 8 L147 15 L149 5 L151 14 L153 9 L156 11 H160" fill="none" stroke="white" stroke-width="1.15" stroke-linejoin="round" stroke-linecap="round"/></mask></defs><path d="M0 11 H15 L18 9 L20 12 L23 11 H27 L29 8 L31 15 L33 5 L35 14 L37 9 L40 11 H56 L58 8 L60 15 L62 5 L64 14 L66 9 L69 11 H85 L87 8 L89 15 L91 5 L93 14 L95 9 L98 11 H114 L116 8 L118 15 L120 5 L122 14 L124 9 L127 11 H143 L145 8 L147 15 L149 5 L151 14 L153 9 L156 11 H160" fill="none" stroke="#5ba69a" stroke-opacity=".22" stroke-width=".85"/><g mask="url(#jcFixedWave)"><rect x="-48" y="0" width="48" height="22" fill="url(#jcSweepLight)"><animate attributeName="x" values="-48;160;160" keyTimes="0;.78;1" dur="2.2s" repeatCount="indefinite"/></rect></g></svg><footer>
-<span class="gold" id="executionFooter">ENTORNO REAL</span>
-<br>Cripto · Rondas de 15 minutos<br><span id="accountTypeLabel">Cuenta REAL sin conectar</span><br>
+<span class="gold" id="executionFooter">ENTORNO VIRTUAL</span>
+<br>Cripto · Rondas de 15 minutos<br><span id="accountTypeLabel">Saldo virtual</span><br>
 <span class="green"><span id="feedStatus">● Esperando datos</span></span>
 </footer>
 </aside>
@@ -1933,7 +1952,7 @@ window.addEventListener('DOMContentLoaded',function(){var a=document.querySelect
 </div>
 <div>
 <small>MODO</small>
-<strong class="green" id="executionModeLabel">● REAL</strong>
+<strong class="green" id="executionModeLabel">● VIRTUAL</strong>
 </div>
 </header>
 <div class="feed-notice"><span id="liveMessage">Conectando el motor con Kalshi y Coinbase…</span></div>
@@ -2024,7 +2043,7 @@ window.addEventListener('DOMContentLoaded',function(){var a=document.querySelect
 </div>
 </article>
 <div class="controls">
-<button class="primary" id="start" disabled>▶ INICIAR REAL</button>
+<button class="primary" id="start" disabled>▶ INICIAR</button>
 <button id="pause">Ⅱ PAUSAR</button>
 <button class="danger" id="close">□ CERRAR TODO</button>
 </div>
@@ -2249,7 +2268,7 @@ function toast(msg){$('#toast').textContent=msg;$('#toast').classList.remove('hi
 function busy(on){for(const s of ['#start','#pause','#close','#testApi','#exportCSV','#settings button[type=submit]'])$(s).disabled=on}
 function action(action,payload={}){if(pending){toast('Esperando confirmación del servidor.');return}let id=Date.now()+'-'+(++sequence)+'-'+Math.random().toString(36).slice(2);pending=id;busy(true);post('streamlit:setComponentValue',{value:{id,action,payload},dataType:'json'});setTimeout(()=>{if(pending===id){pending=null;busy(false);toast('Sin confirmación del servidor. Revisa Registro antes de repetir.')}},25000)}
 document.querySelectorAll('[data-page]').forEach((b,i)=>b.onclick=()=>{document.querySelectorAll('.page').forEach(p=>p.classList.add('hidden'));$('#'+b.dataset.page).classList.remove('hidden');document.querySelectorAll('[data-page]').forEach(n=>n.classList.remove('active'));b.classList.add('active');$('#pageTitle').textContent=titles[b.dataset.page];$('#pageNum').textContent=String(i+1).padStart(2,'0');height()});
-$('#start').onclick=()=>{if(!(current?.execution_mode==='live')||!confirm('¿Iniciar compras reales en Kalshi con los ajustes actuales?'))return;action('command',{command:'start',accept_real:true})};$('#pause').onclick=()=>action('command',{command:'pause'});$('#close').onclick=()=>{if(confirm('¿Pausar compras y cerrar las posiciones del bot en Kalshi?'))action('command',{command:'close'})};
+$('#start').onclick=()=>{action('command',{command:'start'})};$('#pause').onclick=()=>action('command',{command:'pause'});$('#close').onclick=()=>{if(confirm('¿Pausar compras y cerrar las posiciones virtuales?'))action('command',{command:'close'})};
 const form=$('#settings');
 let levelLayout='';
 function martingalePreview(){
@@ -2282,7 +2301,7 @@ form.onsubmit=e=>{
   if(!form.elements.balance.disabled)cfg.starting_balance=Number(form.elements.balance.value);
   action('settings',cfg);
 };
-$('#testApi').onclick=()=>{const key_id=$('#apiKey').value.trim(),pem=$('#privateKey').value;if(!key_id||!pem.trim()){toast('Para REAL completa el API Key ID y la clave privada PEM.');return}if(pending)return;let browser_token;
+$('#testApi').onclick=()=>{toast('Modo virtual: no se necesita una cuenta.');return;const key_id=$('#apiKey').value.trim(),pem=$('#privateKey').value;if(!key_id||!pem.trim()){toast('Para REAL completa el API Key ID y la clave privada PEM.');return}if(pending)return;let browser_token;
 try {
   if(!current?.portal_connection){
   const saved=localStorage.getItem(kalshiBrowserKey);
@@ -2547,7 +2566,7 @@ function tradeGroup(trade){
   return 'trade:'+trade.id;
 }
 function recentWinningClose(snapshot,now){
-  if(!(snapshot.execution_mode==='live'))return null;
+  if(!(snapshot.execution_mode==='virtual'))return null;
   const openGroups=new Set(snapshot.positions.map(tradeGroup));
   const closedGroups=new Map();
   for(const trade of snapshot.trades){
@@ -2575,7 +2594,7 @@ function updateRadarPosition(snapshot,net,netAtTarget){
     : 0;
   showRadarProgress(progress);
   const radar=$('#radar');
-  if(!(snapshot.execution_mode==='live')){
+  if(!(snapshot.execution_mode==='virtual')){
     clearTimeout(radarFlashTimer);
     radar.classList.remove('closed-win');
     return null;
@@ -2596,11 +2615,11 @@ function updateRadarPosition(snapshot,net,netAtTarget){
 }
 let settingsSignature='';
 function update(s){current=s;const fresh=s.updated&&Date.now()-Date.parse(s.updated)<15000&&s.status!=='SIN DATOS',active=fresh?s.signal:null;
-const entryStatus=!(s.execution_mode==='live')?'SIN CONEXIÓN A KALSHI':s.running?'ACTIVO':'ENTRADAS PAUSADAS';
-setText($('#status'),entryStatus);setText($('#sideStatus'),entryStatus);$('#radar').classList.toggle('paused',!fresh);showRadarSignal(active);setText($('#activeSignal'),active||'ESPERANDO');setText($('#firstSignal'),s.first_signal||'—');setText($('#marketLabel'),fresh?(s.book?.source==='websocket'?' · WEBSOCKET ACTIVO':' · DATOS ACTIVOS'):' · SIN DATOS');setText($('#feedStatus'),fresh?'● Mercado conectado':'● Esperando datos');const linked=(s.execution_mode==='live');
+const entryStatus=!(s.execution_mode==='virtual')?'SIN CONEXIÓN A KALSHI':s.running?'ACTIVO':'ENTRADAS PAUSADAS';
+setText($('#status'),entryStatus);setText($('#sideStatus'),entryStatus);$('#radar').classList.toggle('paused',!fresh);showRadarSignal(active);setText($('#activeSignal'),active||'ESPERANDO');setText($('#firstSignal'),s.first_signal||'—');setText($('#marketLabel'),fresh?(s.book?.source==='websocket'?' · WEBSOCKET ACTIVO':' · DATOS ACTIVOS'):' · SIN DATOS');setText($('#feedStatus'),fresh?'● Mercado conectado':'● Esperando datos');const linked=(s.execution_mode==='virtual');
 const pauseDetails=linked&&!s.running&&s.pause_reason?s.pause_reason+' · ':'';
 const positionDetails=linked&&!s.running&&s.positions.length?'Posición abierta registrada · ':'';
-setText($('#liveMessage'),((s.mode||'REAL')+' · ')+pauseDetails+positionDetails+s.message);$('#start').disabled=!!pending||!linked;setText($('#executionModeLabel'),'● '+(s.mode||'REAL'));setText($('#executionFooter'),s.mode||'ENTORNO REAL');setText($('#accountTypeLabel'),linked?'Cuenta de Kalshi conectada':'Cuenta REAL sin conectar');$('#positionNote').dataset.connected=String(linked);
+setText($('#liveMessage'),((s.mode||'REAL')+' · ')+pauseDetails+positionDetails+s.message);$('#start').disabled=!!pending||!linked;setText($('#executionModeLabel'),'● '+(s.mode||'REAL'));setText($('#executionFooter'),s.mode||'ENTORNO VIRTUAL');setText($('#accountTypeLabel'),linked?'Cuenta virtual':'Saldo virtual');$('#positionNote').dataset.connected=String(linked);
 setText($('#radarNotice'),(s.retention||'Pausar entradas mantiene las salidas. Cerrar todo espera liquidez y precios actuales.')+' · '+(s.market?.ticker||'Sin ronda verificada'));setText($('#entryLimit'),s.settings.max_entry_cents+' ¢');setText($('#goalDisplay'),money(s.settings.daily_goal_dollars));setText($('#sessionTime'),'MIAMI · '+localtime(new Date().toISOString()));
 let metrics=document.querySelectorAll('[data-metric]');[s.totals.accumulated,s.totals.realized].forEach((value,i)=>{setText(metrics[i],(value>0?'+':'')+money(value));metrics[i].style.color=value>0?'#34d399':value<0?'#f87171':'inherit'});let progress=s.settings.daily_goal_dollars?Math.max(0,Math.min(100,s.totals.accumulated/s.settings.daily_goal_dollars*100)):0;$('.performance .strength i').style.width=progress+'%';setText($('#progressText'),progress.toFixed(0)+'% · '+s.totals.completed+' cerradas');updateGoalRing(s.totals.realized,s.settings.daily_goal_dollars);
 let count=s.positions.reduce((n,p)=>n+p.quantity,0);setText($('#openContracts'),count+' CONTRATOS');let net=0,netAtTarget=0,hasTarget=true,marked=true;for(const p of s.positions){if(!fresh||p.ticker!==s.market?.ticker){marked=false;break}let left=p.quantity,value=0;for(const [price,n]of s.book?.[p.side]?.bids||[]){let take=Math.min(left,n);left-=take;value+=take*price;if(left<=0)break}if(left>0){marked=false;break}const fees=p.entry_fee+s.settings.fee_cents_per_contract*p.quantity/100;
@@ -2619,8 +2638,8 @@ setText($('#positionResultLabel'),closedPosition?'GANANCIA REALIZADA':'GANANCIA 
 setText($('#positionPaid'),money(s.positions.reduce((total,p)=>total+p.entry*p.quantity/100+p.entry_fee,0)));
 setText($('#unrealized'),closedPosition?'+'+money(closedPosition.pnl):marked?((net>0?'+':'')+money(net)):'—');
 $('#unrealized').style.color=closedPosition||(marked&&openPosition&&net>0)?'#34d399':marked&&openPosition&&net<0?'#f87171':'inherit';
-setText($('#positionNote'),closedPosition?'Cierre confirmado por Kalshi':openPosition?(marked?'Neto estimado · comisiones de salida estimadas':'Esperando liquidez / liquidación'):'Sin operaciones');
-setText($('#cashLabel'),'Disponible del bot: '+money(s.totals.cash)+(linked?' · Cuenta: '+money(s.account_balance):''));
+setText($('#positionNote'),closedPosition?'Cierre virtual registrado':openPosition?(marked?'Neto estimado · comisiones de salida estimadas':'Esperando liquidez / liquidación'):'Sin operaciones');
+setText($('#cashLabel'),'Disponible del bot: '+money(s.totals.cash));
 const signature=JSON.stringify(s.settings);
 if(!loaded||(!dirty&&settingsSignature!==signature)){settingsSignature=signature;for(const [name,key]of Object.entries(names)){let el=form.elements[name];if(el.type==='checkbox')el.checked=s.settings[key];else {let raw=s.settings[key];let value=(raw!==undefined&&raw!==null&&Number.isFinite(Number(raw)))?Number(raw):(name==='tp'?90:name==='sl'?10:Number(el.value)||0);if(el.tagName==='SELECT'){for(const o of Array.from(el.options)){if(!Number.isFinite(Number(o.value))||o.textContent.includes('undefined')||o.textContent.includes('NaN'))o.remove()}if(!Array.from(el.options).some(o=>Number(o.value)===value)){let option=document.createElement('option');option.value=String(value);option.textContent=value===0?'Desactivado':(name==='sl'?'−':'+')+value+'%';el.add(option)}}if(el.value!==String(value))el.value=String(value)}}loaded=true;setText($('#savedState'),'AJUSTES DEL SERVIDOR')}form.elements.balance.disabled=s.running||s.positions.length>0;
 martingalePreview();
@@ -2661,7 +2680,7 @@ function setBrowserNotice(message){
   setText($('#connectionNotice'),message);
 }
 function restoreKalshiConnection(snapshot){
-  if(restoreAttempted||!snapshot||snapshot.portal_connection||(snapshot.execution_mode==='live')||pending)return;
+  if(restoreAttempted||!snapshot||snapshot.portal_connection||(snapshot.execution_mode==='virtual')||pending)return;
   restoreAttempted=true;
   try {
     const token=localStorage.getItem(kalshiBrowserKey);
@@ -2743,7 +2762,7 @@ class Controller:
         self.bot=bot
         self.connection_root=bot
         self.seen={}
-        self.connection={'message':'Cuenta REAL de Kalshi pendiente de conectar.'}
+        self.connection={'message':'Saldo virtual disponible. No se requiere conectar una cuenta.'}
     def restore_browser_connection(self, token):
         if getattr(self.connection_root, 'portal_account_locks', None) is not None:
             raise ValueError('La conexión del portal se recupera con tu sesión privada.')
@@ -2765,6 +2784,7 @@ class Controller:
         if not isinstance(event,dict) or event.get('action')=='ack':
             return None
         action=event.get('action');event_id=event.get('id')
+        if action in ('connect_real','restore_connection','sync_account'):return {'id':event_id,'ok':False,'kind':action,'message':'Modo virtual: conexión real desactivada.'}
         if not isinstance(event_id,str) or len(event_id)>160:
             return None
         if event_id in self.seen:
@@ -2774,10 +2794,8 @@ class Controller:
             payload=event.get('payload',{})
             if not isinstance(payload,dict):raise ValueError('Solicitud inválida.')
             if action=='command':
-                if not isinstance(self.bot,ConnectedBot):raise ValueError('Conecta la cuenta REAL de Kalshi antes de operar.')
                 command=payload.get('command')
-                if command=='start' and payload.get('accept_real') is not True:
-                    raise ValueError('Confirma el inicio de las compras reales.')
+                if isinstance(self.bot,ConnectedBot):raise ValueError('Solo operaciones virtuales.')
                 self.bot.command(command)
                 reply['message']={'start':'Operaciones en Kalshi activadas.','pause':'Entradas pausadas; salidas vigiladas.',
                                   'close':'Cierre solicitado; esperando liquidez actual.'}[command]
@@ -2845,13 +2863,7 @@ class Controller:
         result['connection']=self.connection.copy()
         if getattr(self.bot, 'auth_error', None):
             result['connection'].update(message=self.bot.auth_error, state='error')
-        result['mode']='REAL'
-        if not isinstance(self.bot,ConnectedBot):
-            result.update(running=False,execution_mode=None)
-            if result.get('status') != 'SIN DATOS':
-                result['message']='Modo señales · '+str(result.get('message') or '')+' · conecta una cuenta solo para operar en real.'
-            result['totals']={k:0 for k in result['totals']}
-            result['has_trades']=False
+        result.update(mode='VIRTUAL',execution_mode='virtual')
         # Strategy inputs remain server-side, never sent to the terminal.
         for key in ('rsi', 'ema', 'metrics', 'candidate'):
             result.pop(key, None)
@@ -2944,7 +2956,7 @@ def _runtime_registry():
 
 def _shared_runtime_bot(db_path=None):
     db=Path(db_path or os.environ.get('ALPHA_MULTI_DB',ROOT/'data'/'alpha_multi_crypto.sqlite3'))
-    db=db.resolve()
+    db=db.with_name(db.stem+'.virtual50'+db.suffix).resolve()
     key=str(db)
     registry=_runtime_registry()
     with registry.lock:
@@ -3037,17 +3049,7 @@ def streamlit_main(*, db_path=None, access_allowed=None, session_allowed=None):
         st.session_state.alpha_controller=controller
         st.session_state.alpha_reply=None
     controller.__class__=Controller
-    if db_path is not None and controller.bot is bot:
-        with bot.lock:
-            linked = getattr(bot, 'portal_connection', None)
-            if linked is None:
-                accounts = list(getattr(bot, 'connected_accounts', {}).values())
-                linked = accounts[0] if len(accounts) == 1 else None
-            if linked is not None and not linked.stop_event.is_set():
-                controller.bot = linked
-                controller.connection = {'message':'Conexión de Kalshi recuperada para tu usuario.', 'environment':'live'}
-    # Leer las credenciales guardadas al iniciar; ALPHA EDGE no requiere contraseña.
-    credentials = None if db_path is not None else _saved_kalshi_credentials(st.secrets)
+    credentials=None
     digest=hashlib.sha256(_TERMINAL_HTML.encode()).hexdigest()[:16]
     directory=Path(tempfile.gettempdir())/('alpha_terminal_'+digest)
     directory.mkdir(parents=True,exist_ok=True)
