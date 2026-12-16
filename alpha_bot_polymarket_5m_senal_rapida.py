@@ -1164,13 +1164,11 @@ class Bot:
             merged = dict(self.settings)
             merged.update(raw)
             settings = valid_settings(merged)
-            reset_progression = isinstance(self,ConnectedBot) and any(
+            reset_progression = any(
                 settings[key] != self.settings[key] for key in (*MARTINGALE_SETTINGS, 'starting_balance')
             )
-            if reset_progression and (self.running or self.positions()):
+            if reset_progression and isinstance(self,ConnectedBot) and (self.running or self.positions()):
                 raise ValueError('Pausa las entradas y espera a no tener posiciones antes de cambiar la martingala.')
-            if reset_progression:
-                self.reset_martingale()
             account_message=''
             if settings['starting_balance'] != self.settings['starting_balance']:
                 if self.running or self.positions():
@@ -1179,6 +1177,12 @@ class Bot:
                 baseline=self.db.execute('SELECT COALESCE(MAX(id),0) FROM trades').fetchone()[0]
                 self.put('account_start_id',baseline)
                 account_message=f"Capital asignado actualizado a ${settings['starting_balance']:.2f}; historial anterior conservado, saldo anterior ${previous['cash']:.2f}. "
+            if reset_progression:
+                self.reset_martingale()
+                if not isinstance(self,ConnectedBot):
+                    # An older open position belongs to its old configuration.
+                    # Changing the paper settings begins a fresh progression for the next entry.
+                    self.put('martingale_generation',int(self.kv('martingale_generation') or 0)+1)
             self.settings=settings
             self.put('settings',settings)
             self.db.execute('UPDATE trades SET tp_pct=? WHERE closed IS NULL',
@@ -1223,10 +1227,48 @@ class Bot:
                     completed=sum(bool(r['closed']) for r in rows), wins=sum((r['pnl'] or 0)>0 for r in rows),
                     open_cost=round(sum(r['entry']*r['quantity']/100 for r in rows if not r['closed']),4))
 
+    def martingale_plan(self):
+        enabled=self.settings['martingale_enabled']
+        maximum=self.settings['martingale_levels']
+        level=min(maximum,max(1,int(self.kv('martingale_level') or 1))) if enabled else 1
+        initial=Decimal(str(self.settings['martingale_initial']))
+        return {'enabled':enabled,'level':level,'maximum':maximum,
+                'initial':float(initial),'budget':float(initial * 2 ** (level-1))}
+
+    def reset_martingale(self):
+        self.put('martingale_level',1)
+
+    def _advance_paper_level(self,position,pnl):
+        if not self.settings['martingale_enabled']:
+            return
+        evidence=json.loads(position.get('entry_evidence') or '{}')
+        level=evidence.get('martingale_level')
+        generation=int(self.kv('martingale_generation') or 0)
+        if not isinstance(level,int) or not 1<=level<=self.settings['martingale_levels'] or evidence.get('martingale_generation')!=generation:
+            return
+        if pnl>1e-8:
+            self.reset_martingale()
+            message='Ganancia registrada · martingala vuelve al nivel 1.'
+        elif pnl < -1e-8:
+            if level>=self.settings['martingale_levels']:
+                self.reset_martingale()
+                self.running=False
+                self.pause_reason='Pérdida en el último nivel configurado de la martingala.'
+                message=self.pause_reason+' · nivel reiniciado a 1.'
+            else:
+                self.put('martingale_level',level+1)
+                message=f'Pérdida registrada · siguiente nivel {level+1} · ${self.martingale_plan()["budget"]:.2f}.'
+        else:
+            return
+        self.db.execute('INSERT INTO events(at,kind,message) VALUES (?,?,?)',(stamp(),'MARTINGALA',message))
+
     def _close(self,p,price,reason,settlement=False):
         fee=0 if settlement else self.settings['fee_cents_per_contract']*p['quantity']/100
         pnl=(price-p['entry'])*p['quantity']/100-p['entry_fee']-fee
-        self.db.execute('UPDATE trades SET exit=?,exit_fee=?,closed=?,reason=?,pnl=? WHERE id=? AND closed IS NULL',(price,fee,stamp(),reason,pnl,p['id']))
+        cur=self.db.execute('UPDATE trades SET exit=?,exit_fee=?,closed=?,reason=?,pnl=? WHERE id=? AND closed IS NULL',(price,fee,stamp(),reason,pnl,p['id']))
+        if cur.rowcount!=1:
+            return
+        self._advance_paper_level(p,pnl)
         self.event('CIERRE',f"{p['side']} · {reason} · ${pnl:.2f}")
 
     def _arm_take_profit(self, p, market, book=None):
@@ -1295,9 +1337,13 @@ class Bot:
             return 'Meta de ganancia acumulada alcanzada.'
         count=self.db.execute('SELECT COUNT(*) FROM trades WHERE ticker=?',(market['ticker'],)).fetchone()[0]
         if count>=s['max_entries_round']:return 'Máximo de entradas de esta ronda alcanzado.'
-        progression = self.martingale_plan() if isinstance(self,ConnectedBot) else {'enabled':False}
+        progression = self.martingale_plan()
         allocation = progression['budget'] if progression['enabled'] else total['cash']*s['risk_pct']/100
-        budget = min(s['max_trade_dollars'], max(0.0,total['cash']), allocation)
+        # Paper stake comes only from the chosen percentage or martingale level and available cash.
+        # The dormant real-account path keeps its pre-existing separate account protections.
+        budget = min(max(0.0,total['cash']), allocation)
+        if isinstance(self,ConnectedBot):
+            budget=min(s['max_trade_dollars'],budget)
         if budget<=0:return 'Saldo disponible agotado.'
         # En cuenta REAL, el presupuesto dimensiona contratos por el ASK real.
         # Kalshi calcula/cobra sus propias comisiones; no aplicamos la tarifa
@@ -1316,8 +1362,12 @@ class Bot:
             self.running=False
             return 'Acceso inactivo.'
         s=self.settings
-        self.db.execute('INSERT INTO trades(ticker,side,quantity,entry,entry_fee,opened,reverse,tp_pct,sl_pct) VALUES (?,?,?,?,?,?,?,?,?)',(market['ticker'],side,quantity,price,fee,stamp(),int(s['close_on_reverse']),s['take_profit_pct'],s['stop_loss_pct']))
-        self.event('ENTRADA',f'{side} · {quantity} contratos · {price:.2f} ¢')
+        progression=self.martingale_plan()
+        evidence=dumps({'martingale_level':progression['level'],
+                        'martingale_generation':int(self.kv('martingale_generation') or 0)}) if progression['enabled'] else None
+        self.db.execute('INSERT INTO trades(ticker,side,quantity,entry,entry_fee,opened,reverse,tp_pct,sl_pct,entry_evidence) VALUES (?,?,?,?,?,?,?,?,?,?)',(market['ticker'],side,quantity,price,fee,stamp(),int(s['close_on_reverse']),s['take_profit_pct'],s['stop_loss_pct'],evidence))
+        level_note=f" · Martingala nivel {progression['level']}" if progression['enabled'] else ''
+        self.event('ENTRADA',f'{side} · {quantity} contratos · {price:.2f} ¢ · ${cost:.2f}'+level_note)
         return 'Entrada registrada.' 
 
     def _signal_stats_init(self):
@@ -1486,6 +1536,7 @@ class Bot:
                           positions=self.positions(),totals=self.totals(),
                           trades=[dict(r) for r in self.db.execute('SELECT * FROM trades ORDER BY id DESC LIMIT 200')],
                           events=[dict(r) for r in self.db.execute('SELECT * FROM events ORDER BY id DESC LIMIT 60')])
+            result['martingale']=self.martingale_plan()
             result['account_note']='Capital inicial configurable con entradas pausadas y sin posición. Operaciones anteriores conservadas en el historial.'
             result['rounds']=[{'ticker':r['ticker'],**json.loads(r['state'])} for r in self.db.execute('SELECT * FROM rounds ORDER BY rowid DESC LIMIT 50')]
             return clean_json(result)
@@ -2771,7 +2822,6 @@ window.addEventListener('DOMContentLoaded',function(){var a=document.querySelect
 <input type="number" name="goal" value="50" min="0" required><small>No se reinicia cada día. Ejemplo: capital $20 + meta $10 = saldo objetivo $30. Al alcanzarla se detienen las entradas.</small>
 </div>
 <input type="hidden" name="contracts" value="1">
-<input type="hidden" name="maxTrade" value="10">
 
 <div class="field">
 <label>Porcentaje del saldo por apuesta (%)</label>
@@ -2922,7 +2972,7 @@ const $=s=>document.querySelector(s),esc=v=>String(v??'—').replace(/[&<>"']/g,
 $('.radar-emblem').src=$('.jc-brand-logo').src;
 const money=v=>v==null?'—':new Intl.NumberFormat('en-US',{style:'currency',currency:'USD'}).format(v),cents=v=>v==null?'—':Number(v).toFixed(1)+'¢';
 const localtime=v=>v?new Date(v).toLocaleTimeString('es-US',{timeZone:'America/New_York',hour12:true}):'—';
-const names={balance:'starting_balance',goal:'daily_goal_dollars',contracts:'contracts',maxTrade:'max_trade_dollars',riskPct:'risk_pct',martingale:'martingale_enabled',martingaleLevels:'martingale_levels',martingaleInitial:'martingale_initial',entries:'max_entries_round',maxEntry:'max_entry_cents',tp:'take_profit_pct',sl:'stop_loss_pct',reverse:'close_on_reverse',fee:'fee_cents_per_contract'};
+const names={balance:'starting_balance',goal:'daily_goal_dollars',contracts:'contracts',riskPct:'risk_pct',martingale:'martingale_enabled',martingaleLevels:'martingale_levels',martingaleInitial:'martingale_initial',entries:'max_entries_round',maxEntry:'max_entry_cents',tp:'take_profit_pct',sl:'stop_loss_pct',reverse:'close_on_reverse',fee:'fee_cents_per_contract'};
 const titles={resumen:'Resumen',operacion:'Operación y ajustes',entradas:'Entradas',registro:'Registro',senal:'Señal',conexion:'Conexión'};
 let dirty=false,loaded=false,current=null,pending=null,sequence=0,acknowledged=new Set(),endAt=null;
 function post(type,extra={}){window.parent.postMessage({isStreamlitMessage:true,type,...extra},'*')}
@@ -2952,13 +3002,15 @@ function martingalePreview(){
   if(!enabled)return;
   const levels=martingaleLevels.validity.valid?martingaleLevels.valueAsNumber:0;
   const initial=martingaleInitial.validity.valid?martingaleInitial.valueAsNumber:NaN;
-  const layout=JSON.stringify([levels,initial]);
+  const actual=current?.martingale;
+  const active=actual?.enabled&&actual.initial===initial&&actual.maximum===levels?actual.level:0;
+  const layout=JSON.stringify([levels,initial,active]);
   if(layout===levelLayout)return;
   levelLayout=layout;
   const rows=$('#martingaleRows');rows.replaceChildren();
   for(let i=0;i<levels;i++){
     const row=document.createElement('div');row.className='martingale-row';
-    const label=document.createElement('span');label.textContent='Nivel '+(i+1);
+    const label=document.createElement('span');label.textContent='Nivel '+(i+1)+(active===i+1?' · ACTUAL':'');
     const amount=document.createElement('strong');amount.textContent=Number.isFinite(initial)?money(initial*2**i):'—';
     row.append(label,amount);rows.append(row);
   }
