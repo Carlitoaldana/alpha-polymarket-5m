@@ -1,5 +1,5 @@
-streamlit>=1.42,<2
-numpy
+streamlit>=1.37
+requests
+cryptography
 pandas
-cryptography>=43,<47
-websockets>=14,<17
+
