@@ -1,6 +1,6 @@
 """ALPHA · Centro de operaciones Kalshi. Streamlit, single-account private app.
 Run with: streamlit run ALPHA_KALSHI_REAL.py
-Never commit .streamlit/secrets.toml. Configure APP_PASSWORD, KALSHI_API_KEY_ID
+Never commit .streamlit/secrets.toml. Configure KALSHI_API_KEY_ID
 and KALSHI_PRIVATE_KEY in Streamlit Cloud Secrets for reconnection after restarts.
 """
 from __future__ import annotations
@@ -261,29 +261,17 @@ def run_app():
     h3{font-size:15px!important;letter-spacing:.035em} .cell{padding:8px}.cell b{font-size:16px}.coin{font-size:12px;padding:9px 2px}
     </style>""",unsafe_allow_html=True)
     st.markdown('<div class="alphahead"><div class="mark">◈</div><div><h1>CENTRO DE OPERACIONES</h1><div class="muted">KALSHI · MULTIMERCADO</div></div></div>',unsafe_allow_html=True)
-    password=secret("APP_PASSWORD")
-    if not password:
-        st.error("Configura APP_PASSWORD en los Secrets de Streamlit antes de habilitar el acceso.")
-        st.stop()
-    if not st.session_state.get("authorized"):
-        with st.form("login"):
-            supplied=st.text_input("Contraseña del panel",type="password")
-            submitted=st.form_submit_button("Entrar",use_container_width=True)
-        if submitted and hmac.compare_digest(supplied,password):
-            st.session_state.authorized=True;st.rerun()
-        elif submitted:st.error("Contraseña incorrecta")
-        st.stop()
     if "sid" not in st.session_state:st.session_state.sid=uuid.uuid4().hex
     sid=st.session_state.sid
-    @st.cache_resource
-    def engine():return Engine()
-    bot=engine()
+    if "alpha_engine" not in st.session_state:
+        st.session_state.alpha_engine=Engine()
+    bot=st.session_state.alpha_engine
     with bot.lock:
         if not bot.auto_tried:
             bot.auto_tried=True
             kid=secret("KALSHI_API_KEY_ID") or secret("KALSHI_API_KEY")
             pem=secret("KALSHI_PRIVATE_KEY")
-            if kid and pem:
+            if kid and pem and secret("APP_PASSWORD") and st.session_state.get("authorized"):
                 try:bot.connect(kid,pem,"Secrets")
                 except Exception as e:bot.account_status="No fue posible conectar desde Secrets"
         if bot.running and bot.owner_session!=sid:bot.stop()
@@ -373,11 +361,8 @@ def run_app():
                 try:bot.connect(key,pem,"Sesión del servidor");st.success("Cuenta verificada. Entradas pausadas.")
                 except ApiError as e:st.error(str(e))
                 except Exception:st.error("No se pudo importar la clave privada o verificar la conexión.")
-        if st.button("Reconectar desde Secrets",use_container_width=True):
-            try:bot.connect(secret("KALSHI_API_KEY_ID") or secret("KALSHI_API_KEY"),secret("KALSHI_PRIVATE_KEY"),"Secrets");st.rerun()
-            except Exception:st.error("Revisa las claves en Secrets.")
         if st.button("Desconectar",disabled=not bot.connected or bool(bot.position),use_container_width=True):bot.disconnect();st.rerun()
-        st.caption("La memoria del servidor mantiene la cuenta al salir y regresar. Para sobrevivir reinicios, configura las claves en Secrets. No pegues claves en GitHub.")
+        st.caption("La conexión pertenece a esta sesión. No pegues claves en GitHub.")
     dashboard()
     st.caption("Datos reales de Kalshi. Actualización REST cada 8 s cuando la página está activa. La estrategia no está validada; ninguna garantía de rentabilidad. La activación se pausa tras una desconexión prolongada de la página o reinicio. Streamlit Cloud puede suspender la aplicación.")
 if __name__=="__main__":
