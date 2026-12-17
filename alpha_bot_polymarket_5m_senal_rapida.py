@@ -648,8 +648,8 @@ if __name__ == "__main__":
     if "streamlit" in sys.modules:
         # Streamlit apunta a este archivo: abrir el panel. Se importa como modulo para que
         # el bot y el registro de eventos sean una sola instancia entre recargas.
+        import importlib
         sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-        import kalshi_brain_bot as _m
-        _m.streamlit_app()
+        importlib.import_module(os.path.splitext(os.path.basename(__file__))[0]).streamlit_app()
     else:
         main()
