@@ -33,7 +33,10 @@ EVENTS = deque(maxlen=300)   # mensajes recientes (los lee la interfaz de Stream
 
 
 def say(msg):
-    print(msg)
+    try:
+        print(msg)
+    except Exception:   # stdout cerrado (ej. dentro de Streamlit): ignorar
+        pass
     EVENTS.append(f"{datetime.now().strftime('%H:%M:%S')} {msg.strip()}")
 
 
@@ -485,4 +488,9 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    if "streamlit" in sys.modules:
+        # Streamlit apuntando a este archivo por error: abrir el panel (app.py)
+        import runpy
+        runpy.run_path(os.path.join(os.path.dirname(os.path.abspath(__file__)), "app.py"), run_name="app")
+    else:
+        main()
