@@ -462,6 +462,163 @@ class BotRunner:
             say(f"  ! ERROR: {self.error}")
 
 
+_RUNNER = None
+
+
+def get_runner():
+    """Un solo bot compartido por todas las sesiones (el modulo se importa una sola vez)."""
+    global _RUNNER
+    if _RUNNER is None:
+        _RUNNER = BotRunner()
+    return _RUNNER
+
+
+def streamlit_app():
+    """Panel de Streamlit (lo abre app.py o el propio archivo si Streamlit apunta aqui)."""
+    import hmac
+    import pandas as pd
+    import streamlit as st
+
+    st.set_page_config(page_title="Cerebro multimercado", page_icon="🧠", layout="wide")
+
+
+    def secret(name, default=""):
+        try:
+            return st.secrets.get(name, default)
+        except Exception:
+            return default
+
+
+    # ---------------------------------------------------------------- acceso
+    pwd = secret("APP_PASSWORD")
+    if pwd:
+        if not st.session_state.get("auth"):
+            st.title("🧠 Cerebro multimercado")
+            entered = st.text_input("Clave de acceso", type="password")
+            if entered and hmac.compare_digest(entered, pwd):
+                st.session_state["auth"] = True
+                st.rerun()
+            elif entered:
+                st.error("Clave incorrecta")
+            st.stop()
+
+
+    runner = get_runner()
+    live_ready = bool(secret("KALSHI_KEY_ID") and secret("KALSHI_PRIVATE_KEY"))
+
+    # ---------------------------------------------------------------- barra lateral
+    with st.sidebar:
+        st.header("Configuración")
+        modes = {"Simulación (sin dinero)": "sim", "Paper: precios reales, compras virtuales": "paper",
+                 "REAL: dinero de verdad": "live"}
+        mode = modes[st.radio("Modo", list(modes), disabled=runner.running)]
+        coins = st.multiselect("Monedas", list(COINS), default=list(COINS), disabled=runner.running)
+        c1, c2 = st.columns(2)
+        amount = c1.number_input("Monto por ronda ($)", 0.5, 1000.0, 2.0, 0.5, disabled=runner.running)
+        budget = c2.number_input("Presupuesto sesión ($, 0=sin tope)", 0.0, 100000.0, 20.0, 5.0, disabled=runner.running)
+        max_loss = c1.number_input("Parar si pierdo ($, 0=off)", 0.0, 100000.0, 10.0, 1.0, disabled=runner.running)
+        take_profit = c2.number_input("Take profit (¢, 0=off)", 0, 99, 0, 1, disabled=runner.running)
+        pmin, pmax = st.slider("Precio barato (¢)", 1, 99, (20, 35), disabled=runner.running)
+        consenso = st.slider("Consenso de otras monedas", 0.3, 1.0, 0.70, 0.05, disabled=runner.running)
+        min_score = st.slider("Score mínimo", 0, 100, 65, disabled=runner.running)
+        left_lo, left_hi = st.slider("Segundos restantes para entrar", 10, 890, (60, 780), disabled=runner.running)
+        if mode == "sim":
+            speed = st.select_slider("Velocidad simulación", ["lenta", "normal", "rápida"], "normal",
+                                     disabled=runner.running)
+        real_ok = True
+        if mode == "live":
+            if not live_ready:
+                st.error("Faltan KALSHI_KEY_ID y KALSHI_PRIVATE_KEY en los secretos.")
+                real_ok = False
+            else:
+                real_ok = st.checkbox("Entiendo que esto usa dinero real y puedo perderlo", disabled=runner.running)
+
+        b1, b2 = st.columns(2)
+        if b1.button("▶ Iniciar", type="primary", disabled=runner.running or not coins or not real_ok,
+                     use_container_width=True):
+            cfg = Cfg(pmin, pmax, consenso, 2.0, float(min_score), left_lo, left_hi, amount,
+                         budget, max_loss, int(take_profit))
+            delay = {"lenta": 0.5, "normal": 0.1, "rápida": 0.01}[speed] if mode == "sim" else 0
+            runner.start(mode, cfg, coins, intervalo=5.0, sim_delay=delay,
+                         key_id=secret("KALSHI_KEY_ID"), key_pem=secret("KALSHI_PRIVATE_KEY"),
+                         base_url=secret("KALSHI_BASE_URL", "https://external-api.kalshi.com/trade-api/v2"))
+            st.rerun()
+        if b2.button("■ Detener", disabled=not runner.running, use_container_width=True):
+            runner.stop(); st.rerun()
+        st.caption("Sin garantía de ganancia. Prueba primero en Simulación y Paper.")
+
+    # ---------------------------------------------------------------- panel
+    st.title("🧠 Cerebro multimercado")
+    st.caption("Kalshi · mercados cripto de 15 min · compra el contrato barato solo si la mayoría de las otras monedas va al mismo lado")
+    if runner.mode != "sim" and runner.status == "corriendo":
+        st.caption("Datos reales de Kalshi" + (" · **modo REAL**" if runner.mode == "live" else " · compras virtuales"))
+
+
+    @st.fragment(run_every=2)
+    def dashboard():
+        r = runner
+        if r.status == "error":
+            st.error(f"Error: {r.error}")
+        b, cfg = r.broker, r.cfg
+        n = (b.wins + b.losses) if b else 0
+        m = st.columns(5)
+        m[0].metric("Estado", {"corriendo": "🟢 Corriendo", "detenido": "⚪ Detenido", "error": "🔴 Error"}[r.status])
+        m[1].metric("Ronda de 15 min", f"{int(max(0, r.left)//60):02d}:{int(max(0, r.left)%60):02d}" if r.snaps else "--")
+        m[2].metric("Resultado sesión", f"{b.pnl:+.2f} $" if b else "--")
+        m[3].metric("Operaciones", f"{b.trades}" if b else "--",
+                    f"{b.wins}G / {b.losses}P" if b else None, delta_color="off")
+        m[4].metric("Acierto", f"{100*b.wins/n:.0f}%" if n else "--")
+        if b and b.live:
+            st.caption("Balance real de Kalshi: " + f"{(b.cl.balance_cents()-b.bal0)/100:+.2f} $ desde que iniciaste")
+
+        left_col, right_col = st.columns([3, 2])
+        with left_col:
+            st.subheader("Escáner de monedas")
+            if r.snaps:
+                lean_m = cfg.lean_margin if cfg else 2.0
+                best = r.cands[0] if r.cands else None
+                rows = []
+                for s in r.snaps:
+                    p = s.up_mid
+                    rows.append({"Moneda": s.coin, "UP ¢": s.up_ask, "DOWN ¢": s.down_ask, "Prob. UP %": round(p, 1),
+                                 "Apunta": "⬆ UP" if p >= 50 + lean_m else "⬇ DOWN" if p <= 50 - lean_m else "—",
+                                 "Candidata": "◀" if best and best.coin == s.coin else ""})
+                st.dataframe(pd.DataFrame(rows), hide_index=True, use_container_width=True)
+            else:
+                st.info("Pulsa Iniciar para empezar a escanear.")
+        with right_col:
+            st.subheader("Oportunidad en análisis")
+            if r.cands and cfg:
+                d = r.cands[0]
+                ok = d.consensus >= cfg.min_consensus and d.score >= cfg.min_score
+                st.markdown(f"### {d.coin} **{d.side}** a {d.price}¢")
+                a, c = st.columns(2)
+                a.metric("Otras monedas a favor", f"{d.favor}/{d.others}")
+                c.metric("Score", f"{d.score:.0f}/100")
+                st.write("✅ **Cumple condiciones**: entra cuando esté en la ventana de tiempo." if ok
+                         else "👀 **Observando**: aún no hay suficiente consenso o score.")
+            elif r.snaps:
+                st.info("Ningún contrato está dentro del rango de precio barato." + (f" ({r.note})" if r.note else ""))
+            if b:
+                open_pos = [p for p in b.pos if not p.closed]
+                for p in open_pos:
+                    st.success(f"Abierta: {p.d.coin} {p.d.side} x{p.count} @ {p.d.price}¢")
+                if r.note and "perdida" in r.note:
+                    st.warning(r.note.capitalize())
+                if cfg and cfg.budget and b.spent + cfg.amount > cfg.budget:
+                    st.warning("Presupuesto de sesión agotado.")
+
+        if b and b.history:
+            st.subheader("Historial")
+            st.dataframe(pd.DataFrame(b.history[::-1]), hide_index=True, use_container_width=True)
+        with st.expander("Registro de eventos"):
+            st.code("\n".join(list(EVENTS)[-40:][::-1]) or "—")
+
+
+    dashboard()
+    st.caption("Comisiones estimadas con la fórmula de Kalshi (aprox.). Los resultados pasados no garantizan los futuros.")
+
+
 def main():
     a = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     a.add_argument("--mode", choices=["sim", "paper", "live"], default="sim")
@@ -489,8 +646,10 @@ def main():
 
 if __name__ == "__main__":
     if "streamlit" in sys.modules:
-        # Streamlit apuntando a este archivo por error: abrir el panel (app.py)
-        import runpy
-        runpy.run_path(os.path.join(os.path.dirname(os.path.abspath(__file__)), "app.py"), run_name="app")
+        # Streamlit apunta a este archivo: abrir el panel. Se importa como modulo para que
+        # el bot y el registro de eventos sean una sola instancia entre recargas.
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        import kalshi_brain_bot as _m
+        _m.streamlit_app()
     else:
         main()
