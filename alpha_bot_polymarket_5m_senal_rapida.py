@@ -364,121 +364,36 @@ def _internal_impulse_context(one, price, atr, mom3, mom15, rvol):
             "recent_atr": round(recent, 3)}
 
 def _entry_route_checks(sig, seconds_left):
-    """Evaluate both sides from the same evidence; shared by engine and UI."""
-    required = ("rsi", "rsi3", "adx3", "vwap_atr", "macd1", "macd3",
-                "vol_ratio", "mom3", "target_atr", "price_ema9_atr")
+    required = ("rsi", "rsi3", "adx3", "vwap_atr", "macd1", "macd3", "vol_ratio", "mom3", "target_atr", "price_ema9_atr")
     if sig.get("data_valid") is False or any(_plan_number(sig.get(k)) is None for k in required):
-        return {"valid":False, "sides":{}, "noise_ok":False}
-    r1,r3,adx,vw,m1,m3,vol,mom,cushion,live_ema = (float(sig[k]) for k in required)
-    d3 = sig.get("trend3")
+        return {"valid":False,"sides":{},"noise_ok":False}
+    r1,r3,adx,vw,m1,m3,vol,mom,target,ema = (float(sig[k]) for k in required)
+    remaining = float(np.clip(seconds_left if seconds_left is not None else 900,0,900))
     impulse = sig.get("impulse_internal") or {}
-    noise_ok = not (abs(vw)<.18 and (sig.get("distance") is None or abs(cushion)<.22) and adx<20)
+    flow = sig.get("flow_context_internal") or {}
     sides = {}
-    for side,sign,other in (("UP",1,"DOWN"),("DOWN",-1,"UP")):
-        up = sign == 1
-        exhausted = bool(impulse.get("exhaust_up" if up else "exhaust_down"))
-        strength = float(impulse.get("up" if up else "down", 0))
-        reliable = bool(impulse.get("reliable"))
-        current = [
-            ("EMA de 1 minuto y precio actual a favor", sig.get("ema") == ("BULL" if up else "BEAR") and live_ema*sign>0),
-            ("RSI y momentum actuales a favor", (r1>=53 if up else r1<=47) and mom*sign>=.025),
-            ("MACD de 1 minuto y VWAP a favor", m1*sign>0 and vw*sign>=.03),
-            ("Impulso actual sin agotamiento detectado", not exhausted),
+    for side, sign in (("UP",1),("DOWN",-1)):
+        checks = [
+            ("RSI 1m", 1, (r1-50)*sign>=2),
+            ("RSI 3m", 1, (r3-50)*sign>=2),
+            ("EMA 1m", 1, sig.get("ema")==("BULL" if sign==1 else "BEAR")),
+            ("Precio respecto a EMA9", 1, ema*sign>0),
+            ("Tendencia 3m", 2, sig.get("trend3")==side),
+            ("MACD 1m", 1, m1*sign>0),
+            ("MACD 3m", 1, m3*sign>0),
+            ("VWAP", 1, vw*sign>.03),
+            ("Momentum 3m", 2, mom*sign>.012),
+            ("UT Bot", 1, sig.get("ut_direction")==side),
+            ("Impulso con volumen", 1, bool(impulse.get("reliable")) and float(impulse.get(side.lower(),0))>=.65 and vol>=.8),
+            ("Flujo agresor", 1, bool(flow.get("valid")) and flow.get("direction")==side),
+            ("Distancia al objetivo", 2+int(remaining<=180)*2, sig.get("distance") is not None and target*sign>.10),
         ]
-        early_three = d3 != other or (reliable and strength>=.75 and mom*sign>.04 and vol>=.9)
-        rsi_vwap = (r1>=52 and vw>=.05) if up else (r1<=48 and vw<=-.05)
-        routes = [
-            ("IMPULSO ACTUAL", current),
-            ("TENDENCIA ALINEADA", [
-                ("Tendencia de 3 minutos a favor", d3 == side),
-                ("Fuerza de tendencia o RSI suficientes", adx >= 20 or (r3 >= 52 if up else r3 <= 48)),
-                ("VWAP y momentum actual respaldan la tendencia", (vw>-.15 if up else vw<.15) and mom*sign>=.012),
-                ("Sin agotamiento detectado", not exhausted),
-            ]),
-            ("TEMPRANA", [
-                ("MACD de 3 minutos a favor", m3*sign>0),
-                ("RSI de 1 minuto y VWAP a favor", rsi_vwap),
-                ("Momentum de 3 minutos a favor", mom*sign>.015),
-                ("Tendencia de 3 minutos compatible o superada por fuerza actual", early_three),
-                ("Sin agotamiento detectado", not exhausted),
-            ]),
-            ("TEMPRANA ACELERADA", [
-                ("MACD y momentum a favor", m3*sign>0 and mom*sign>.015),
-                ("Tendencia de 3 minutos compatible", d3 != other),
-                ("Impulso fuerte con volumen y ADX", reliable and strength>=.65 and adx>=20 and vol>=.8),
-                ("Sin agotamiento detectado", not exhausted),
-            ]),
-            ("GIRO TEMPRANO", [
-                ("MACD y momentum respaldan el giro", m3*sign>0 and mom*sign>.04),
-                ("RSI de 1 y 3 minutos respaldan el giro", (r1>=54 and r3>=50) if up else (r1<=46 and r3<=50)),
-                ("VWAP y distancia suficientes", vw*sign>=.08 and abs(cushion)>=.30),
-                ("Impulso y volumen suficientes", reliable and strength>=.70 and vol>=.9),
-                ("Sin agotamiento detectado", not exhausted),
-            ]),
-        ]
-        flow = sig.get("flow_context_internal") or {}
-        flow_ok = flow.get("direction")==side and flow.get("valid",False)
-        routes.append(("FLUJO + IMPULSO", [
-            ("Flujo agresor significativo a favor", flow_ok),
-            ("RSI, MACD y precio actuales a favor", (r1>=50 if up else r1<=50) and m1*sign>0 and live_ema*sign>0),
-            ("Momentum y VWAP a favor", mom*sign>=.012 and vw*sign>=-.04),
-            ("Tendencia de 3 minutos compatible o momentum reforzado", d3 != other or mom * sign >= .025),
-            ("Impulso fiable sin agotamiento", reliable and not exhausted),
-        ]))
-        target_ok = True
-        if sig.get("distance") is not None and seconds_left is not None:
-            remaining = float(np.clip(seconds_left,0,900))
-            weight = .12+.88*(1-remaining/900)**1.6
-            tolerance = 1.8-1.4*weight
-            if -sign*cushion>tolerance:
-                target_ok = (reliable and strength>=.75 and mom*sign>.04 and not exhausted
-                             and (all(ok for _,ok in current) or d3 == side))
-        # El UT cubre un solo indicador, incluso dentro de un requisito combinado.
-        technical_indicators = {
-            "Tendencia de 3 minutos a favor": [("structure", "tendencia 3m", d3 == side)],
-            "Fuerza de tendencia o RSI suficientes": [
-                ("adx_or_rsi", "ADX o RSI 3m", adx >= 20 or (r3 >= 52 if up else r3 <= 48)),
-            ],
-            "MACD de 3 minutos a favor": [("macd", "MACD 3m", m3 * sign > 0)],
-            "Momentum de 3 minutos a favor": [("momentum", "momentum 3m", mom * sign > .015)],
-            "EMA de 1 minuto y precio actual a favor": [
-                ("trend", "EMA 1m", sig.get("ema") == ("BULL" if up else "BEAR")),
-                ("price_ema", "precio respecto a EMA9", live_ema * sign > 0),
-            ],
-            "RSI y momentum actuales a favor": [
-                ("oscillator", "RSI 1m", r1 >= 53 if up else r1 <= 47),
-                ("momentum", "momentum 3m", mom * sign >= .025),
-            ],
-            "MACD de 1 minuto y VWAP a favor": [
-                ("macd", "MACD 1m", m1 * sign > 0),
-                ("vwap", "VWAP", vw * sign >= .03),
-            ],
-            "VWAP y momentum actual respaldan la tendencia": [
-                ("vwap", "VWAP", vw > -.15 if up else vw < .15),
-                ("momentum", "momentum 3m", mom * sign >= .012),
-            ],
-            "RSI de 1 minuto y VWAP a favor": [
-                ("oscillator", "RSI 1m", r1 >= 52 if up else r1 <= 48),
-                ("vwap", "VWAP", vw * sign >= .05),
-            ],
-        }
-        sides[side] = []
-        for name,checks in routes:
-            missing = [label for label, ok in checks if not ok]
-            ut_replaced = None
-            if sig.get("ut_direction") == side and len(missing) == 1:
-                unmet = [(key, indicator) for key, indicator, ok
-                         in technical_indicators.get(missing[0], ()) if not ok]
-                if len(unmet) == 1:
-                    ut_replaced, indicator = unmet[0]
-                    checks = [(f"UT cubre {indicator}", True) if label == missing[0]
-                              else (label, ok) for label, ok in checks]
-                    name += " + UT"
-            checks = checks+[("Fuera de la zona de ruido",noise_ok),
-                            ("Distancia al target y tiempo respaldan la dirección",target_ok)]
-            sides[side].append({"name":name,"checks":checks,"unmet":{label:[ind for _,ind,good in technical_indicators.get(label,()) if not good] for label,ok in checks if not ok},"ut_replaced":ut_replaced,"met":sum(bool(ok) for _,ok in checks),
-                                "total":len(checks),"complete":all(bool(ok) for _,ok in checks)})
-    return {"valid":True,"sides":sides,"noise_ok":noise_ok}
+        score=sum(w for _,w,ok in checks if ok)
+        if impulse.get("exhaust_up" if sign==1 else "exhaust_down"): score=max(0,score-2)
+        sides[side]=[{"name":"PUNTUACIÓN","checks":[(k,ok) for k,w,ok in checks],"unmet":{},"ut_replaced":None,"met":score,"total":sum(w for _,w,_ in checks),"complete":False}]
+    for side,other in (("UP","DOWN"),("DOWN","UP")):
+        r=sides[side][0]; r["complete"]=r["met"] > sides[other][0]["met"]
+    return {"valid":True,"sides":sides,"noise_ok":True}
 
 def _chart_ut_markers(candles, atr_period=10, sensitivity=1.0):
     """UT Bot Alerts by QuantNomad, using regular candles and Wilder's ATR."""
@@ -664,18 +579,9 @@ def _direction_consistent(candidate, signal, active=None):
     """
     if candidate not in ("UP", "DOWN"):
         return False
-    families = _direction_evidence(signal)
-    if (signal or {}).get("ut_direction") == candidate:
-        # When UT substitutes a directional family, count it once in its place.
-        replaced = signal.get("ut_replaced")
-        if replaced in ("trend", "structure", "oscillator", "momentum"):
-            families.pop(replaced, None)
-        families["ut"] = candidate
-    agree = sum(v == candidate for v in families.values())
-    oppose = len(families) - agree
-    if active in ("UP", "DOWN") and active != candidate:
-        return agree >= 3 and oppose == 0
-    return agree >= 3 and agree > oppose
+    routes = (signal or {}).get("_voice_routes",{}).get("sides",{})
+    return any(r.get("complete") for r in routes.get(candidate,[]))
+
 
 def _round_opening_crosscheck(state, candidate, signal, market, now):
     """Validate the live price used for this round’s first signal."""
@@ -3709,6 +3615,21 @@ def _jc_decision(m, state, left):
         return result
     if left is not None and left<=0:return brief('La ronda ya terminó.','closed')
     if not routes:return brief('Faltan datos válidos para evaluar los indicadores.','data')
+    if all(v and v[0].get('name')=='PUNTUACIÓN' for v in routes.values()):
+        scores={d:v[0]['met'] for d,v in routes.items()}
+        for d,v in routes.items():
+            r=v[0]
+            yes=[k for k,ok in r['checks'] if ok]
+            no=[k for k,ok in r['checks'] if not ok]
+            result['details'].append(names[d]+': '+str(scores[d])+' puntos. A favor: '+', '.join(yes)+'. Sin apoyo: '+', '.join(no)+'.')
+        msg='Puntuación al alza: '+str(scores.get('UP',0))+'. A la baja: '+str(scores.get('DOWN',0))+'. '
+        conflict=state.get('opening_conflict')
+        if conflict and 'dirección clara' not in conflict: return brief(conflict+'. '+msg,'feed')
+        if pick in names:
+            result['reason']=msg+'Predomina '+names[pick]+'.'
+            msg+=('Señal confirmada ' if side==pick else 'Dirección candidata ')+names[pick]+'.'
+        else: msg+='Las dos direcciones tienen la misma puntuación. Ningún indicador bloquea por sí solo.'
+        return brief(msg,'score'+str(scores)+str(side))
     def num(v,n=2):
         return f'{float(v):.{n}f}'.replace('.',',')
     def say(label):
