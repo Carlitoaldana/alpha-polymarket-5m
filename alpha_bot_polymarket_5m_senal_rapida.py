@@ -3411,16 +3411,17 @@ const jcVoice=(()=>{
  const report=()=>last?.fresh&&Date.now()-last.time<15000?last.summary:null;
  const save=()=>{try{localStorage.setItem(key,JSON.stringify({period:Number(period.value),voice:opts.voice||'',on,pitch:pitch.value,rate:rate.value}))}catch{}};
  function icon(){
-  btn.setAttribute('aria-pressed',String(on));
-  btn.title=on?'Silenciar voz':'Activar voz';
+  btn.setAttribute('aria-pressed',String(on||!!utter));
+  btn.title=(on||utter)?'Silenciar voz':'Activar voz';
   btn.setAttribute('aria-label',btn.title);
   note.textContent=on?'Voz encendida':'Voz apagada';
  }
  const male=v=>/\b(jorge|juan|diego|carlos|miguel|antonio|pablo|andres|andrés|manuel|raul|raúl|alvaro|álvaro|gonzalo|javier|enrique|mateo|luis|pedro|rodrigo|domingo|male|masculina|masculino)\b/i.test(v.name);
  function load(){
-   voices=(engine?.getVoices()||[]).filter(v=>/^es(?:[-_]|$)/i.test(v.lang));
+   let available=[];try{available=engine?.getVoices?.()||[]}catch{}
+   voices=available.filter(v=>/^es(?:[-_]|$)/i.test(v.lang));
    voices.sort((a,b)=>Number(male(b))-Number(male(a)));
-   list.replaceChildren(new Option('Masculina automática',''));
+   list.replaceChildren(new Option('Automática · español',''));
    voices.forEach(v=>list.add(new Option(v.name+' · '+v.lang,v.voiceURI)));
    list.value=voices.some(v=>v.voiceURI===opts.voice)?opts.voice:'';
  }
@@ -3431,15 +3432,32 @@ const jcVoice=(()=>{
    if(!text||(!on&&!preview))return;
    if(!engine||!window.SpeechSynthesisUtterance)return failure('Este navegador no ofrece voz.');
    if(!voices.length)load();
-   const v=voices.find(v=>v.voiceURI===list.value)||voices.find(male);
-   if(!v)return failure('Elige una voz masculina en Operación → Voz. Si no aparece, instala una voz en español en tu dispositivo.');
-   if(preview&&interrupt)stop();
+   const picked=list.value?voices.find(v=>v.voiceURI===list.value):null;
+   const v=picked||voices.find(male)||voices.find(v=>v.default)||voices[0];
+   if(preview&&interrupt){if(utter||engine.speaking||engine.pending)stop();else token++}
    const id=token;
-   const u=new SpeechSynthesisUtterance(text);
-   u.voice=v;u.lang=v.lang;u.pitch=Number(pitch.value);u.rate=Number(rate.value);
-   u.onerror=e=>{if(id===token&&!['interrupted','canceled'].includes(e.error))failure('No se pudo reproducir la voz. Toca la bocina para reintentar.')};
-   u.onend=()=>{if(utter===u)utter=null};
-   utter=u;engine.resume();engine.speak(u);
+   function play(voice,retry){
+     if(id!==token)return;
+     const u=new SpeechSynthesisUtterance(text);
+     if(voice)u.voice=voice;
+     u.lang=voice?.lang?.replace('_','-')||'es-ES';
+     const deep=false;
+     u.pitch=deep?Math.max(.6,Number(pitch.value)*.8):Number(pitch.value);
+     u.rate=Number(rate.value);u.volume=1;
+     let began=false,finished=false;
+     const failed=()=>{
+       if(id!==token||finished)return;
+       finished=true;
+       if(retry&&!began){play(null,false);return}
+       failure('No se pudo iniciar el audio. Toca Escuchar prueba para reintentar.');
+     };
+     u.onstart=()=>{if(id===token&&!finished){began=true;note.textContent='Hablando · '+(voice?.name||'Español del sistema')}};
+     u.onerror=failed;
+     u.onend=()=>{finished=true;if(id===token&&utter===u){utter=null;icon()}};
+     utter=u;icon();
+     try{if(engine.paused)engine.resume();engine.speak(u)}catch{failed()}
+   }
+   play(v,!!v);
  }
  const direction=d=>d==='UP'?'al alza':'a la baja';
  const valid=d=>d==='UP'||d==='DOWN';
@@ -3449,7 +3467,7 @@ const jcVoice=(()=>{
    return (last.running?'Entradas activas. ':'Entradas en pausa. ')+(valid(last.signal)?'Bitcoin '+direction(last.signal)+'.':'Buscando señal de Bitcoin.');
  }
  btn.addEventListener('click',()=>{
-   if(on){disable();return}
+   if(on||utter){disable();return}
    on=true;icon();save();part=1;nextAt=Date.now()+Number(period.value)*1000;
    speak('Voz activada. '+briefing()+' '+(report()?.parts?.[0]||''),true);
  });
@@ -3460,7 +3478,7 @@ const jcVoice=(()=>{
  };
  list.onchange=()=>{opts.voice=list.value;save();icon()};
  pitch.onchange=rate.onchange=save;
- $('#jcTest').onclick=()=>speak('Soy la voz de Alfa Edge. '+briefing(),true);
+ $('#jcTest').onclick=()=>speak('Prueba de voz. Alfa Edge. '+briefing(),true);
  load();engine?.addEventListener?.('voiceschanged',load);
  on=!!opts.on&&!!engine;icon();
  const cash=n=>{const c=Math.round(Math.abs(n)*100);const d=Math.floor(c/100),f=c%100;return [d===1?'un dólar':d?d+' dólares':'',f===1?'un centavo':f?f+' centavos':''].filter(Boolean).join(' con ')};
@@ -3985,8 +4003,8 @@ def streamlit_main(*, db_path=None, access_allowed=None, session_allowed=None):
         header,footer{display:none!important}
         .stApp{background:#030c19}
         /* Keep the terminal visible at full opacity while Streamlit refreshes it. */
-        :is(.element-container,[data-testid="stElementContainer"],[data-stale="true"]):has(iframe[title$=".alpha_edge_terminal"]),
-        iframe[title$=".alpha_edge_terminal"] {
+        :is(.element-container,[data-testid="stElementContainer"],[data-stale="true"]):has(iframe[title$=".alpha_edge_terminal_audio2"]),
+        iframe[title$=".alpha_edge_terminal_audio2"] {
             opacity:1!important;
         }
         </style>
@@ -4023,7 +4041,7 @@ def streamlit_main(*, db_path=None, access_allowed=None, session_allowed=None):
     directory.mkdir(parents=True,exist_ok=True)
     index=directory/'index.html'
     if not index.exists() or index.read_text(encoding='utf-8') != _TERMINAL_HTML:index.write_text(_TERMINAL_HTML,encoding='utf-8')
-    terminal=components.declare_component('alpha_edge_terminal',path=str(directory))
+    terminal=components.declare_component('alpha_edge_terminal_audio2',path=str(directory))
 
     @st.fragment(run_every=0.5)
     def live_terminal():
