@@ -1,28 +1,25 @@
-"""ALPHA · Centro de operaciones Kalshi. Streamlit, single-account private app.
-Run with: streamlit run ALPHA_KALSHI_REAL.py
-Never commit .streamlit/secrets.toml. Configure APP_PASSWORD, KALSHI_API_KEY_ID
-and KALSHI_PRIVATE_KEY in Streamlit Cloud Secrets for reconnection after restarts.
+"""ALPHA | Kalshi: monitor público y simulación, sin autenticación.
+Ejecutar: streamlit run ap.py
+No ejecuta órdenes reales. Modelo heurístico, no validado.
 """
 from __future__ import annotations
-import base64
 import concurrent.futures
 import dataclasses
 import datetime as dt
-import hmac
 import html
 import json
 import math
 import os
 import re
-import threading
+import sqlite3
+import statistics
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
-from typing import Any
-from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import ed25519, padding, rsa
+from collections import defaultdict, deque
+from pathlib import Path
 
 API = "https://external-api.kalshi.com/trade-api/v2"
 SYMBOLS = ("BTC", "ETH", "SOL", "XRP", "DOGE", "BNB", "ZEC", "HYPE")
@@ -46,198 +43,291 @@ def timestamp(v):
     except (AttributeError, ValueError): return 0
 def dollars(v): return f"${v:,.2f}" if v is not None and math.isfinite(v) else "—"
 def quote(v): return f"{v:g}¢" if v is not None else "—"
-def request(path, key_id=None, key=None, body=None, query=None):
-    method = "POST" if body is not None else "GET"
-    headers = {"Accept":"application/json", "User-Agent":"AlphaKalshi/1.0"}
-    if key is not None:
-        ms = str(int(time.time()*1000))
-        message = (ms+method+"/trade-api/v2"+path).encode()
-        if isinstance(key, rsa.RSAPrivateKey):
-            signature = key.sign(message, padding.PSS(mgf=padding.MGF1(hashes.SHA256()),salt_length=32), hashes.SHA256())
-        elif isinstance(key, ed25519.Ed25519PrivateKey):
-            signature = key.sign(message)
-        else: raise ValueError("Tipo de clave no compatible")
-        headers.update({"KALSHI-ACCESS-KEY":key_id,"KALSHI-ACCESS-TIMESTAMP":ms,"KALSHI-ACCESS-SIGNATURE":base64.b64encode(signature).decode()})
-    data = None if body is None else json.dumps(body).encode()
-    if data is not None: headers["Content-Type"]="application/json"
-    url=API+path+("?" + urllib.parse.urlencode(query) if query else "")
+
+def request(path, query=None):
+    url = API + path
+    if query:
+        url += "?" + urllib.parse.urlencode(query)
     try:
-        with urllib.request.urlopen(urllib.request.Request(url, data=data, headers=headers, method=method),timeout=7) as r:
-            return json.load(r)
-    except urllib.error.HTTPError as e: raise ApiError(e.code,f"Kalshi respondió HTTP {e.code}") from None
-    except (OSError, ValueError) as e: raise ApiError(0,"Sin respuesta válida de Kalshi") from None
+        req = urllib.request.Request(url, headers={"Accept": "application/json", "User-Agent": "AlphaMonitor/2.0"})
+        with urllib.request.urlopen(req, timeout=5) as response:
+            return json.load(response)
+    except urllib.error.HTTPError as exc:
+        raise ApiError(exc.code, f"HTTP {exc.code}") from None
+    except (OSError, ValueError) as exc:
+        raise ApiError(0, "No se recibió respuesta válida") from None
+
 def parse_market(name, data, now):
-    valid=[m for m in data.get("markets",[]) if timestamp(m.get("open_time"))<=now<timestamp(m.get("close_time")) and TICKER_RE.fullmatch(str(m.get("ticker","")))]
-    if not valid: return None
-    m=min(valid,key=lambda x:timestamp(x.get("close_time")))
-    yb,ya,nb,na=[cents(m,k) for k in ("yes_bid","yes_ask","no_bid","no_ask")]
-    if yb is None or ya is None or not 0<=yb<=ya<=100: return None
-    return dict(name=name,ticker=m["ticker"],close=timestamp(m["close_time"]),target=number(m.get("floor_strike")),y_bid=yb,y_ask=ya,n_bid=nb,n_ask=na,mid=(yb+ya)/2)
+    valid = [m for m in data.get("markets", [])
+             if timestamp(m.get("open_time")) <= now < timestamp(m.get("close_time"))
+             and TICKER_RE.fullmatch(str(m.get("ticker", "")))
+             and str(m["ticker"]).startswith(f"KX{name}15M-")]
+    if not valid:
+        return None
+    m = min(valid, key=lambda x: timestamp(x["close_time"]))
+    yb, ya, nb, na = [cents(m, k) for k in ("yes_bid", "yes_ask", "no_bid", "no_ask")]
+    if nb is None and ya is not None:
+        nb = 100 - ya
+    if na is None and yb is not None:
+        na = 100 - yb
+    if any(x is None for x in (yb, ya, nb, na)):
+        return None
+    if not (0 <= yb <= ya <= 100 and 0 <= nb <= na <= 100):
+        return None
+    return dict(name=name, ticker=m["ticker"], close=timestamp(m["close_time"]),
+                target=number(m.get("floor_strike")), y_bid=yb, y_ask=ya, n_bid=nb,
+                n_ask=na, mid=(yb+ya)/2, bid_size=number(m.get("yes_bid_size_fp")),
+                ask_size=number(m.get("yes_ask_size_fp")), volume=number(m.get("volume_fp")),
+                observed=now)
+
 def fetch_one(name):
-    d=request("/markets",query={"status":"open","limit":10,"series_ticker":f"KX{name}15M"})
-    return parse_market(name,d,time.time())
-def markets():
-    rows=[]; issues=[]
-    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
-        jobs={pool.submit(fetch_one,s):s for s in SYMBOLS}
-        for f in concurrent.futures.as_completed(jobs):
+    data = request("/markets", {"status":"open", "limit":10, "series_ticker":f"KX{name}15M"})
+    return parse_market(name, data, time.time())
+
+def scan():
+    rows, issues = [], []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+        jobs = {pool.submit(fetch_one, name): name for name in SYMBOLS}
+        for job in concurrent.futures.as_completed(jobs):
             try:
-                m=f.result()
-                if m is not None: rows.append(m)
-            except ApiError as e: issues.append((jobs[f],e.code))
-            except Exception: issues.append((jobs[f],0))
-    return sorted(rows,key=lambda r:SYMBOLS.index(r["name"])),issues
+                row = job.result()
+                if row:
+                    rows.append(row)
+            except ApiError as exc:
+                issues.append((jobs[job], exc.code))
+            except Exception:
+                issues.append((jobs[job], 0))
+    return sorted(rows, key=lambda r: SYMBOLS.index(r["name"])), issues
+
 @dataclasses.dataclass
 class Settings:
-    stake: float=2.0
-    budget: float=0.0
-    minimum: int=20
-    maximum: int=35
-    take_profit: int=0
-def analyze(rows, settings, now=None):
-    now=time.time() if now is None else now; result=[]
+    stake: float = 2.0
+    minimum: int = 1
+    maximum: int = 50
+    take_profit: int = 80
+    capital: float = 50.0
+
+def clamp(x, lo, hi):
+    return min(hi, max(lo, x))
+
+def change(samples, seconds):
+    if len(samples) < 2:
+        return 0.0
+    now, current = samples[-1]
+    old = min(samples, key=lambda s: abs(s[0] - (now - seconds)))
+    return current - old[1]
+
+def analyze(rows, history, now):
+    """Independent per-contract feature extraction; no synthetic price data.
+    The index is heuristic, not a calibrated probability or guarantee.
+    """
+    decisions = []
     for m in rows:
-        if m["close"]<=now: continue
-        others=[o for o in rows if o["ticker"]!=m["ticker"] and o["close"]==m["close"]]
-        for side in ("UP","DOWN"):
-            q=m["y_ask"] if side=="UP" else m["n_ask"]
-            if q is None or not settings.minimum<=q<=settings.maximum: continue
-            p=m["mid"] if side=="UP" else 100-m["mid"]
-            agree=sum((o["mid"]>50 if side=="UP" else o["mid"]<50) for o in others)
-            breadth=agree/len(others) if others else .5
-            weight=.1+.15*min(1,max(0,(m["close"]-now)/900))
-            score=p*(1-weight)+100*breadth*weight
-            result.append(dict(m=m,side=side,quote=q,prob=p,score=score,edge=score-q,agree=agree,others=len(others)))
-    return sorted(result,key=lambda x:x["edge"],reverse=True)
-def size_order(budget, price_cents):
-    if not math.isfinite(budget) or not 0<price_cents<100: return 0
-    # Conservative allowance for standard taker fees; not an exact fee quote.
-    return max(0,math.floor((budget+1e-9)/(price_cents/100+.02)))
-def order_payload(m, side, qty, q, reduce=False):
-    if not TICKER_RE.fullmatch(m["ticker"]) or side not in ("UP","DOWN") or qty<1 or qty!=int(qty) or not 0<q<100:
-        raise ValueError("Orden inválida")
-    bid=(side=="UP") != reduce
-    return {"ticker":m["ticker"],"client_order_id":str(uuid.uuid4()),"side":"bid" if bid else "ask","count":f"{qty:.2f}","price":f"{(q if side=='UP' else 100-q)/100:.4f}","time_in_force":"immediate_or_cancel","self_trade_prevention_type":"taker_at_cross","cancel_order_on_pause":True,"reduce_only":reduce}
+        seq = list(history.get(m["ticker"], []))
+        if now - m["observed"] > 20 or m["close"] <= now:
+            continue
+        peers = [o for o in rows if o["ticker"] != m["ticker"] and
+                 abs(o["close"] - m["close"]) < 2 and now - o["observed"] <= 20]
+        short = change(seq, 15)
+        medium = change(seq, 45)
+        long = change(seq, 90)
+        previous = medium - short
+        acceleration = short - previous / 2
+        changes = [b[1] - a[1] for a,b in zip(seq, seq[1:])]
+        volatility = statistics.pstdev(changes) if len(changes) > 1 else 0
+        peer_direction = statistics.mean([clamp((o["mid"]-50)/25,-1,1) for o in peers]) if peers else 0
+        peer_momentum = statistics.mean([clamp(change(list(history.get(o["ticker"], [])),45)/15,-1,1) for o in peers]) if peers else 0
+        bid_size, ask_size = m["bid_size"], m["ask_size"]
+        pressure = (bid_size-ask_size)/(bid_size+ask_size) if bid_size is not None and ask_size is not None and bid_size+ask_size>0 else 0
+        spread = m["y_ask"] - m["y_bid"]
+        time_left = (m["close"]-now)/900
+        directional = (m["mid"]-50) * (0.75 + 0.35*(1-clamp(time_left,0,1)))
+        directional += 0.8*clamp(short,-12,12) + 0.45*clamp(medium,-20,20)
+        directional += 0.12*clamp(long,-30,30) + 0.35*clamp(acceleration,-12,12)
+        directional += 6*peer_direction + 5*peer_momentum + 3*pressure
+        side = "UP" if directional > 0 else "DOWN"
+        index = clamp(50+directional, 1,99)
+        quality = clamp(abs(directional) - spread*0.5 - volatility*0.45,0,50)
+        # No artificial default UP/DOWN when all evidence is neutral.
+        if abs(directional)<0.1:
+            continue
+        decisions.append({"m":m,"side":side,"quote":m["y_ask"] if side=="UP" else m["n_ask"],
+                          "index":index if side=="UP" else 100-index,"quality":quality,
+                          "short":short,"medium":medium,"long":long,"accel":acceleration,
+                          "spread":spread,"pressure":pressure,"peers":len(peers),
+                          "breadth":peer_direction,"peer_momentum":peer_momentum,
+                          "volatility":volatility,"samples":len(seq),"seconds":m["close"]-now})
+    return sorted(decisions,key=lambda x:(x["quality"],x["m"]["name"]),reverse=True)
+
+def fee(qty, price):
+    # Standard illustrative fee formula; actual Kalshi fees may differ by market.
+    p = price/100
+    return math.ceil(0.07*qty*p*(1-p)*100 - 1e-9)/100
+
+def size_order(amount, quote):
+    if not 0 < quote < 100 or amount <= 0:
+        return 0
+    qty = int(amount/(quote/100))
+    while qty > 0 and qty*quote/100+fee(qty,quote)>amount+1e-9:
+        qty -= 1
+    return qty
+
+class Store:
+    def __init__(self, sid, directory=None):
+        directory = Path(directory or os.getenv("ALPHA_DATA_DIR", "."))
+        directory.mkdir(parents=True, exist_ok=True)
+        self.path = directory / "alpha_history.sqlite3"
+        self.sid = sid
+        with sqlite3.connect(self.path) as db:
+            db.execute("CREATE TABLE IF NOT EXISTS sessions (sid TEXT PRIMARY KEY, payload TEXT)")
+    def load(self):
+        with sqlite3.connect(self.path) as db:
+            row = db.execute("SELECT payload FROM sessions WHERE sid=?", (self.sid,)).fetchone()
+        return json.loads(row[0]) if row else None
+    def save(self, payload):
+        with sqlite3.connect(self.path) as db:
+            db.execute("INSERT INTO sessions VALUES (?, ?) ON CONFLICT(sid) DO UPDATE SET payload=excluded.payload",
+                       (self.sid, json.dumps(payload, allow_nan=False)))
+
 class Engine:
-    def __init__(self):
-        self.lock=threading.RLock()
-        self.key=None; self.key_id=""; self.balance=None; self.connected=False
-        self.settings=Settings(); self.active=None; self.rows=[]; self.candidates=[]; self.last_market=0.; self.last_account=0.; self.last_cycle=0.; self.last_view=0.; self.next_market=0.
-        self.running=False; self.spent=0.; self.limit=0.; self.position=None; self.fills=[]; self.positions=[]; self.events=[]; self.rounds=set(); self.uncertain=False
-        self.status="Buscando contratos de Kalshi"; self.account_status="NO CONECTADO"; self.config_source=""; self.auto_tried=False; self.owner_session=None
-    def private(self,path,body=None,query=None):
-        if self.key is None: raise ApiError(401,"Cuenta no conectada")
-        return request(path,self.key_id,self.key,body,query)
-    def connect(self, id_, pem, source):
-        with self.lock:
-            if self.position: raise ValueError("Desconecta o revisa la posición que está en gestión")
-            self.running=False
-            key=serialization.load_pem_private_key(pem.strip().replace("\\n","\n").encode(),password=None)
-            if not isinstance(key,(rsa.RSAPrivateKey,ed25519.Ed25519PrivateKey)): raise ValueError("Clave incompatible")
-            d=request("/portfolio/balance",id_.strip(),key)
-            bal=number(d.get("balance"))
-            if bal is None: raise ApiError(0,"No se pudo verificar saldo")
-            self.key=key;self.key_id=id_.strip();self.balance=bal/100;self.connected=True;self.config_source=source;self.account_status="VERIFICADA";self.uncertain=False
-            self.last_account=0; self.refresh_account()
-    def refresh_account(self):
-        if not self.connected: return False
-        try:
-            d=self.private("/portfolio/balance");p=self.private("/portfolio/positions");f=self.private("/portfolio/fills",query={"limit":100})
-            b=number(d.get("balance"))
-            if b is None: raise ApiError(0,"Saldo inválido")
-            self.balance=b/100;self.positions=[x for x in p.get("market_positions",[]) if (number(x.get("position_fp",x.get("position"))) or 0)!=0]; self.fills=f.get("fills",[]);self.last_account=time.time();self.account_status="VERIFICADA"
-            return True
-        except ApiError as e:
-            self.running=False;self.account_status=str(e);self.status="Cuenta no actualizada · entradas pausadas"
-            if e.code in (401,403):self.connected=False
-            return False
-    def disconnect(self):
-        with self.lock:
-            self.running=False;self.connected=False;self.key=None;self.key_id="";self.balance=None;self.account_status="NO CONECTADO";self.config_source="";self.auto_tried=True
-            self.positions=[];self.fills=[];self.position=None;self.owner_session=None
-    def start(self, session):
-        with self.lock:
-            if not self.connected or self.uncertain: raise ValueError("Verifica la cuenta; si una orden quedó incierta, revisa Kalshi y vuelve a conectar")
-            if not self.settings.budget>=self.settings.stake>0:raise ValueError("Configura tu presupuesto máximo")
-            if time.time()-self.last_market>20:raise ValueError("Datos de mercado no vigentes")
-            if not self.refresh_account():raise ValueError("Cuenta no disponible")
-            if self.positions or self.position:raise ValueError("Hay posiciones abiertas; revísalas antes de iniciar")
-            self.active=dataclasses.replace(self.settings);self.limit=min(self.active.budget,self.balance);self.spent=0.; self.running=True;self.owner_session=session; self.last_view=time.time();self.status="Entradas reales activas"
-    def stop(self):
-        with self.lock:self.running=False;self.status="Entradas pausadas"
-    def execute(self,m,side,qty,q,reduce=False):
-        # Never replay an uncertain POST. Orders IOC; selling cannot increase a position.
-        body=order_payload(m,side,qty,q,reduce)
-        try:
-            d=self.private("/portfolio/events/orders",body=body)
-            count=number(d.get("fill_count"));remain=number(d.get("remaining_count"))
-            if count is None or remain is None or remain>0 or count<0 or count>qty:raise ApiError(0,"Resultado no concluyente")
-            self.events.insert(0,{"hora":dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),"moneda":m["name"],"lado":side,"acción":"Venta" if reduce else "Compra","contratos":count,"orden":str(d.get("order_id",""))})
-            return d,count
-        except Exception:
-            self.uncertain=True;self.running=False;self.status="Orden sin confirmar · revisa Kalshi antes de reanudar";return None,0
-    def manage(self):
-        now=time.time()
-        if self.uncertain or not self.connected or now-self.last_market>20:return
-        if self.position:
-            p=self.position;m=next((m for m in self.rows if m["ticker"]==p["ticker"]),None)
-            if m and p["tp"] and p["qty"]>=1:
-                q=m["y_bid"] if p["side"]=="UP" else m["n_bid"]
-                if q is not None and q>=p["tp"]:
-                    d,count=self.execute(m,p["side"],int(p["qty"]),q,True)
-                    if d and count>0:
-                        p["qty"]-=count
-                        if p["qty"]<.01:self.position=None
-                        self.refresh_account()
-            elif now>p["close"] and self.refresh_account() and not any(x.get("ticker")==p["ticker"] for x in self.positions):self.position=None
+    def __init__(self, store):
+        self.store = store
+        self.settings = Settings()
+        self.balance = self.settings.capital
+        self.running = False
+        self.rows = []
+        self.issues = []
+        self.history = defaultdict(lambda: deque(maxlen=100))
+        self.decisions = []
+        self.signals = {}
+        self.trades = {}
+        self.next_fetch = 0
+        self.last_fetch = 0
+        self.next_settle = 0
+        self.status = "Buscando contratos"
+        saved = store.load()
+        if saved:
+            self.settings = Settings(**saved["settings"])
+            self.balance = saved["balance"]
+            self.signals = saved["signals"]
+            self.trades = saved["trades"]
+    def save(self):
+        self.store.save(dict(settings=dataclasses.asdict(self.settings),balance=self.balance,
+                             signals=self.signals,trades=self.trades))
+    def configure(self, settings):
+        self.running = False
+        # Changing capital adjusts equity only by the explicit change in starting capital.
+        self.balance += settings.capital-self.settings.capital
+        self.settings = settings
+        self.save()
+    def ingest(self, rows, issues, now):
+        self.rows, self.issues = rows, issues
+        for r in rows:
+            seq = self.history[r["ticker"]]
+            if not seq or r["observed"] > seq[-1][0]:
+                seq.append((r["observed"],r["mid"]))
+        active = {r["ticker"] for r in rows}
+        for ticker in list(self.history):
+            if ticker not in active and self.history[ticker] and now-self.history[ticker][-1][0]>900:
+                del self.history[ticker]
+        self.decisions = analyze(rows,self.history,now)
+        self.last_fetch = now
+        self.status = "Datos parciales" if issues else ("Mercados actualizados" if rows else "Sin contratos vigentes")
+        if not rows:
             return
-        if not self.running or not self.active or self.positions or now-self.last_account>25 or not self.candidates:return
-        x=self.candidates[0];m=x["m"];key=int(m["close"]);cfg=self.active
-        if x["edge"]<=9 or x["others"]<2 or m["close"]-now<35 or key in self.rounds:return
-        # Don't duplicate a round after a restart if Kalshi has recent fills from these tickers.
-        active_tickers={r["ticker"] for r in self.rows if r["close"]==m["close"]}
-        if any((f.get("ticker") or f.get("market_ticker")) in active_tickers for f in self.fills):
-            self.rounds.add(key);return
-        amount=min(cfg.stake,self.limit-self.spent,self.balance)
-        qty=size_order(amount,x["quote"])
-        if qty<1:
-            if self.limit-self.spent<.03:self.stop()
+        # Lock the first eligible analytical signal for the whole 15-minute round.
+        # Current quotes continue changing, but the selected coin and side do not.
+        if not issues:
+            for d in self.decisions:
+                m = d["m"]
+                key = str(int(m["close"]))
+                if key in self.signals:
+                    continue
+                # Require actual recent samples before fixing a round direction.
+                seq = self.history[m["ticker"]]
+                if len(seq) < 3 or seq[-1][0]-seq[0][0] < 12:
+                    continue
+                self.signals[key] = {"ticker":m["ticker"],"name":m["name"],"side":d["side"],
+                                     "close":m["close"],"at":now,"quote":d["quote"],
+                                     "target":m["target"],"index":d["index"],"outcome":None}
+                self.save()
+        self.manage(now)
+    def manage(self, now):
+        for key, signal in list(self.signals.items()):
+            if signal["close"] <= now:
+                continue
+            m = next((r for r in self.rows if r["ticker"]==signal["ticker"]),None)
+            if m is None or now-m["observed"] > 20:
+                continue
+            side = signal["side"]
+            ask = m["y_ask"] if side=="UP" else m["n_ask"]
+            bid = m["y_bid"] if side=="UP" else m["n_bid"]
+            t = self.trades.get(key)
+            if t and t["exit"] is None:
+                tp = t["tp"]
+                if tp and bid>=tp and bid>0:
+                    proceeds = t["qty"]*bid/100-fee(t["qty"],bid)
+                    self.close_trade(t,proceeds,bid,"TP",now)
+                continue
+            if not self.running or self.issues or t is not None:
+                continue
+            s = self.settings
+            if not s.minimum <= ask <= s.maximum:
+                continue
+            quantity = size_order(min(s.stake,self.balance),ask)
+            if quantity < 1:
+                continue
+            cost = quantity*ask/100+fee(quantity,ask)
+            self.balance -= cost
+            self.trades[key] = {"ticker":m["ticker"],"name":m["name"],"side":side,
+                "entry":ask,"qty":quantity,"cost":cost,"tp":s.take_profit,"at":now,
+                "close":m["close"],"exit":None,"pnl":None,"reason":None}
+            self.save()
+    def close_trade(self, t, proceeds, price, reason, now):
+        if t["exit"] is not None:
             return
-        self.rounds.add(key); estimated=qty*(x["quote"]/100+.02);self.spent+=estimated
-        d,count=self.execute(m,x["side"],qty,x["quote"])
-        if d:
-            if count>0:
-                self.position={**m,"side":x["side"],"qty":count,"tp":cfg.take_profit}
-                avg=number(d.get("average_fill_price")); fee=number(d.get("average_fee_paid"))
-                if avg is not None and fee is not None:
-                    real=count*((avg if x["side"]=="UP" else 1-avg)+fee);self.spent+=real-estimated
-            else:self.spent-=estimated
-            self.refresh_account()
-    def tick(self,session):
-        with self.lock:
+        self.balance += proceeds
+        t.update(exit=price,pnl=round(proceeds-t["cost"],4),reason=reason,closed_at=now)
+        self.save()
+    def reconcile(self, now):
+        due = [(k,s) for k,s in self.signals.items() if s["close"]<=now and s["outcome"] is None]
+        for key,s in due[:4]:
+            try:
+                response = request("/markets/"+urllib.parse.quote(s["ticker"],safe=""))
+                market = response.get("market",{})
+                result = str(market.get("result","")).lower()
+                if result not in ("yes","no"):
+                    continue
+                correct = (result=="yes")== (s["side"]=="UP")
+                s["outcome"] = "WIN" if correct else "LOSS"
+                t = self.trades.get(key)
+                if t and t["exit"] is None:
+                    self.close_trade(t,t["qty"] if correct else 0,100 if correct else 0,"Liquidación",now)
+                self.save()
+            except ApiError:
+                continue
+    def tick(self, now, scanner=scan):
+        if now>=self.next_fetch:
+            rows,issues=scanner()
             now=time.time()
-            if self.running and (self.owner_session!=session or now-self.last_view>30):
-                self.stop()
-            self.last_view=now
-            if now<self.next_market:return
-            self.rows,issues=markets();self.last_cycle=time.time()
-            self.next_market=self.last_cycle+(25 if any(code==429 for _,code in issues) else 8)
-            if not self.rows or issues:
-                self.running=False;self.status="Datos incompletos o no disponibles · entradas pausadas"
-            else:
-                self.last_market=self.last_cycle;self.status="Entradas activas" if self.running else "Datos Kalshi · entradas pausadas"
-            self.candidates=analyze(self.rows,self.active if self.running and self.active else self.settings)
-            if self.connected and self.last_cycle-self.last_account>15:self.refresh_account()
-            # Never execute on partial/failed snapshot.
-            if self.rows and not issues:self.manage()
+            self.next_fetch=now+(40 if any(code==429 for _,code in issues) else 8)
+            self.ingest(rows,issues,now)
+        if now>=self.next_settle:
+            self.next_settle=now+45
+            self.reconcile(now)
+    def current(self,now):
+        active=[s for s in self.signals.values() if s["close"]>now]
+        return min(active,key=lambda s:s["close"]) if active else None
+    def stats(self):
+        done=[s for s in self.signals.values() if s["outcome"] in ("WIN","LOSS")]
+        wins=sum(s["outcome"]=="WIN" for s in done)
+        trades=[t for t in self.trades.values() if t["pnl"] is not None]
+        return wins,len(done)-wins,sum(t["pnl"] for t in trades)
 
 def run_app():
     import streamlit as st
     import streamlit.components.v1 as components
-    st.set_page_config(page_title="ALPHA · Kalshi",page_icon="◈",layout="wide",initial_sidebar_state="collapsed")
-    def secret(name,default=""):
-        try:return str(st.secrets.get(name,os.getenv(name,default)))
-        except Exception:return os.getenv(name,default)
+    st.set_page_config(page_title="ALPHA · Kalshi", page_icon="◈", layout="wide", initial_sidebar_state="collapsed")
     st.markdown("""<style>
     .stApp{background:radial-gradient(ellipse at 50% 0,#143c3a 0,transparent 38%),#071112;color:#f0f6f6}
     [data-testid="stHeader"]{background:transparent} .block-container{max-width:1040px;padding:1.2rem 1rem 3rem}
@@ -251,33 +341,18 @@ def run_app():
     [data-testid="stMetricValue"]{font-size:1.55rem} [data-testid="stRadio"] div[role="radiogroup"]{gap:6px;flex-wrap:wrap}
     </style>""",unsafe_allow_html=True)
     st.markdown('<div class="alphahead"><div class="mark">◈</div><div><h1>CENTRO DE OPERACIONES</h1><div class="muted">KALSHI · MULTIMERCADO</div></div></div>',unsafe_allow_html=True)
-    password=secret("APP_PASSWORD")
-    if not password:
-        st.error("Configura APP_PASSWORD en los Secrets de Streamlit antes de habilitar el acceso.")
-        st.stop()
-    if not st.session_state.get("authorized"):
-        with st.form("login"):
-            supplied=st.text_input("Contraseña del panel",type="password")
-            submitted=st.form_submit_button("Entrar",use_container_width=True)
-        if submitted and hmac.compare_digest(supplied,password):
-            st.session_state.authorized=True;st.rerun()
-        elif submitted:st.error("Contraseña incorrecta")
-        st.stop()
-    if "sid" not in st.session_state:st.session_state.sid=uuid.uuid4().hex
-    sid=st.session_state.sid
-    @st.cache_resource
-    def engine():return Engine()
-    bot=engine()
-    with bot.lock:
-        if not bot.auto_tried:
-            bot.auto_tried=True
-            kid=secret("KALSHI_API_KEY_ID") or secret("KALSHI_API_KEY")
-            pem=secret("KALSHI_PRIVATE_KEY")
-            if kid and pem:
-                try:bot.connect(kid,pem,"Secrets")
-                except Exception as e:bot.account_status="No fue posible conectar desde Secrets"
-        if bot.running and bot.owner_session!=sid:bot.stop()
-    page=st.radio("Navegación",("Inicio","Operaciones","Configuración","Señal","Registro","Conexión"),horizontal=True,label_visibility="collapsed")
+
+    sid = st.query_params.get("monitor","")
+    if not re.fullmatch(r"[a-f0-9]{32}",sid):
+        sid=uuid.uuid4().hex
+        st.query_params["monitor"]=sid
+    if "alpha_engine" not in st.session_state or st.session_state.alpha_engine.store.sid!=sid:
+        st.session_state.alpha_engine=Engine(Store(sid))
+    bot=st.session_state.alpha_engine
+    @st.cache_data(ttl=8,show_spinner=False)
+    def public_scan():
+        return scan()
+    page=st.radio("Navegación",("Inicio","Operaciones","Configuración","Señal","Registro"),horizontal=True,label_visibility="collapsed")
     def cell(label,value,cls=""):
         return f'<div class="cell"><span class="muted">{html.escape(label)}</span><b class="{cls}">{html.escape(str(value))}</b></div>'
     def brain(rows,chosen):
@@ -288,86 +363,84 @@ def run_app():
         let links=[];for(let i=0;i<nodes.length;i++){let nearest=nodes.map((n,j)=>[j,Math.hypot(n[0]-nodes[i][0],n[1]-nodes[i][1])]).filter(x=>x[0]!==i).sort((a,b)=>a[1]-b[1]).slice(0,3);for(let [j] of nearest)if(j>i)links.push([i,j])}
         function frame(t){let w=cv.clientWidth,h=225,dpr=Math.min(devicePixelRatio,2);cv.width=w*dpr;cv.height=h*dpr;ctx.scale(dpr,dpr);let cx=w/2,cy=h/2,s=Math.min(w*.76,h*1.1);let g=ctx.createRadialGradient(cx,cy,0,cx,cy,s);g.addColorStop(0,'#173e38');g.addColorStop(1,'#081617');ctx.fillStyle=g;ctx.fillRect(0,0,w,h);let c=nodes.map(n=>[cx+n[0]*s,cy+n[1]*s]);for(let [a,b] of links){ctx.strokeStyle='rgba(106,238,213,'+(.15+.12*Math.sin(t/500+a))+')';ctx.beginPath();ctx.moveTo(...c[a]);ctx.lineTo(...c[b]);ctx.stroke();if(a%3===0){let f=(t/2500+a*.137)%1;ctx.fillStyle='#9bfde1';ctx.beginPath();ctx.arc(c[a][0]+(c[b][0]-c[a][0])*f,c[a][1]+(c[b][1]-c[a][1])*f,1.5,0,6.3);ctx.fill()}}for(let [x,y] of c){ctx.fillStyle='#79dacc';ctx.beginPath();ctx.arc(x,y,1.35,0,6.3);ctx.fill()}rows.forEach((r,i)=>{let left=i<Math.ceil(rows.length/2),idx=left?i:i-Math.ceil(rows.length/2),x=left?30:w-30,y=26+idx*52;ctx.strokeStyle=r.active?'#50e8c5':'#345a54';ctx.beginPath();ctx.moveTo(x,y+6);ctx.lineTo(cx+(left?-1:1)*s*.25,cy);ctx.stroke();ctx.fillStyle=r.active?'#50e8c5':'#89a2a5';ctx.font='12px system-ui';ctx.textAlign='center';ctx.fillText(r.name,x,y)});requestAnimationFrame(frame)}requestAnimationFrame(frame)</script></body></html>""".replace("DATA",data)
         components.html(script,height=225,scrolling=False)
-    @st.fragment(run_every="8s")
-    def dashboard():
-        bot.tick(sid)
-        with bot.lock:
-            rows=list(bot.rows); chosen=bot.candidates[0] if bot.candidates else None
-            left=max(0,int(min((m["close"] for m in rows),default=0)-time.time()))
-            display=f"{left//60:02d}:{left%60:02d}" if rows else "--:--"
-            st.markdown(f'<div class="panel hero"><div><span class="muted">SALDO DISPONIBLE</span><div class="money">{dollars(bot.balance)}</div><span class="muted">Compras de sesión · {len([x for x in bot.events if x["acción"]=="Compra" and x["contratos"]>0])}</span></div><div class="ring"><div><span class="muted">RONDA 15 MIN</span><br><b>{display}</b><br><span class="muted">RESTANTE</span></div></div></div>',unsafe_allow_html=True)
-            st.caption(bot.status+" · "+bot.account_status)
-            col1,col2=st.columns(2)
-            if col1.button("Pausar entradas",use_container_width=True,disabled=not bot.running):bot.stop();st.rerun()
-            if col2.button("Actualizar cuenta",use_container_width=True,disabled=not bot.connected):bot.refresh_account();st.rerun()
-            if page=="Inicio":
-                if not bot.running:
-                    if st.checkbox("Autorizo órdenes reales dentro de mi presupuesto",key="confirm_real"):
-                        if st.button("INICIAR",type="primary",use_container_width=True,disabled=not bot.connected or bot.uncertain):
-                            try:bot.start(sid);st.rerun()
-                            except ValueError as e:st.error(str(e))
-                else:st.success("ENTRADAS REALES ACTIVAS")
-            if page in ("Inicio","Señal"):
-                st.subheader("CEREBRO MULTIMERCADO")
-                brain(rows,chosen)
-                ups=sum(m["mid"]>50 for m in rows); downs=sum(m["mid"]<50 for m in rows)
-                st.markdown('<div class="gridstats">'+cell("Mercados activos",len(rows))+cell("Dirección general",f"{ups}↑  {downs}↓")+cell("En rango",len(bot.candidates))+cell("Tiempo restante",display)+'</div>',unsafe_allow_html=True)
-                st.subheader("ESCÁNER DE MONEDAS")
-                lines=['<div class="coin coinhead"><span>Moneda</span><span>UP</span><span>DOWN</span><span>Prob. UP</span></div>']
-                for m in rows:
-                    name=m["name"];lines.append(f'<div class="coin"><b style="color:{COLORS[name]}">{ICONS[name]} {name}</b><b class="mint">{quote(m["y_ask"])}</b><b class="red">{quote(m["n_ask"])}</b><span>{m["mid"]:.0f}%</span></div>')
-                st.markdown('<div class="panel">'+''.join(lines)+'</div>',unsafe_allow_html=True)
-                st.subheader("OPORTUNIDAD EN ANÁLISIS")
-                if chosen:
-                    n=size_order(min(bot.settings.stake,bot.balance if bot.balance is not None else bot.settings.stake),chosen["quote"]);cost=n*(chosen["quote"]/100+.02)
-                    s=chosen["side"]; st.markdown('<div class="gridstats">'+cell("Moneda y lado",chosen["m"]["name"]+" "+s,"mint" if s=="UP" else "red")+cell("Entrada",quote(chosen["quote"]))+cell("Prob. aproximada del mercado",f'{chosen["prob"]:.0f}%')+cell("Puntuación del bot",f'{chosen["score"]:.0f}/100')+cell("Otras monedas a favor",f'{chosen["agree"]}/{chosen["others"]}')+cell("Target",dollars(chosen["m"]["target"]))+cell("Ganancia máxima estimada",dollars(n-cost),"mint")+cell("Riesgo estimado",dollars(cost),"red")+'</div>',unsafe_allow_html=True)
-                    st.caption("La puntuación es orientativa; no es una probabilidad de beneficio calibrada. Sin cotización exacta del subyacente.")
-                else:st.info("Ningún contrato vigente cumple el rango configurado.")
-            if page=="Operaciones":
-                st.subheader("Posiciones reales")
-                if bot.positions:st.dataframe([{ "Contrato":x.get("ticker"),"Cantidad":x.get("position_fp",x.get("position")),"Exposición":x.get("market_exposure_dollars")} for x in bot.positions],use_container_width=True,hide_index=True)
-                else:st.caption("Sin posiciones devueltas por Kalshi." if bot.connected else "Conecta tu cuenta.")
-                st.metric("Presupuesto utilizado en sesión",dollars(bot.spent))
-                if bot.events:st.dataframe(bot.events,use_container_width=True,hide_index=True)
-            if page=="Registro":
-                st.subheader("Historial real de Kalshi")
-                if bot.fills:st.dataframe([{"Contrato":f.get("ticker",f.get("market_ticker")),"Lado":f.get("side",f.get("book_side")),"Acción":f.get("action"),"Cantidad":f.get("count_fp",f.get("count")),"Fecha":f.get("created_time")} for f in bot.fills],hide_index=True,use_container_width=True)
-                else:st.caption("No se han recibido ejecuciones de Kalshi.")
+
     if page=="Configuración":
-        st.subheader("Configuración de operaciones")
         with st.form("settings"):
+            capital=st.number_input("Capital simulado ($)",min_value=1.0,value=float(bot.settings.capital))
             stake=st.number_input("Monto por ronda ($)",min_value=.01,value=float(bot.settings.stake),step=.5)
-            budget=st.number_input("Presupuesto máximo de sesión ($)",min_value=0.,value=float(bot.settings.budget),step=1.)
-            minimum=st.number_input("Precio mínimo de compra (¢)",min_value=1,max_value=99,value=bot.settings.minimum)
-            maximum=st.number_input("Precio máximo de compra (¢)",min_value=1,max_value=99,value=bot.settings.maximum)
-            tp=st.number_input("Take profit (¢), 0 = desactivado",min_value=0,max_value=99,value=bot.settings.take_profit)
-            save=st.form_submit_button("Guardar configuración",use_container_width=True)
-        if save:
-            if budget<stake or minimum>maximum or (tp and tp<=maximum):st.error("Revisa presupuesto, rango y take profit.")
+            minimum=st.number_input("Precio mínimo (¢)",min_value=1,max_value=99,value=bot.settings.minimum)
+            maximum=st.number_input("Precio máximo (¢)",min_value=1,max_value=99,value=bot.settings.maximum)
+            tp=st.number_input("Take profit (¢); 0 = apagado",min_value=0,max_value=99,value=bot.settings.take_profit)
+            if st.form_submit_button("Guardar",use_container_width=True):
+                if minimum>maximum or stake>capital or (tp and tp<=maximum):
+                    st.error("Revisa el rango, monto y take profit.")
+                elif bot.balance+capital-bot.settings.capital<0:
+                    st.error("El capital nuevo dejaría el saldo negativo.")
+                else:
+                    bot.configure(Settings(stake,minimum,maximum,tp,capital))
+                    st.success("Guardado. Puedes volver a iniciar.")
+    @st.fragment(run_every="4s")
+    def dashboard():
+        now=time.time()
+        bot.tick(now,public_scan)
+        now=time.time()
+        signal=bot.current(now)
+        chosen=next((d for d in bot.decisions if signal and d["m"]["ticker"]==signal["ticker"]),None)
+        left=max(0,int(signal["close"]-now)) if signal else 0
+        display=f"{left//60:02d}:{left%60:02d}" if signal else "--:--"
+        wins,losses,pnl=bot.stats()
+        st.markdown(f'<div class="panel hero"><div><span class="muted">SALDO SIMULADO</span><div class="money">{dollars(bot.balance)}</div><span class="muted">P/L cerrado · {dollars(pnl)}</span></div><div class="ring"><div><span class="muted">RONDA 15 MIN</span><br><b>{display}</b><br><span class="muted">RESTANTE</span></div></div></div>',unsafe_allow_html=True)
+        st.caption(bot.status+" · Actualización REST cada 8 s · sin órdenes reales")
+        if bot.issues:
+            st.warning("Datos incompletos: "+", ".join(f"{s} ({c or 'red'})" for s,c in bot.issues))
+        if page=="Inicio":
+            c1,c2=st.columns(2)
+            if c1.button("INICIAR",disabled=bot.running,use_container_width=True):
+                bot.running=True
+                bot.manage(now)
+                st.rerun()
+            if c2.button("PAUSAR",disabled=not bot.running,use_container_width=True):
+                bot.running=False
+                st.rerun()
+        st.markdown('<div class="gridstats">'+cell("WIN",wins,"mint")+cell("LOSS",losses,"red")+cell("Aciertos",f"{100*wins/(wins+losses):.1f}%" if wins+losses else "—")+cell("Operación simulada","Activa" if bot.running else "Pausada")+'</div>',unsafe_allow_html=True)
+        if page in ("Inicio","Señal"):
+            st.subheader("CEREBRO MULTIMERCADO")
+            brain(bot.rows,chosen)
+            if signal:
+                m=next((r for r in bot.rows if r["ticker"]==signal["ticker"]),None)
+                q=(m["y_ask"] if signal["side"]=="UP" else m["n_ask"]) if m else None
+                st.markdown('<div class="gridstats">'+cell("Señal fija",signal["name"]+" "+signal["side"],"mint" if signal["side"]=="UP" else "red")+cell("Compra actual",quote(q))+cell("Target",dollars(signal["target"]))+cell("Índice inicial",f'{signal["index"]:.1f}/100')+'</div>',unsafe_allow_html=True)
+                if chosen:
+                    st.markdown('<div class="gridstats">'+cell("Movimiento 15 s",f'{chosen["short"]:+.1f} ¢')+cell("Movimiento 45 s",f'{chosen["medium"]:+.1f} ¢')+cell("Aceleración",f'{chosen["accel"]:+.1f} ¢')+cell("Spread",quote(chosen["spread"]))+cell("Presión cotizada",f'{chosen["pressure"]:+.2f}')+cell("Muestras",chosen["samples"])+cell("Monedas comparadas",chosen["peers"])+cell("Volatilidad",f'{chosen["volatility"]:.2f} ¢')+'</div>',unsafe_allow_html=True)
+                    st.caption("Índice heurístico no validado; no es una probabilidad calibrada. Las variaciones son del contrato Kalshi, no del precio spot. La presión es neutral cuando Kalshi no devuelve tamaños.")
+                    seq=list(bot.history.get(signal["ticker"],[]))
+                    if len(seq)>1:
+                        st.line_chart({"Precio medio UP (¢)": [v for _,v in seq]})
             else:
-                with bot.lock:
-                    bot.stop();bot.settings=Settings(stake,budget,minimum,maximum,tp)
-                st.success("Guardado para esta instancia. Las entradas quedan pausadas.")
-    elif page=="Conexión":
-        st.subheader("Conexión Kalshi")
-        st.write("Cuenta: "+bot.account_status)
-        if bot.connected:st.success("Saldo verificado: "+dollars(bot.balance)+" · origen: "+bot.config_source)
-        with st.form("connect",clear_on_submit=True):
-            key=st.text_input("API Key ID",type="password")
-            pem=st.text_area("Clave privada PEM",height=135)
-            con=st.form_submit_button("CONECTAR",use_container_width=True)
-        if con:
-            if not key or not pem:st.error("Introduce ambas claves.")
+                st.info("Recopilando al menos tres cotizaciones reales de la ronda antes de fijar la dirección.")
+            st.subheader("ESCÁNER DE MONEDAS")
+            lines=['<div class="coin coinhead"><span>Moneda</span><span>UP</span><span>DOWN</span><span>Medio UP</span></div>']
+            for m in bot.rows:
+                name=m["name"]
+                lines.append(f'<div class="coin"><b style="color:{COLORS[name]}">{ICONS[name]} {name}</b><b class="mint">{quote(m["y_ask"])}</b><b class="red">{quote(m["n_ask"])}</b><span>{m["mid"]:.0f}%</span></div>')
+            st.markdown('<div class="panel">'+''.join(lines)+'</div>',unsafe_allow_html=True)
+        if page=="Operaciones":
+            st.subheader("Operaciones simuladas")
+            entries=sorted(bot.trades.values(),key=lambda x:x["at"],reverse=True)
+            if entries:
+                st.dataframe([{"Moneda":t["name"],"Lado":t["side"],"Entrada":t["entry"],"Contratos":t["qty"],"Salida":t["exit"],"P/L":t["pnl"],"Estado":t["reason"] or "Abierta"} for t in entries],hide_index=True,use_container_width=True)
             else:
-                try:bot.connect(key,pem,"Sesión del servidor");st.success("Cuenta verificada. Entradas pausadas.")
-                except ApiError as e:st.error(str(e))
-                except Exception:st.error("No se pudo importar la clave privada o verificar la conexión.")
-        if st.button("Reconectar desde Secrets",use_container_width=True):
-            try:bot.connect(secret("KALSHI_API_KEY_ID") or secret("KALSHI_API_KEY"),secret("KALSHI_PRIVATE_KEY"),"Secrets");st.rerun()
-            except Exception:st.error("Revisa las claves en Secrets.")
-        if st.button("Desconectar",disabled=not bot.connected or bool(bot.position),use_container_width=True):bot.disconnect();st.rerun()
-        st.caption("La memoria del servidor mantiene la cuenta al salir y regresar. Para sobrevivir reinicios, configura las claves en Secrets. No pegues claves en GitHub.")
+                st.info("Todavía no hay compras simuladas.")
+        if page=="Registro":
+            st.subheader("Primera señal de cada ronda")
+            records=sorted(bot.signals.values(),key=lambda x:x["at"],reverse=True)
+            if records:
+                st.dataframe([{"Ronda UTC":dt.datetime.fromtimestamp(s["close"],dt.timezone.utc).strftime("%m-%d %H:%M"),"Moneda":s["name"],"Lado":s["side"],"Entrada señal":s["quote"],"Resultado":s["outcome"] or "Pendiente"} for s in records],hide_index=True,use_container_width=True)
+            else:
+                st.info("Sin señales registradas.")
+            st.download_button("Exportar registro",json.dumps({"signals":bot.signals,"trades":bot.trades},indent=2),file_name="alpha_registro.json",mime="application/json")
+            st.caption("El historial persiste mientras exista la base SQLite y uses la misma dirección del monitor. No se guardan claves.")
     dashboard()
-    st.caption("Datos reales de Kalshi. Actualización REST cada 8 s cuando la página está activa. La estrategia no está validada; ninguna garantía de rentabilidad. La activación se pausa tras una desconexión prolongada de la página o reinicio. Streamlit Cloud puede suspender la aplicación.")
+
 if __name__=="__main__":
     run_app()
