@@ -231,139 +231,44 @@ class Engine:
             # Never execute on partial/failed snapshot.
             if self.rows and not issues:self.manage()
 
+
+UI='<!doctype html><html><meta name="viewport" content="width=device-width,initial-scale=1"><style>*{box-sizing:border-box}body{margin:0;background:radial-gradient(ellipse at 48% 0,#123431,#081314 60%);color:#e3f0ef;font:13px system-ui}main{max-width:980px;margin:auto;padding:12px}header,nav,.actions,.stats,.heading{display:flex;align-items:center;gap:7px}header{margin-bottom:12px}.logo{border:1px solid #53e4ce;border-radius:9px;padding:8px;color:#65efda;font-size:22px}small{color:#829e9e;letter-spacing:.07em}header b{letter-spacing:.08em}header span:last-child{margin-left:auto}nav{overflow:auto;white-space:nowrap;margin-bottom:10px}button{background:#102525;color:#b8cecc;border:1px solid #254442;border-radius:5px;padding:9px 11px;cursor:pointer;font:inherit}button.active,button.primary{background:#42dbc2;color:#092421}section{background:#102020b0;border:1px solid #203b39;border-radius:9px;padding:12px;margin:9px 0}.hero{display:flex;justify-content:space-between;align-items:center}.money{font-size:30px;font-weight:700;margin:9px 0}.ring{width:104px;height:104px;border-radius:50%;display:grid;place-items:center;background:conic-gradient(#49e3cc var(--progress),#254442 0)}.ring div{background:#102020;border-radius:50%;width:96px;height:96px;display:grid;align-content:center;text-align:center}.ring strong{font-size:23px}.heading{justify-content:space-between;font-weight:700;letter-spacing:.05em;margin-bottom:9px}.tag{color:#57dfc7;font-size:10px;border:1px solid #28504a;padding:4px;border-radius:4px}.stats{justify-content:space-between;border-top:1px solid #25403e;padding-top:10px}.stats b{display:block;font-size:18px}.actions{flex-wrap:wrap}.actions small{margin-left:auto}canvas{width:100%;height:235px;display:block;background:radial-gradient(ellipse,#153a35,#091819 72%);border-radius:5px}table{width:100%;border-collapse:collapse;text-align:left}td,th{padding:9px 4px;border-bottom:1px solid #25403e}th{color:#8ba6a5;font-weight:400}.up{color:#51e4c7}.down{color:#ff7588}input,textarea{display:block;width:100%;background:#091819;color:white;border:1px solid #345450;border-radius:5px;padding:10px;margin:5px 0 12px}label{color:#a7c1be}#notice{color:#f0c38c;margin:8px 0;overflow-wrap:anywhere}@media(max-width:500px){main{padding:9px}button{padding:8px;font-size:11px}canvas{height:190px}.ring{width:88px;height:88px}.ring div{width:80px;height:80px}.ring strong{font-size:19px}}</style><main><header><div class="logo">◈</div><div><b>CENTRO DE OPERACIONES</b><br><small>KALSHI · MULTIMERCADO</small></div><span class="tag" id="connection">SIN CONEXIÓN</span></header><nav id="nav"></nav><div id="notice"></div><section class="hero"><div><small>SALDO DISPONIBLE</small><div class="money" id="balance">—</div><small>Operaciones de sesión</small><div id="count" class="up">0</div></div><div class="ring" id="ring"><div><small>RONDA 15 MIN</small><strong id="clock">--:--</strong><small>RESTANTE</small></div></div></section><div class="actions"><button class="primary" id="start">Iniciar</button><button onclick="send(\'refresh\')">Actualizar cuenta</button><button onclick="send(\'disconnect\')">Desconectar</button><small id="stamp"></small></div><div id="home"><section><div class="heading">CEREBRO MULTIMERCADO <span class="tag" id="state">EN ESPERA</span></div><canvas id="brain"></canvas><div class="up" id="focus" style="padding:8px 0;font-size:11px"></div><div class="stats"><div><small>Mercados</small><b id="markets">0</b></div><div><small>En rango</small><b id="range">0</b></div><div><small>Dirección general</small><b id="direction">—</b></div></div></section><section><div class="heading">ESCÁNER DE MONEDAS</div><table><thead><tr><th>Moneda</th><th>UP</th><th>DOWN</th><th>Prob. UP</th></tr></thead><tbody id="rows"></tbody></table></section><section><div class="heading">OPORTUNIDAD EN ANÁLISIS</div><div id="opportunity"></div></section></div><section id="other" hidden></section><small>Datos REST de Kalshi · 8 s · estrategia no validada. Mantén abierta la página.</small></main><script>\nconst $=x=>document.getElementById(x);let snap={},page=\'Inicio\',seq=0;function send(action,extra={}){parent.postMessage({isStreamlitMessage:true,type:\'streamlit:setComponentValue\',value:{action,id:Date.now()+\':\'+(++seq),...extra},dataType:\'json\'},\'*\')}const names=[\'BTC\',\'ETH\',\'SOL\',\'XRP\',\'DOGE\',\'BNB\',\'ZEC\',\'HYPE\'];const pages=[\'Inicio\',\'Operaciones\',\'Configuración\',\'Señal\',\'Registro\',\'Conexión\'];function nav(p){page=p;$(\'home\').hidden=![\'Inicio\',\'Señal\'].includes(p);$(\'other\').hidden=!$(\'home\').hidden;document.querySelectorAll(\'nav button\').forEach(b=>b.classList.toggle(\'active\',b.textContent===p));renderPage()}pages.forEach(p=>{let b=document.createElement(\'button\');b.textContent=p;b.onclick=()=>nav(p);$(\'nav\').append(b)});function renderPage(){let o=$(\'other\');o.replaceChildren();if(pages.indexOf(page)<0)return;if(page===\'Configuración\'){let f=document.createElement(\'form\');for(let [k,label] of Object.entries({stake:\'Monto por ronda ($)\',budget:\'Presupuesto máximo ($)\',minimum:\'Compra mínima (¢)\',maximum:\'Compra máxima (¢)\',take_profit:\'Take profit (0 = apagado)\'})){let l=document.createElement(\'label\');l.textContent=label;let i=document.createElement(\'input\');i.type=\'number\';i.step=\'any\';i.name=k;i.value=snap.settings?.[k]??0;l.append(i);f.append(l)}let b=document.createElement(\'button\');b.textContent=\'Guardar\';f.append(b);f.onsubmit=e=>{e.preventDefault();send(\'settings\',{settings:Object.fromEntries(new FormData(f))})};o.append(f)}else if(page===\'Conexión\'){o.innerHTML=\'<form><label>API Key ID<input name="key" type="password" required></label><label>Clave privada PEM<textarea name="pem" required rows="6"></textarea></label><button>Conectar</button></form>\';o.firstChild.onsubmit=e=>{e.preventDefault();send(\'connect\',Object.fromEntries(new FormData(o.firstChild)));o.firstChild.reset()}}else if(page===\'Registro\'||page===\'Operaciones\'){let a=page===\'Registro\'?snap.fills:snap.positions;let pre=document.createElement(\'pre\');pre.style.whiteSpace=\'pre-wrap\';pre.style.overflowWrap=\'anywhere\';pre.textContent=a?.length?JSON.stringify(a,null,2):\'Sin registros\';o.append(pre)}}$(\'start\').onclick=()=>{if(snap.running)send(\'stop\');else if(confirm(\'¿Autorizar órdenes reales dentro del presupuesto configurado?\'))send(\'start\')};function update(s){snap=s;$(\'balance\').textContent=s.balance;$(\'count\').textContent=s.count;$(\'connection\').textContent=s.account;$(\'stamp\').textContent=s.stamp;$(\'state\').textContent=s.rows.length?\'ANALIZANDO\':\'SIN DATOS\';$(\'start\').textContent=s.running?\'Pausar\':\'Iniciar\';$(\'markets\').textContent=s.rows.length;$(\'range\').textContent=s.range;$(\'direction\').textContent=s.direction;$(\'focus\').textContent=s.focus;$(\'opportunity\').textContent=s.opportunity;$(\'notice\').textContent=s.notice||\'\';$(\'rows\').replaceChildren();for(let r of s.rows){let tr=document.createElement(\'tr\');r.forEach((v,i)=>{let td=document.createElement(\'td\');td.textContent=v;td.className=i===1?\'up\':i===2?\'down\':\'\';tr.append(td)});$(\'rows\').append(tr)}if([\'Registro\',\'Operaciones\'].includes(page))renderPage()};window.addEventListener(\'message\',e=>{if(e.data.type===\'streamlit:render\'){update(e.data.args.snapshot);if(!$(\'nav\').querySelector(\'.active\'))nav(\'Inicio\')}});setInterval(()=>{let t=Math.max(0,Math.floor((snap.close||0)-Date.now()/1000));$(\'clock\').textContent=snap.close?String(Math.floor(t/60)).padStart(2,\'0\')+\':\'+String(t%60).padStart(2,\'0\'):\'--:--\';$(\'ring\').style.setProperty(\'--progress\',t/900*360+\'deg\');parent.postMessage({isStreamlitMessage:true,type:\'streamlit:setFrameHeight\',height:document.body.scrollHeight},\'*\')},500);parent.postMessage({isStreamlitMessage:true,type:\'streamlit:componentReady\',apiVersion:1},\'*\');\nlet cv=$(\'brain\'),ctx=cv.getContext(\'2d\'),nodes=Array.from({length:110},(_,i)=>{let j=i%55,a=j*2.39996,r=Math.sqrt(j/55);return [(i<55?-1:1)*.22+Math.cos(a)*r*.23,Math.sin(a)*r*.42]});let links=[];nodes.forEach((a,i)=>nodes.map((b,j)=>[j,Math.hypot(a[0]-b[0],a[1]-b[1])]).filter(x=>x[0]!==i).sort((a,b)=>a[1]-b[1]).slice(0,3).forEach(([j])=>{if(j>i)links.push([i,j])}));function draw(t){let w=cv.clientWidth,h=cv.clientHeight;if(w&&h){let d=Math.min(devicePixelRatio,2);if(cv.width!==Math.round(w*d)||cv.height!==Math.round(h*d)){cv.width=Math.round(w*d);cv.height=Math.round(h*d)}ctx.setTransform(d,0,0,d,0,0);ctx.clearRect(0,0,w,h);let cx=w/2,cy=h/2,z=Math.min(w*.42,h*.94),p=nodes.map(n=>[cx+n[0]*z,cy+n[1]*z]);names.forEach((n,i)=>{let left=i<4,x=left?12:w-12,y=25+(i%4)*(h-50)/3,end=cx+(left?-1:1)*z*.35,active=snap.focus?.includes(n);ctx.strokeStyle=active?\'#54e5c9\':\'#254d48\';ctx.beginPath();ctx.moveTo(x,y+7);ctx.bezierCurveTo(cx+(left?-1:1)*w*.3,y+7,end,cy,end,cy);ctx.stroke();ctx.fillStyle=active?\'#64f5d7\':\'#819e9b\';ctx.font=\'10px system-ui\';ctx.textAlign=left?\'left\':\'right\';ctx.fillText(n,x,y)});links.forEach(([a,b],i)=>{ctx.strokeStyle=\'rgba(95,210,186,.24)\';ctx.beginPath();ctx.moveTo(...p[a]);ctx.lineTo(...p[b]);ctx.stroke();if(i%3===0){let f=(t/1800+i*.13)%1;ctx.fillStyle=\'#a1ffe5\';ctx.beginPath();ctx.arc(p[a][0]+(p[b][0]-p[a][0])*f,p[a][1]+(p[b][1]-p[a][1])*f,1.2,0,7);ctx.fill()}});p.forEach(([x,y])=>{ctx.fillStyle=\'#70d9c5\';ctx.beginPath();ctx.arc(x,y,1,0,7);ctx.fill()})}requestAnimationFrame(draw)}requestAnimationFrame(draw);</script></html>'
+
 def run_app():
     import streamlit as st
     import streamlit.components.v1 as components
-    st.set_page_config(page_title="ALPHA · Kalshi",page_icon="◈",layout="wide",initial_sidebar_state="collapsed")
-    def secret(name,default=""):
-        try:return str(st.secrets.get(name,os.getenv(name,default)))
-        except Exception:return os.getenv(name,default)
-    st.markdown("""<style>
-    .stApp{background:radial-gradient(ellipse at 50% 0,#143c3a 0,transparent 38%),#071112;color:#f0f6f6}
-    [data-testid="stHeader"]{background:transparent} .block-container{max-width:1040px;padding:1.2rem 1rem 3rem}
-    .alphahead{display:flex;align-items:center;gap:14px;margin:12px 0 18px}.mark{border:1px solid #50e8c5;background:#214943;border-radius:12px;width:44px;height:44px;display:grid;place-items:center;color:#8cffde;font-size:26px;box-shadow:0 0 24px #50e8c530}
-    .alphahead h1{font-size:21px;letter-spacing:.045em;margin:0;padding:0}.muted{color:#89a2a5;font-size:13px}.panel{border:1px solid #284044;border-radius:17px;background:linear-gradient(145deg,#112224,#0b1719);padding:16px;margin:8px 0}
-    .hero{display:flex;align-items:center;justify-content:space-between;gap:10px}.money{font-size:36px;font-weight:650;letter-spacing:-.045em;color:#f0f6f6}.ring{width:112px;height:112px;border-radius:50%;border:4px solid #50e8c5;display:grid;place-items:center;text-align:center;background:#0b1719;flex-shrink:0;box-shadow:0 0 20px #50e8c522}.ring b{font-size:27px}
-    .gridstats{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}.cell{padding:11px;border:1px solid #284044;border-radius:9px;background:#091719}.cell b{font-size:20px;display:block;overflow-wrap:anywhere}.mint{color:#50e8c5}.red{color:#ff798a}
-    .coin{display:grid;grid-template-columns:1fr .7fr .7fr .8fr;align-items:center;gap:6px;padding:11px 4px;border-bottom:1px solid #284044;font-variant-numeric:tabular-nums}.coin:last-child{border-bottom:0}.coinhead{font-size:12px;color:#89a2a5}
-    [data-testid="stButton"] button,[data-testid="stFormSubmitButton"] button{background:#153b34;border:1px solid #3e9e88;color:#e7fff7;border-radius:9px;min-height:44px}
-    [data-testid="stTextInput"] input,[data-testid="stTextArea"] textarea,[data-testid="stNumberInput"] input{background:#091719;color:#f0f6f6;border:1px solid #315252}
-    [data-testid="stMetricValue"]{font-size:1.55rem} [data-testid="stRadio"] div[role="radiogroup"]{gap:6px;flex-wrap:wrap}
-    
-    [data-testid="stHeader"]{display:none} .block-container{padding:12px 10px 28px!important}
-    [data-testid="stSegmentedControl"] [role="group"]{display:flex!important;flex-wrap:nowrap!important;overflow-x:auto;gap:5px;scrollbar-width:none;padding:3px 0 8px}
-    [data-testid="stSegmentedControl"] button{flex:0 0 auto!important;white-space:nowrap!important;background:#112224;border:1px solid #284044;border-radius:6px!important;color:#9db6b3;font-size:12px;padding:8px 10px}
-    [data-testid="stSegmentedControl"] button[aria-pressed="true"]{background:#17463c;color:#80ffdb;border-color:#50e8c5}
-    [data-testid="stSegmentedControl"] button p{white-space:nowrap!important;font-size:12px!important}
-    .alphahead{gap:9px;margin:8px 0 10px}.alphahead h1{font-size:16px;line-height:1.1}.mark{width:35px;height:35px;flex-shrink:0}.panel{padding:12px;border-radius:10px;margin:4px 0}.hero{min-height:112px}.ring{width:94px;height:94px}.ring b{font-size:24px}.ring .muted{font-size:9px}.money{font-size:30px}.muted{font-size:11px}
-    [data-testid="stVerticalBlock"]{gap:.55rem} [data-testid="stHorizontalBlock"]{flex-wrap:nowrap!important;gap:6px!important} [data-testid="stHorizontalBlock"] > div{min-width:0!important;flex:1!important}
-    [data-testid="stButton"] button p{font-size:12px!important;white-space:normal} [data-testid="stButton"] button{min-height:36px;padding:5px 8px} [data-testid="stButton"] button[kind="primary"]{background:#50e8c5;color:#071112}
-    h3{font-size:15px!important;letter-spacing:.035em} .cell{padding:8px}.cell b{font-size:16px}.coin{font-size:12px;padding:9px 2px}
-    </style>""",unsafe_allow_html=True)
-    st.markdown('<div class="alphahead"><div class="mark">◈</div><div><h1>CENTRO DE OPERACIONES</h1><div class="muted">KALSHI · MULTIMERCADO</div></div></div>',unsafe_allow_html=True)
-    if "sid" not in st.session_state:st.session_state.sid=uuid.uuid4().hex
-    sid=st.session_state.sid
-    if "alpha_engine" not in st.session_state:
-        st.session_state.alpha_engine=Engine()
-    bot=st.session_state.alpha_engine
-    with bot.lock:
-        if not bot.auto_tried:
-            bot.auto_tried=True
-            kid=secret("KALSHI_API_KEY_ID") or secret("KALSHI_API_KEY")
-            pem=secret("KALSHI_PRIVATE_KEY")
-            if kid and pem and secret("APP_PASSWORD") and st.session_state.get("authorized"):
-                try:bot.connect(kid,pem,"Secrets")
-                except Exception as e:bot.account_status="No fue posible conectar desde Secrets"
-        if bot.running and bot.owner_session!=sid:bot.stop()
-    page=st.segmented_control("Navegación",("Inicio","Operaciones","Configuración","Señal","Registro","Conexión"),default="Inicio",selection_mode="single",label_visibility="collapsed") or "Inicio"
-    def cell(label,value,cls=""):
-        return f'<div class="cell"><span class="muted">{html.escape(label)}</span><b class="{cls}">{html.escape(str(value))}</b></div>'
-    def brain(rows,chosen):
-        # Original emerald neural-network visual, based only on the current real scanner.
-        data=json.dumps([{"name":name,"active":bool(chosen and chosen["m"]["name"]==name)} for name in SYMBOLS]).replace("<","\\u003c")
-        script="""<!doctype html><html><body style="margin:0;background:#081617"><canvas id="c" style="width:100%;height:225px;display:block"></canvas><script>
-        const rows=DATA,cv=document.getElementById('c'),ctx=cv.getContext('2d'),nodes=[];for(let j=0;j<108;j++){let a=j*2.39996,r=Math.sqrt((j%54)/54),side=j<54?-1:1;nodes.push([side*.20+Math.cos(a)*r*.24,Math.sin(a)*r*.37,j])}
-        let links=[];for(let i=0;i<nodes.length;i++){let nearest=nodes.map((n,j)=>[j,Math.hypot(n[0]-nodes[i][0],n[1]-nodes[i][1])]).filter(x=>x[0]!==i).sort((a,b)=>a[1]-b[1]).slice(0,3);for(let [j] of nearest)if(j>i)links.push([i,j])}
-        function frame(t){let w=cv.clientWidth,h=225,dpr=Math.min(devicePixelRatio,2);if(cv.width!==Math.round(w*dpr)||cv.height!==Math.round(h*dpr)){cv.width=Math.round(w*dpr);cv.height=Math.round(h*dpr)}ctx.setTransform(dpr,0,0,dpr,0,0);let cx=w/2,cy=h/2,s=Math.min(w*.76,h*1.1);let g=ctx.createRadialGradient(cx,cy,0,cx,cy,s);g.addColorStop(0,'#173e38');g.addColorStop(1,'#081617');ctx.fillStyle=g;ctx.fillRect(0,0,w,h);let c=nodes.map(n=>[cx+n[0]*s,cy+n[1]*s]);for(let [a,b] of links){ctx.strokeStyle='rgba(106,238,213,'+(.15+.12*Math.sin(t/500+a))+')';ctx.beginPath();ctx.moveTo(...c[a]);ctx.lineTo(...c[b]);ctx.stroke();if(a%3===0){let f=(t/2500+a*.137)%1;ctx.fillStyle='#9bfde1';ctx.beginPath();ctx.arc(c[a][0]+(c[b][0]-c[a][0])*f,c[a][1]+(c[b][1]-c[a][1])*f,1.5,0,6.3);ctx.fill()}}for(let [x,y] of c){ctx.fillStyle='#79dacc';ctx.beginPath();ctx.arc(x,y,1.35,0,6.3);ctx.fill()}rows.forEach((r,i)=>{let left=i<Math.ceil(rows.length/2),idx=left?i:i-Math.ceil(rows.length/2),x=left?30:w-30,y=26+idx*52;ctx.strokeStyle=r.active?'#50e8c5':'#345a54';ctx.beginPath();ctx.moveTo(x,y+6);ctx.lineTo(cx+(left?-1:1)*s*.25,cy);ctx.stroke();ctx.fillStyle=r.active?'#50e8c5':'#89a2a5';ctx.font='12px system-ui';ctx.textAlign='center';ctx.fillText(r.name,x,y)});requestAnimationFrame(frame)}requestAnimationFrame(frame)</script></body></html>""".replace("DATA",data)
-        components.html(script,height=225,scrolling=False)
-    @st.fragment(run_every="8s")
-    def dashboard():
+    import tempfile
+    from pathlib import Path
+    st.set_page_config(page_title="Centro de operaciones",layout="wide",initial_sidebar_state="collapsed")
+    st.markdown("<style>.stApp{background:#081314}.block-container{padding:0!important;max-width:100%!important}header,footer{display:none!important}</style>",unsafe_allow_html=True)
+    if "engine_custom" not in st.session_state:
+        st.session_state.engine_custom=Engine();st.session_state.sid_custom=str(uuid.uuid4())
+    bot=st.session_state.engine_custom;sid=st.session_state.sid_custom
+    directory=Path(tempfile.gettempdir())/"kalshi_custom_v3";directory.mkdir(exist_ok=True);(directory/"index.html").write_text(UI,encoding="utf-8")
+    component=components.declare_component("kalshi_custom_v3",path=str(directory))
+    @st.fragment(run_every="2s")
+    def panel():
         bot.tick(sid)
-        with bot.lock:
-            rows=list(bot.rows); chosen=bot.candidates[0] if bot.candidates else None
-            left=max(0,int(min((m["close"] for m in rows),default=0)-time.time()))
-            display=f"{left//60:02d}:{left%60:02d}" if rows else "--:--"
-            st.markdown(f'<div class="panel hero"><div><span class="muted">SALDO DISPONIBLE</span><div class="money">{dollars(bot.balance)}</div><span class="muted">Compras de sesión · {len([x for x in bot.events if x["acción"]=="Compra" and x["contratos"]>0])}</span></div><div class="ring"><div><span class="muted">RONDA 15 MIN</span><br><b>{display}</b><br><span class="muted">RESTANTE</span></div></div></div>',unsafe_allow_html=True)
-            st.caption("Kalshi · "+dt.datetime.now().strftime("%H:%M:%S")+" · "+bot.account_status)
-            col1,col2=st.columns(2)
-            if col1.button("Pausar entradas",use_container_width=True,disabled=not bot.running):bot.stop();st.rerun()
-            if col2.button("Actualizar cuenta",use_container_width=True,disabled=not bot.connected):bot.refresh_account();st.rerun()
-            if page=="Inicio":
-                if not bot.running:
-                    if st.checkbox("Autorizo órdenes reales dentro de mi presupuesto",key="confirm_real"):
-                        if st.button("INICIAR",type="primary",use_container_width=True,disabled=not bot.connected or bot.uncertain):
-                            try:bot.start(sid);st.rerun()
-                            except ValueError as e:st.error(str(e))
-                else:st.success("ENTRADAS REALES ACTIVAS")
-            if page in ("Inicio","Señal"):
-                st.markdown('<div class="panel" style="display:flex;justify-content:space-between;align-items:center"><b style="font-size:13px">CEREBRO MULTIMERCADO</b><span class="muted mint">'+("ANALIZANDO" if rows else "SIN DATOS")+'</span></div>',unsafe_allow_html=True)
-                brain(rows,chosen)
-                st.caption(("ANALIZANDO "+chosen["m"]["name"]+" "+chosen["side"]) if chosen else "Sin oportunidad en el rango configurado")
-                ups=sum(m["mid"]>50 for m in rows); downs=sum(m["mid"]<50 for m in rows)
-                st.markdown('<div class="gridstats">'+cell("Mercados activos",len(rows))+cell("Dirección general",f"{ups}↑  {downs}↓")+cell("En rango",len(bot.candidates))+cell("Tiempo restante",display)+'</div>',unsafe_allow_html=True)
-                st.subheader("ESCÁNER DE MONEDAS")
-                lines=['<div class="coin coinhead"><span>Moneda</span><span>UP</span><span>DOWN</span><span>Prob. UP</span></div>']
-                for m in rows:
-                    name=m["name"];lines.append(f'<div class="coin"><b style="color:{COLORS[name]}">{ICONS[name]} {name}</b><b class="mint">{quote(m["y_ask"])}</b><b class="red">{quote(m["n_ask"])}</b><span>{m["mid"]:.0f}%</span></div>')
-                st.markdown('<div class="panel">'+''.join(lines)+'</div>',unsafe_allow_html=True)
-                st.subheader("OPORTUNIDAD EN ANÁLISIS")
-                if chosen:
-                    n=size_order(min(bot.settings.stake,bot.balance if bot.balance is not None else bot.settings.stake),chosen["quote"]);cost=n*(chosen["quote"]/100+.02)
-                    s=chosen["side"]; st.markdown('<div class="gridstats">'+cell("Moneda y lado",chosen["m"]["name"]+" "+s,"mint" if s=="UP" else "red")+cell("Entrada",quote(chosen["quote"]))+cell("Prob. aproximada del mercado",f'{chosen["prob"]:.0f}%')+cell("Puntuación del bot",f'{chosen["score"]:.0f}/100')+cell("Otras monedas a favor",f'{chosen["agree"]}/{chosen["others"]}')+cell("Target",dollars(chosen["m"]["target"]))+cell("Ganancia máxima estimada",dollars(n-cost),"mint")+cell("Riesgo estimado",dollars(cost),"red")+'</div>',unsafe_allow_html=True)
-                    st.caption("La puntuación es orientativa; no es una probabilidad de beneficio calibrada. Sin cotización exacta del subyacente.")
-                else:st.info("Ningún contrato vigente cumple el rango configurado.")
-            if page=="Operaciones":
-                st.subheader("Posiciones reales")
-                if bot.positions:st.dataframe([{ "Contrato":x.get("ticker"),"Cantidad":x.get("position_fp",x.get("position")),"Exposición":x.get("market_exposure_dollars")} for x in bot.positions],use_container_width=True,hide_index=True)
-                else:st.caption("Sin posiciones devueltas por Kalshi." if bot.connected else "Conecta tu cuenta.")
-                st.metric("Presupuesto utilizado en sesión",dollars(bot.spent))
-                if bot.events:st.dataframe(bot.events,use_container_width=True,hide_index=True)
-            if page=="Registro":
-                st.subheader("Historial real de Kalshi")
-                if bot.fills:st.dataframe([{"Contrato":f.get("ticker",f.get("market_ticker")),"Lado":f.get("side",f.get("book_side")),"Acción":f.get("action"),"Cantidad":f.get("count_fp",f.get("count")),"Fecha":f.get("created_time")} for f in bot.fills],hide_index=True,use_container_width=True)
-                else:st.caption("No se han recibido ejecuciones de Kalshi.")
-    if page=="Configuración":
-        st.subheader("Configuración de operaciones")
-        with st.form("settings"):
-            stake=st.number_input("Monto por ronda ($)",min_value=.01,value=float(bot.settings.stake),step=.5)
-            budget=st.number_input("Presupuesto máximo de sesión ($)",min_value=0.,value=float(bot.settings.budget),step=1.)
-            minimum=st.number_input("Precio mínimo de compra (¢)",min_value=1,max_value=99,value=bot.settings.minimum)
-            maximum=st.number_input("Precio máximo de compra (¢)",min_value=1,max_value=99,value=bot.settings.maximum)
-            tp=st.number_input("Take profit (¢), 0 = desactivado",min_value=0,max_value=99,value=bot.settings.take_profit)
-            save=st.form_submit_button("Guardar configuración",use_container_width=True)
-        if save:
-            if budget<stake or minimum>maximum or (tp and tp<=maximum):st.error("Revisa presupuesto, rango y take profit.")
-            else:
-                with bot.lock:
-                    bot.stop();bot.settings=Settings(stake,budget,minimum,maximum,tp)
-                st.success("Guardado para esta instancia. Las entradas quedan pausadas.")
-    elif page=="Conexión":
-        st.subheader("Conexión Kalshi")
-        st.write("Cuenta: "+bot.account_status)
-        if bot.connected:st.success("Saldo verificado: "+dollars(bot.balance)+" · origen: "+bot.config_source)
-        with st.form("connect",clear_on_submit=True):
-            key=st.text_input("API Key ID",type="password")
-            pem=st.text_area("Clave privada PEM",height=135)
-            con=st.form_submit_button("CONECTAR",use_container_width=True)
-        if con:
-            if not key or not pem:st.error("Introduce ambas claves.")
-            else:
-                try:bot.connect(key,pem,"Sesión del servidor");st.success("Cuenta verificada. Entradas pausadas.")
-                except ApiError as e:st.error(str(e))
-                except Exception:st.error("No se pudo importar la clave privada o verificar la conexión.")
-        if st.button("Desconectar",disabled=not bot.connected or bool(bot.position),use_container_width=True):bot.disconnect();st.rerun()
-        st.caption("La conexión pertenece a esta sesión. No pegues claves en GitHub.")
-    dashboard()
-    st.caption("Datos reales de Kalshi. Actualización REST cada 8 s cuando la página está activa. La estrategia no está validada; ninguna garantía de rentabilidad. La activación se pausa tras una desconexión prolongada de la página o reinicio. Streamlit Cloud puede suspender la aplicación.")
-if __name__=="__main__":
-    run_app()
+        rows=bot.rows;c=bot.candidates[0] if bot.candidates else None
+        snapshot=dict(balance=dollars(bot.balance),count=len(bot.events),account=bot.account_status,stamp="Kalshi · "+dt.datetime.now().strftime("%H:%M:%S"),running=bot.running,close=min((r["close"] for r in rows),default=0),range=len(bot.candidates),direction=f"{sum(r['mid']>50 for r in rows)}↑ {sum(r['mid']<50 for r in rows)}↓",focus=("ANALIZANDO "+c["m"]["name"]+" "+c["side"]) if c else "SIN OPORTUNIDAD EN RANGO",opportunity=(c["m"]["name"]+" "+c["side"]+" · "+quote(c["quote"])) if c else "Ningún contrato cumple el rango configurado",rows=[[r["name"],quote(r["y_ask"]),quote(r["n_ask"]),f"{r['mid']:.0f}%"] for r in rows],settings=dataclasses.asdict(bot.settings),positions=bot.positions,fills=bot.fills,notice=st.session_state.get("notice_custom", ""))
+        event=component(snapshot=snapshot,key="custom_panel",default=None)
+        if not isinstance(event,dict) or event.get("id")==st.session_state.get("last_custom"):return
+        st.session_state.last_custom=event.get("id")
+        try:
+            action=event.get("action")
+            if action=="start":bot.start(sid)
+            elif action=="stop":bot.stop()
+            elif action=="refresh":bot.refresh_account()
+            elif action=="disconnect":
+                if bot.position:raise ValueError("Hay una posición en gestión")
+                bot.disconnect()
+            elif action=="connect":bot.connect(event["key"],event["pem"],"Sesión privada")
+            elif action=="settings":
+                v=event["settings"];a=Settings(float(v["stake"]),float(v["budget"]),int(v["minimum"]),int(v["maximum"]),int(v["take_profit"]))
+                if not (math.isfinite(a.stake) and math.isfinite(a.budget) and a.budget>=a.stake>0 and 1<=a.minimum<=a.maximum<=99 and (a.take_profit==0 or a.maximum<a.take_profit<=99)):raise ValueError("Revisa presupuesto y límites")
+                bot.stop();bot.settings=a
+            st.session_state.notice_custom=bot.status
+        except Exception as e:st.session_state.notice_custom=str(e) if action!="connect" else "No se pudo verificar la conexión"
+        st.rerun(scope="fragment")
+    panel()
+if __name__=="__main__":run_app()
