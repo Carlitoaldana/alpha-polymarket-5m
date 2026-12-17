@@ -476,7 +476,7 @@ def _entry_route_checks(sig, seconds_left):
                     name += " + UT"
             checks = checks+[("Fuera de la zona de ruido",noise_ok),
                             ("Distancia al target y tiempo respaldan la dirección",target_ok)]
-            sides[side].append({"name":name,"checks":checks,"ut_replaced":ut_replaced,"met":sum(bool(ok) for _,ok in checks),
+            sides[side].append({"name":name,"checks":checks,"unmet":{label:[ind for _,ind,good in technical_indicators.get(label,()) if not good] for label,ok in checks if not ok},"ut_replaced":ut_replaced,"met":sum(bool(ok) for _,ok in checks),
                                 "total":len(checks),"complete":all(bool(ok) for _,ok in checks)})
     return {"valid":True,"sides":sides,"noise_ok":noise_ok}
 
@@ -601,7 +601,7 @@ def _signal_engine_without_trace(df, target, seconds_left, live_price=None, whal
         evidence = (1-weight)*evidence + weight*float(np.clip(target_atr, -2, 2))*3
     up_probability=float(np.clip(50+evidence*7,5,95)); down_probability=100-up_probability
     momentum="ALCISTA" if d3=="UP" else "BAJISTA" if d3=="DOWN" else "NEUTRAL"
-    return {"price":price,"candle_price":candle_price,"rsi":rsi1,"rsi3":rsi3,"rsi5":rsi5,"mom3":mom3,"mom5":mom5,"mom15":mom15,"vol_ratio":rvol,"ema":"BULL" if l1["ema9"]>l1["ema21"] else "BEAR","technical_score":evidence,"target_score":target_atr,"final_score":evidence,"distance":distance,"distance_pct":distance_pct,"momentum":momentum,"up_probability":round(up_probability),"down_probability":round(down_probability),"candidate":candidate,"quality":quality,"trend3":d3,"trend5":d5,"adx":adx5,"adx3":adx3,"plus_di":float(l5["plus_di"]),"minus_di":float(l5["minus_di"]),"macd3":float(l3["macd_hist"]),"macd5":float(l5["macd_hist"]),"atr":atr,"vwap":vwap,"vwap_atr":vwap_atr,"target_atr":target_atr,"impulse_internal":impulse,"entry_route_internal":quality,"flow_support_internal":flow_support,"flow_context_internal":flow_context,"ut_direction":ut_direction,"ut_replaced":selected.get("ut_replaced") if selected else None,"macd1":float(l1["macd_hist"]),"price_ema9_atr":(price-float(l1["ema9"]))/atr}
+    return {"_voice_routes":route_view,"price":price,"candle_price":candle_price,"rsi":rsi1,"rsi3":rsi3,"rsi5":rsi5,"mom3":mom3,"mom5":mom5,"mom15":mom15,"vol_ratio":rvol,"ema":"BULL" if l1["ema9"]>l1["ema21"] else "BEAR","technical_score":evidence,"target_score":target_atr,"final_score":evidence,"distance":distance,"distance_pct":distance_pct,"momentum":momentum,"up_probability":round(up_probability),"down_probability":round(down_probability),"candidate":candidate,"quality":quality,"trend3":d3,"trend5":d5,"adx":adx5,"adx3":adx3,"plus_di":float(l5["plus_di"]),"minus_di":float(l5["minus_di"]),"macd3":float(l3["macd_hist"]),"macd5":float(l5["macd_hist"]),"atr":atr,"vwap":vwap,"vwap_atr":vwap_atr,"target_atr":target_atr,"impulse_internal":impulse,"entry_route_internal":quality,"flow_support_internal":flow_support,"flow_context_internal":flow_context,"ut_direction":ut_direction,"ut_replaced":selected.get("ut_replaced") if selected else None,"macd1":float(l1["macd_hist"]),"price_ema9_atr":(price-float(l1["ema9"]))/atr}
 
 def _retention_assessment(state, signal):
     """Use the same evidence families as entry/reversal decisions."""
@@ -1460,7 +1460,18 @@ class Bot:
                 # purchase. Trade counts, open positions and their exits stay intact.
                 state = engine.new_round_state(market['ticker'], remaining)
                 state['engine_revision'] = SIGNAL_ENGINE_REVISION
+            previous_side=state.get('active_direction')
             engine._confirmation_without_trace(state,sig.get('candidate'),market,remaining,utcnow(),sig)
+            decision={}
+            if previous_side!=state.get('active_direction'):
+                state.pop('jc_reason',None)
+            try:
+                decision=_jc_decision(sig,state,remaining)
+                if previous_side!=state.get('active_direction') and decision.get('reason'):
+                    state['jc_reason']=decision['why']=decision['reason']
+            except Exception:
+                decision={'brief':'Sin desglose técnico disponible.'}
+
             self.db.execute('INSERT OR REPLACE INTO rounds VALUES (?,?)',(market['ticker'],dumps(state)))
             self._signal_stats_init()
             if state.get('first_direction') in ('UP','DOWN'):
@@ -1502,7 +1513,7 @@ class Bot:
                            'rsi':sig['rsi'],'ema':sig['ema'],'metrics':clean_json(sig),'updated':stamp(),
                            'book':book,'target':engine.get_target_from_market(market),
                            'price_chart':round_price_chart(market,sig,self.snapshot.get('price_chart')),
-                           'retention':state.get('retention_warning')}
+                           'retention':state.get('retention_warning'),'voice_decision':decision}
 
     def loop(self):
         while not self.stop_event.is_set():
@@ -2865,8 +2876,8 @@ window.addEventListener('DOMContentLoaded',function(){var a=document.querySelect
 <label>Tono<input type="range" min="0.6" max="1.3" step="0.05" id="jcPitch"></label>
 <label>Velocidad<input type="range" min="0.7" max="1.4" step="0.05" id="jcRate"></label>
 <button type="button" id="jcTest">Escuchar prueba</button>
-<button type="button" id="jcRead">Escuchar análisis</button>
-<label>Informes automáticos<select id="jcPeriod"><option value="30">Cada 30 segundos</option><option value="60">Cada minuto</option><option value="120">Cada dos minutos</option><option value="0">Solo avisos</option></select></label></details>
+<button type="button" id="jcRead">Escuchar análisis completo</button>
+<label>Informes automáticos<select id="jcPeriod"><option value="30">Cada 30 segundos</option><option value="60">Cada minuto</option><option value="120">Cada dos minutos</option><option value="0">Avisos y cambios de análisis</option></select></label></details>
 <form id="settings">
 <div class="settings-grid">
 <article class="panel">
@@ -3407,7 +3418,11 @@ const jcVoice=(()=>{
  pitch.value=opts.pitch||'0.9';rate.value=opts.rate||'1';
  const period=$('#jcPeriod');
  period.value=String(opts.period??60);
- let nextAt=0,part=0,alertAt=0;
+ let nextAt=0,part=0,alertAt=0,lastReason='',reasonAt=0;
+ const explanation=()=>last?.fresh&&Date.now()-last.time<15000?last.decision:null;
+ function describe(d,includeWhy=true){
+   return [includeWhy?d?.why:'',d?.warning,d?.brief,d?.entry].filter(Boolean).join(' ');
+ }
  const report=()=>last?.fresh&&Date.now()-last.time<15000?last.summary:null;
  const save=()=>{try{localStorage.setItem(key,JSON.stringify({period:Number(period.value),voice:opts.voice||'',on,pitch:pitch.value,rate:rate.value}))}catch{}};
  function icon(){
@@ -3469,12 +3484,14 @@ const jcVoice=(()=>{
  btn.addEventListener('click',()=>{
    if(on||utter){disable();return}
    on=true;icon();save();part=1;nextAt=Date.now()+Number(period.value)*1000;
-   speak('Voz activada. '+briefing()+' '+(report()?.parts?.[0]||''),true);
+   reasonAt=Date.now();lastReason=[last?.ticker,explanation()?.key,explanation()?.warning,explanation()?.entry].join('|');
+   speak('Voz activada. '+briefing()+' '+(describe(explanation())||report()?.parts?.[0]||''),true);
  });
  period.onchange=()=>{save();part=0;nextAt=Date.now()+Number(period.value)*1000};
  $('#jcRead').onclick=()=>{
    const r=report();if(!r)return toast('Esperando datos vigentes de Bitcoin');
-   stop();r.parts.forEach(text=>speak(text,true,false));
+   const d=explanation();
+   stop();[describe(d),...(d?.details||[]),...r.parts].filter(Boolean).forEach(text=>speak(text,true,false));
  };
  list.onchange=()=>{opts.voice=list.value;save();icon()};
  pitch.onchange=rate.onchange=save;
@@ -3484,13 +3501,13 @@ const jcVoice=(()=>{
  const cash=n=>{const c=Math.round(Math.abs(n)*100);const d=Math.floor(c/100),f=c%100;return [d===1?'un dólar':d?d+' dólares':'',f===1?'un centavo':f?f+' centavos':''].filter(Boolean).join(' con ')};
  function observe(s,fresh,signal){
    const prev=last,ticker=s.market?.ticker,now=Date.now();
-   const snap={time:Date.parse(s.updated)||now,summary:s.voice_summary,running:!!s.running,fresh:!!fresh,signal,ticker,
+   const snap={time:Date.parse(s.updated)||now,summary:s.voice_summary,decision:{...s.voice_decision,entry:signal&&typeof s.message==='string'&&/^(Máximo|La compra supera|Entradas pausadas|Meta de ganancia|No hay contratos|Saldo disponible|Libro atrasado|Esperando liquidez|Gestión de posición|Fuera de ventana|Precio|Presupuesto|Esperando precio)/i.test(s.message)?s.message:''},running:!!s.running,fresh:!!fresh,signal,ticker,
     announced:prev&&prev.ticker===ticker?prev.announced:null,opened:new Set(),closed:new Set()};
    const messages=[];
    if(prev&&snap.running!==prev.running)messages.push(s.running?'Entradas activas':'Entradas pausadas');
    if(fresh&&ticker&&valid(signal)&&signal!==snap.announced){
     snap.announced=signal;
-    messages.push('Señal confirmada. Bitcoin '+direction(signal));
+    messages.push('Señal confirmada. Bitcoin '+direction(signal)+'. '+(snap.decision.why||snap.decision.brief||''));
    }
    const recent=t=>Math.abs(now-Date.parse(t))<25000;
    const trades=s.trades||[],open=new Set((s.positions||[]).map(tradeGroup)),totals=new Map();
@@ -3513,15 +3530,24 @@ const jcVoice=(()=>{
    if(!on)return;
    const r=report(),delay=Number(period.value)*1000;
    if(prev&&messages.length){
-     stop();speak(messages.join('. ')+'.');nextAt=now+delay;return;
+     stop();speak(messages.join('. ')+'.');nextAt=now+delay;reasonAt=now;return;
    }
-   if(!r||!delay||engine.speaking||engine.pending)return;
+   if(!fresh||engine.speaking||engine.pending)return;
+   if(!prev&&explanation()?.brief){reasonAt=now;nextAt=now+delay;speak(briefing()+' '+describe(explanation()));return;}
+   const d=explanation(),k=[ticker,d?.key,d?.warning,d?.entry].join('|');
+   if(d?.brief&&lastReason!==k&&now-reasonAt>=18000){
+     lastReason=k;reasonAt=now;speak(describe(d,false));return;
+   }
+   if(!r||!delay)return;
    if(!prev||prev.ticker!==ticker){part=0;nextAt=0}
    if(now-alertAt>25000&&prev?.fresh&&((r.near&&r.near!==prev.summary?.near)||(r.pulse&&r.pulse!==prev.summary?.pulse))){
      alertAt=now;nextAt=now+delay;speak((r.near?'Bitcoin '+r.near+'. '+r.levels:'')+' '+r.pulse);return;
    }
    if(now>=nextAt&&r.parts.length){
-     nextAt=now+delay;part%=r.parts.length;speak(r.parts[part++]);
+     nextAt=now+delay;part%=r.parts.length;
+     const words=(now-reasonAt>=25000&&d?.brief)?describe(d,false):'';
+     if(words)reasonAt=now;
+     speak((words?words+' ':'')+r.parts[part++]);
    }
  }
  return {observe};
@@ -3670,6 +3696,100 @@ class PanelQuotes:
 
 _panel_quotes = PanelQuotes()
 
+
+def _jc_decision(m, state, left):
+    """Descripción de las comprobaciones ya hechas, sin autorizar entradas."""
+    side=state.get('active_direction')
+    pick=m.get('candidate')
+    names={'UP':'al alza','DOWN':'a la baja'}
+    result={'why':state.get('jc_reason','') if side else '', 'details':[]}
+    routes=m.get('_voice_routes',{}).get('sides',{})
+    def brief(text,key):
+        result.update(brief=text,key=key)
+        return result
+    if left is not None and left<=0:return brief('La ronda ya terminó.','closed')
+    if not routes:return brief('Faltan datos válidos para evaluar los indicadores.','data')
+    def num(v,n=2):
+        return f'{float(v):.{n}f}'.replace('.',',')
+    def say(label):
+        return label.replace('3m','de tres minutos').replace('1m','de un minuto').replace('EMA9','EMA de nueve').replace('VWAP','precio medio ponderado').replace('target','objetivo').replace('momentum','impulso').replace(' + UT',' con UT Bot')
+    def missing(r,d):
+        up=d=='UP'
+        cmp='al menos ' if up else 'como máximo '
+        mult=1 if up else -1
+        pieces=[]
+        for label,ok in r['checks']:
+            if ok:continue
+            simple=r.get('unmet',{}).get(label,[])
+            if not simple:
+                cases={'Fuera de la zona de ruido':'el mercado sigue en zona de ruido',
+                    'Distancia al target y tiempo respaldan la dirección':'el precio está demasiado lejos del objetivo para el tiempo y el impulso que quedan',
+                    'Sin agotamiento detectado':'hay señales de agotamiento',
+                    'Impulso actual sin agotamiento detectado':'hay señales de agotamiento',
+                    'Tendencia de 3 minutos compatible':'la tendencia de tres minutos va en contra',
+                    'Tendencia de 3 minutos compatible o superada por fuerza actual':'la tendencia de tres minutos va en contra y el impulso no la compensa'}
+                pieces.append(cases.get(label,'falta confirmar '+say(label)))
+            for item in simple:
+                if item=='RSI 1m':
+                    limit=(53 if up else 47) if label.startswith('RSI y') else (52 if up else 48)
+                    pieces.append('el RSI está en '+num(m['rsi'],2)+' y se requiere '+cmp+str(limit))
+                elif item=='momentum 3m':
+                    threshold=.025 if label.startswith('RSI y') else .012 if label.startswith('VWAP') else .015
+                    op=('más de ' if up else 'menos de ') if threshold==.015 else cmp
+                    pieces.append('el cambio en tres minutos es '+num(m['mom3'],4)+' por ciento y se requiere '+op+num(mult*threshold,3)+' por ciento')
+                elif item=='ADX o RSI 3m':
+                    pieces.append('se necesita ADX de 20 o más, o RSI de tres minutos de '+cmp+('52' if up else '48'))
+                elif item=='precio respecto a EMA9':
+                    pieces.append('el precio debe estar '+('por encima' if up else 'por debajo')+' de la media de nueve')
+                elif item=='EMA 1m':
+                    pieces.append('las medias de nueve y veintiuno no confirman')
+                elif item=='VWAP':
+                    pieces.append('la distancia al precio medio ponderado todavía no cumple el criterio')
+                elif item.startswith('MACD'):
+                    pieces.append('el histograma del '+say(item)+' debe ser '+('positivo' if up else 'negativo'))
+                else:pieces.append('falta confirmación de '+say(item))
+        return pieces
+    def support(d,r):
+        votes=_direction_evidence(m)
+        if m.get('ut_direction')==d:
+            votes.pop(r.get('ut_replaced'),None)
+            votes['ut']=d
+        labels={'trend':'medias móviles','structure':'tendencia de tres minutos','momentum':'impulso','oscillator':'RSI','ut':'UT Bot'}
+        return [[labels[k] for k,v in votes.items() if (v==d)==ok] for ok in (True,False)]
+    best={}
+    for d,choices in routes.items():
+        # La vía de flujo está inactiva cuando el motor no recibe datos de agresores.
+        usable=[r for r in choices if not r['name'].startswith('FLUJO') or r['complete']]
+        if not usable:continue
+        r=min(usable,key=lambda x:(not x['complete'],x['total']-x['met'],bool(x['ut_replaced']),-x['met']/x['total']))
+        if pick==d:r=next((x for x in usable if x['name']==m.get('quality')),r)
+        best[d]=r
+        ok=[say(k) for k,v in r['checks'] if v]
+        no=missing(r,d)
+        result['details'].append('Para una señal '+names[d]+', por '+say(r['name'].lower())+'. '+('Se cumple: '+'. '.join(ok)+'. ' if ok else '')+('Pendiente: '+'. '.join(no)+'.' if no else 'Condiciones técnicas completas.'))
+    if not best:return brief('Sin evaluación disponible.','data')
+    if side and state.get('retention_warning'):result['warning']='La señal '+names[side]+' está perdiendo fuerza.'
+    conflict=state.get('opening_conflict')
+    if conflict and 'dirección clara' not in conflict:return brief(conflict+'.','feed')
+    if not pick and sum(bool(r['complete']) for r in best.values())>1:
+        return brief('Hay condiciones completas en ambos sentidos. Espero que se resuelva la contradicción.','mixed')
+    if pick in best:
+        r=best[pick];yes,no=support(pick,r)
+        if not _direction_consistent(pick,m,side):
+            return brief('Posible movimiento '+names[pick]+'. '+str(len(yes))+' apoyos y '+str(len(no))+' en contra. '+('Para cambiar de dirección necesito tres apoyos y ninguno en contra.' if side and side!=pick else 'Necesito al menos tres apoyos y más a favor que en contra.')+(' Se oponen '+', '.join(no)+'.' if no else ''),'votes'+pick+str(no))
+        if state.get('pending_direction')==pick:
+            return brief('Posible giro '+names[pick]+'. Lectura '+str(state['pending_count'])+' de '+str(SIGNAL_CONFIRM_READINGS)+'. Espero que se mantenga.','pending'+pick)
+        if side==pick:
+            ut=next((say(k) for k,v in r['checks'] if v and k.startswith('UT cubre')),None)
+            result['reason']='Se confirmó por '+r['name'].lower().replace(' + ut',' con UT Bot')+'. A favor: '+', '.join(yes)+'.'+(' '+ut+'.' if ut else '')+' Pasó los controles de ruido y distancia al objetivo.'
+            return brief('Sigue el respaldo '+names[pick]+' de '+', '.join(yes)+'.','support'+pick+str(yes))
+        return brief('Condiciones técnicas a favor de un movimiento '+names[pick]+'. Aún sin confirmación.','wait'+pick)
+    d=min(best,key=lambda k:(best[k]['total']-best[k]['met'], -best[k]['met']/best[k]['total'],k!=side))
+    r=best[d];miss=missing(r,d)
+    prefix='La señal anterior sigue vigente. ' if side else 'Sin señal confirmada. '
+    if all(not any(v for k,v in x['checks'] if k=='Fuera de la zona de ruido') for x in best.values()):
+        return brief(prefix+'El precio está en zona de ruido, cerca del promedio y del objetivo, con ADX inferior a veinte.','noise')
+    return brief(prefix+'Para la vía '+r['name'].lower()+' '+names[d]+', '+str(r['met'])+' de '+str(r['total'])+' condiciones. '+'. '.join(miss)+'.',d+r['name']+str([k for k,v in r['checks'] if not v]))
 
 def _jc_voice_summary(snapshot, candles):
     """Narración informativa. No interviene en la ejecución."""
@@ -4003,8 +4123,8 @@ def streamlit_main(*, db_path=None, access_allowed=None, session_allowed=None):
         header,footer{display:none!important}
         .stApp{background:#030c19}
         /* Keep the terminal visible at full opacity while Streamlit refreshes it. */
-        :is(.element-container,[data-testid="stElementContainer"],[data-stale="true"]):has(iframe[title$=".alpha_edge_terminal_audio2"]),
-        iframe[title$=".alpha_edge_terminal_audio2"] {
+        :is(.element-container,[data-testid="stElementContainer"],[data-stale="true"]):has(iframe[title$=".alpha_edge_terminal_audio3"]),
+        iframe[title$=".alpha_edge_terminal_audio3"] {
             opacity:1!important;
         }
         </style>
@@ -4041,7 +4161,7 @@ def streamlit_main(*, db_path=None, access_allowed=None, session_allowed=None):
     directory.mkdir(parents=True,exist_ok=True)
     index=directory/'index.html'
     if not index.exists() or index.read_text(encoding='utf-8') != _TERMINAL_HTML:index.write_text(_TERMINAL_HTML,encoding='utf-8')
-    terminal=components.declare_component('alpha_edge_terminal_audio2',path=str(directory))
+    terminal=components.declare_component('alpha_edge_terminal_audio3',path=str(directory))
 
     @st.fragment(run_every=0.5)
     def live_terminal():
