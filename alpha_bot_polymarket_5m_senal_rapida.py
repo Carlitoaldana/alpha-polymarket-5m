@@ -18,7 +18,8 @@ Modos:
 AVISO: no hay garantia de ganancia. Los precios de Kalshi ya incluyen informacion
 de las otras monedas; empieza siempre en sim/paper.
 """
-import argparse, base64, csv, json, math, os, random, sys, time, uuid
+import argparse, base64, csv, json, math, os, random, sys, threading, time, uuid
+from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Dict, List, Optional
@@ -28,6 +29,12 @@ COINS = {  # moneda -> serie de Kalshi (15 min). La lista puede cambiar: ajusta 
     "DOGE": "KXDOGE15M", "BNB": "KXBNB15M", "ZEC": "KXZEC15M", "HYPE": "KXHYPE15M",
 }
 ROUND_SECONDS = 900
+EVENTS = deque(maxlen=300)   # mensajes recientes (los lee la interfaz de Streamlit)
+
+
+def say(msg):
+    print(msg)
+    EVENTS.append(f"{datetime.now().strftime('%H:%M:%S')} {msg.strip()}")
 
 
 # ----------------------------------------------------------------- datos
@@ -110,15 +117,15 @@ class SimSource:
 
 # ----------------------------------------------------------------- cliente Kalshi
 class Kalshi:
-    def __init__(self, base_url, key_id=None, key_file=None):
+    def __init__(self, base_url, key_id=None, key_file=None, key_pem=None):
         import requests
         self.http, self.base, self.key_id = requests.Session(), base_url.rstrip("/"), key_id
         self.path_prefix = "/" + self.base.split("//", 1)[1].split("/", 1)[1]
         self.key = None
-        if key_file:
+        if key_file or key_pem:
             from cryptography.hazmat.primitives import serialization
-            with open(key_file, "rb") as f:
-                self.key = serialization.load_pem_private_key(f.read(), password=None)
+            data = key_pem.replace("\\n", "\n").encode() if key_pem else open(key_file, "rb").read()
+            self.key = serialization.load_pem_private_key(data.strip() + b"\n", password=None)
 
     def _headers(self, method, endpoint):
         if not self.key: return {}
@@ -162,7 +169,7 @@ class RealSource:
             try:
                 ms = self.c.req("GET", f"/markets?series_ticker={series}&status=open&limit=10")["markets"]
             except Exception as e:
-                print(f"  ! {coin}: {e}"); continue
+                say(f"  ! {coin}: {e}"); continue
             best = None
             for m in ms:
                 ct = datetime.fromisoformat(m["close_time"].replace("Z", "+00:00")).timestamp()
@@ -240,6 +247,7 @@ class Broker:
         self.pos: List[Pos] = []
         self.spent = 0.0; self.pnl = 0.0; self.trades = 0; self.wins = 0; self.losses = 0
         self.fees = 0.0
+        self.history = []
         self.log = open(log_path, "a", newline="")
         self.w = csv.writer(self.log)
         if self.log.tell() == 0:
@@ -253,7 +261,7 @@ class Broker:
 
     def open(self, d: Decision):
         count = int(self.cfg.amount * 100 // d.price)
-        if count < 1: print("  monto muy chico para ese precio"); return
+        if count < 1: say("  monto muy chico para ese precio"); return
         if self.live:
             side = "yes" if d.side == "UP" else "no"
             body = {"ticker": d.snap.ticker, "side": side, "action": "buy", "count": count, "type": "limit",
@@ -261,7 +269,7 @@ class Broker:
                     "client_order_id": str(uuid.uuid4())}
             o = self.cl.req("POST", "/portfolio/orders", json=body)["order"]
             filled = int(float(o.get("fill_count") or o.get("fill_count_fp") or 0))
-            if filled < 1: print("  orden sin llenar (IOC), no se abre posicion"); return
+            if filled < 1: say("  orden sin llenar (IOC), no se abre posicion"); return
             count = filled
             if self.cfg.take_profit:
                 try:
@@ -269,14 +277,14 @@ class Broker:
                         "ticker": d.snap.ticker, "side": side, "action": "sell", "count": count, "type": "limit",
                         f"{side}_price": self.cfg.take_profit, "time_in_force": "good_till_canceled",
                         "client_order_id": str(uuid.uuid4())})["order"]
-                    print(f"  take profit puesto a {self.cfg.take_profit}c")
+                    say(f"  take profit puesto a {self.cfg.take_profit}c")
                 except Exception as e:
-                    print(f"  ! no se pudo poner take profit: {e}")
+                    say(f"  ! no se pudo poner take profit: {e}")
         cost = count * d.price
         self.fees += fee_cents(count, d.price) / 100
         self.spent += cost / 100; self.trades += 1
         self.pos.append(Pos(d, count, cost, d.snap.ticker, d.snap.close_ts))
-        print(f"  >>> {'REAL' if self.live else 'VIRTUAL'}: {d.coin} {d.side} x{count} @ {d.price}c "
+        say(f"  >>> {'REAL' if self.live else 'VIRTUAL'}: {d.coin} {d.side} x{count} @ {d.price}c "
               f"(${cost/100:.2f}) score {d.score} consenso {d.favor}/{d.others}")
 
     def tick(self, snaps: List[Snap], now: float):
@@ -300,7 +308,9 @@ class Broker:
         self.pnl += net
         if net > 0: self.wins += 1
         else: self.losses += 1
-        print(f"  <<< {p.d.coin} {p.d.side}: {label}  {net:+.2f}$  | sesion {self.pnl:+.2f}$")
+        say(f"  <<< {p.d.coin} {p.d.side}: {label}  {net:+.2f}$  | sesion {self.pnl:+.2f}$")
+        self.history.append({"hora": datetime.now().strftime("%H:%M:%S"), "moneda": p.d.coin, "lado": p.d.side,
+                             "precio_c": p.d.price, "cant": p.count, "resultado": label, "pnl_usd": round(net, 2)})
         self.w.writerow([datetime.now().isoformat(timespec="seconds"), p.d.coin, p.d.side, p.d.price,
                          p.count, p.d.score, f"{p.d.favor}/{p.d.others}", label, f"{net:.2f}"]); self.log.flush()
 
@@ -316,10 +326,10 @@ class Broker:
 
 # ----------------------------------------------------------------- bucle principal
 def table(snaps, best: Optional[Decision], cfg):
-    print(f"  {'MONEDA':6} {'UP':>4} {'DOWN':>5}  prob.UP")
+    say(f"  {'MONEDA':6} {'UP':>4} {'DOWN':>5}  prob.UP")
     for s in snaps:
         mark = " <== candidata" if best and best.coin == s.coin else ""
-        print(f"  {s.coin:6} {s.up_ask:>3}c {s.down_ask:>4}c   {s.up_mid:5.1f}%{mark}")
+        say(f"  {s.coin:6} {s.up_ask:>3}c {s.down_ask:>4}c   {s.up_mid:5.1f}%{mark}")
 
 
 def run(args):
@@ -360,7 +370,7 @@ def run(args):
                     if args.rounds and rounds_done > args.rounds: break
                 if rid not in entered_round and cfg.min_left <= left <= cfg.max_left:
                     stop = broker.can_open()
-                    if stop: print(f"  [{stop}] no se abren mas entradas"); entered_round.add(rid)
+                    if stop: say(f"  [{stop}] no se abren mas entradas"); entered_round.add(rid)
                     else:
                         ok = [d for d in cands if d.consensus >= cfg.min_consensus and d.score >= cfg.min_score]
                         if ok:
@@ -370,6 +380,83 @@ def run(args):
     except KeyboardInterrupt:
         pass
     print("\n" + broker.summary())
+
+
+class BotRunner:
+    """Motor para interfaces (Streamlit): corre el cerebro en un hilo y expone el estado."""
+    def __init__(self):
+        self.thread = None
+        self.stop_evt = threading.Event()
+        self.lock = threading.Lock()
+        self.reset()
+
+    def reset(self):
+        self.status, self.error, self.mode = "detenido", "", "sim"
+        self.snaps: List[Snap] = []; self.cands: List[Decision] = []
+        self.left = 0.0; self.broker: Optional[Broker] = None; self.cfg: Optional[Cfg] = None
+        self.rounds = 0; self.note = ""
+
+    @property
+    def running(self): return bool(self.thread and self.thread.is_alive())
+
+    def start(self, mode, cfg: Cfg, coins: List[str], intervalo=5.0, sim_delay=0.05, seed=None, rho=0.6,
+              key_id=None, key_pem=None, base_url="https://external-api.kalshi.com/trade-api/v2",
+              log_path="operaciones.csv"):
+        if self.running: return
+        self.stop_evt.clear(); EVENTS.clear(); self.reset()
+        self.mode, self.cfg = mode, cfg
+        cdict = {c: COINS[c] for c in coins}
+        try:
+            client = None
+            if mode == "sim":
+                src = SimSource(cdict, seed=seed, rho=rho)
+            else:
+                if mode == "live" and not (key_id and key_pem):
+                    raise RuntimeError("Faltan KALSHI_KEY_ID / KALSHI_PRIVATE_KEY en los secretos.")
+                client = Kalshi(base_url, key_id, key_pem=key_pem if mode == "live" else None)
+                src = RealSource(client, cdict)
+            self.broker = Broker(cfg, src, client, mode == "live", log_path)
+        except Exception as e:
+            self.status, self.error = "error", str(e); return
+        self.status = "corriendo"
+        self.thread = threading.Thread(target=self._loop, args=(src, intervalo, sim_delay), daemon=True)
+        self.thread.start()
+
+    def stop(self):
+        self.stop_evt.set()
+        if self.thread: self.thread.join(timeout=15)
+        if self.status != "error": self.status = "detenido"
+
+    def _loop(self, src, intervalo, sim_delay):
+        cfg, broker, entered = self.cfg, self.broker, set()
+        last_rid = None
+        try:
+            while not self.stop_evt.is_set():
+                now = src.now()
+                snaps = src.snapshots()
+                broker.tick(snaps, now)
+                cands, why = analyze(snaps, cfg) if snaps else ([], "sin datos")
+                with self.lock:
+                    self.snaps, self.cands, self.note = snaps, cands, why
+                    if snaps: self.left = snaps[0].close_ts - now
+                if snaps:
+                    rid = int(snaps[0].close_ts); left = snaps[0].close_ts - now
+                    if rid != last_rid: last_rid = rid; self.rounds += 1
+                    if rid not in entered and cfg.min_left <= left <= cfg.max_left:
+                        stop = broker.can_open()
+                        if stop:
+                            say(f"  [{stop}] no se abren mas entradas"); entered.add(rid)
+                            if cfg.max_loss and "perdida" in stop: self.note = stop
+                        else:
+                            ok = [d for d in cands if d.consensus >= cfg.min_consensus and d.score >= cfg.min_score]
+                            if ok: broker.open(ok[0]); entered.add(rid)
+                if self.mode == "sim":
+                    src.advance(intervalo); self.stop_evt.wait(sim_delay)
+                else:
+                    self.stop_evt.wait(intervalo)
+        except Exception as e:
+            self.status, self.error = "error", f"{type(e).__name__}: {e}"
+            say(f"  ! ERROR: {self.error}")
 
 
 def main():
