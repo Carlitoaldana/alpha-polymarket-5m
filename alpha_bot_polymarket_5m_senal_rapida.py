@@ -34,12 +34,12 @@ from urllib.parse import quote
 from datetime import datetime, timezone
 NEW_ROUND_WAIT = 8
 NEW_ENTRY_LOCK = 75
-SIGNAL_CONFIRM_READINGS = 2
+SIGNAL_CONFIRM_READINGS = 3
 SIGNAL_CONFIRM_INTERVAL = 2.0
 SIGNAL_CONFIRM_MAX_GAP = 10.0
 LIVE_PRICE_MAX_AGE = 30.0
 _PRICE_OBSERVATIONS = threading.local()
-SIGNAL_ENGINE_REVISION = "btc_signal_v461_no_ai_no_levels"
+SIGNAL_ENGINE_REVISION = "btc15_early_v2"
 
 def _valid_live_observation(price, observed_at, source):
     value = float(price)
@@ -586,8 +586,8 @@ def _direction_consistent(candidate, signal, active=None):
 def _round_opening_crosscheck(state, candidate, signal, market, now):
     """Validate the live price used for this round’s first signal."""
     state["opening_conflict"] = None
-    if state.get("first_direction") in ("UP", "DOWN"):
-        return candidate
+    state["live_round_valid"] = False
+
 
     signal = signal or {}
     market = market or {}
@@ -607,10 +607,88 @@ def _round_opening_crosscheck(state, candidate, signal, market, now):
         state["opening_conflict"] = "Esperando lecturas en vivo de esta ronda"
         return None
 
+    state["live_round_valid"] = True
     if candidate not in ("UP", "DOWN"):
         state["opening_conflict"] = "Esperando una dirección clara"
         return None
     return candidate
+
+def _tape_refresh(feed, ticker):
+    # Public data only. Never delay the position manager for this request.
+    try:
+        result = requests.get(API+'/markets/trades', params={
+            'ticker':ticker,'min_ts':int(time.time())-15,'limit':500},timeout=3).json()
+        rows = []
+        seen = set()
+        for trade in result['trades']:
+            ident = trade.get('trade_id')
+            side = trade.get('taker_outcome_side') or trade.get('taker_side')
+            qty = _plan_number(trade.get('count_fp',trade.get('count')))
+            if (trade.get('ticker') != ticker or trade.get('is_block_trade') or not ident
+                    or ident in seen or side not in ('yes','no') or not qty or qty <= 0):
+                continue
+            when = pd.to_datetime(trade.get('created_time'),utc=True,errors='coerce')
+            if not pd.isna(when):
+                rows.append((when.timestamp(),qty if side=='yes' else -qty))
+                seen.add(ident)
+        feed._tape_cache = (ticker,time.monotonic(),rows)
+    except Exception as exc:
+        feed._tape_cache = None
+        feed._tape_after = time.monotonic() + (20 if getattr(exc,'code',None)==429 else 5)
+
+def _pressure(feed, market, book, sig):
+    ticker = market['ticker']
+    clock = time.monotonic()
+    worker = getattr(feed,'_tape_thread',None)
+    if clock >= getattr(feed,'_tape_after',0) and not (worker and worker.is_alive()):
+        feed._tape_after = clock+2
+        feed._tape_thread = threading.Thread(target=_tape_refresh,args=(feed,ticker),daemon=True)
+        feed._tape_thread.start()
+    cached = getattr(feed,'_tape_cache',None)
+    if not cached or cached[0]!=ticker or not 0<=clock-cached[1]<=4:
+        return
+    if not book or book.get('ticker')!=ticker or not 0<=clock-book['at']<=5:
+        return
+    depth = []
+    for side in ('UP','DOWN'):
+        bids=book[side]['bids']
+        if not bids:return
+        depth.append(sum(q for p,q in bids if p>=bids[0][0]-2))
+    if min(depth)<=0:return
+    now=time.time()
+    tape=[q for t,q in cached[2] if 0<=now-t<=12]
+    total=sum(map(abs,tape))
+    if len(tape)<3 or total<10:return
+    sig['depth_bias']=(depth[0]-depth[1])/sum(depth)
+    sig['trade_bias']=sum(tape)/total
+    sig['trade_volume']=total
+
+def _early_turn(state, sig, history, atr, seconds_left):
+    # Compare time-normalized BTC speeds before and after a local extreme.
+    depth=_plan_number(sig.get('depth_bias')) or 0
+    flow=_plan_number(sig.get('trade_bias')) or 0
+    if seconds_left<=30 or len(history)<4 or abs(depth)<.20 or abs(flow)<.30 or depth*flow<=0:
+        return None
+    sign=1 if flow>0 else -1
+    side='UP' if sign>0 else 'DOWN'
+    end=history[-1][0]
+    pts=[]
+    for t,d in reversed(history):
+        if end-t>24:break
+        if not pts or pts[-1][0]-t>=1:
+            pts.append((t,sign*d))
+    pts.reverse()
+    if len(pts)<4 or not -.35*atr<=pts[-1][1]<.15*atr:return None
+    pivot=min(range(len(pts)),key=lambda i:pts[i][1])
+    if pivot<1 or pivot>len(pts)-3 or end-pts[pivot][0]>12:return None
+    if max(d for _,d in pts[:pivot])-pts[pivot][1]<.04*atr:return None
+    (a,x),(b,y),(c,z)=pts[-3:]
+    if not x<y<z or z-pts[pivot][1]<.06*atr:return None
+    if (z-y)/(c-b)<(y-x)/(b-a):
+        if state.get("active_direction")!=side or end-state.get("turn_at",-100)>5:return None
+    else:
+        state["turn_at"]=end
+    return side
 
 def _confirmation_without_trace(state, candidate, market, seconds_left, now, signal=None):
     """One confirmation path for foreground and background. Neutral readings
@@ -633,6 +711,7 @@ def _confirmation_without_trace(state, candidate, market, seconds_left, now, sig
             actual_left = (end - pd.Timestamp(now)).total_seconds()
             seconds_left = actual_left if seconds_left is None else min(seconds_left, actual_left)
             closed = seconds_left <= 0
+    state["entry_ready"] = False
     if closed:
         _reset_withdrawal(state)
         for key in ("pending_direction", "pending_since", "pending_last_at", "pending_price_source",
@@ -640,87 +719,63 @@ def _confirmation_without_trace(state, candidate, market, seconds_left, now, sig
             state[key] = None
         state["pending_count"] = 0
         return
-    # La primera señal requiere una lectura actual de la ronda y un reloj válido.
-    if state.get("first_direction") is None and seconds_left is None:
-        state["pending_direction"] = None
-        state["pending_count"] = 0
-        state["pending_since"] = None
-        state["pending_last_at"] = None
-        state["pending_price_source"] = None
-        state["opening_conflict"] = "Esperando el reloj de la ronda"
-        return
-    if signal is not None and signal.get("data_valid") is False:
-        _reset_withdrawal(state)
-        # Una interrupción no demuestra neutralidad ni permite confirmar.
-        state["pending_direction"] = None
-        state["pending_count"] = 0
-        state["pending_since"] = None
-        state["pending_last_at"] = None
-        if seconds_left is not None and seconds_left <= 0:
-            state["active_direction"] = None
-            state["active_since"] = None
-        return
-    source = signal.get("price_source") if signal else None
-    if source in ("KALSHI LIVE", "COINBASE", "COINBASE CANDLE"):
-        if state.get("pending_count", 0) and state.get("pending_price_source") != source:
-            # Tres lecturas deben pertenecer a una misma referencia de precio.
-            state["pending_direction"] = None
-            state["pending_count"] = 0
-            state["pending_since"] = None
-            state["pending_last_at"] = None
-        state["pending_price_source"] = source
-    if candidate not in ("UP", "DOWN"):
-        state["pending_direction"] = None
-        state["pending_count"] = 0
-        state["pending_since"] = None
-        state["pending_last_at"] = None
+    signal = signal or {}
+    fixed = state.get("first_direction")
+    def wait(reason):
+        state.update(opening_conflict=reason, pending_direction=None, pending_count=0,
+                     pending_since=None, pending_last_at=None, confirmations=[])
+    if seconds_left is None or not math.isfinite(seconds_left):
+        return wait("Esperando reloj de la ronda")
+    observed = _plan_number(signal.get("price_observed_at"))
+    source = signal.get("price_source")
+    atr = _plan_number(signal.get("atr"))
+    distance = _plan_number(signal.get("distance"))
+    if (signal.get("data_valid") is not True or not atr or atr < 0
+            or not state.get("live_round_valid")
+            or observed is None or distance is None):
+        return wait("Esperando lecturas en vivo de esta ronda")
+    key = [market.get("ticker"), source, round(float(signal["price"]) - distance, 2)]
+    history = state.get("range_history", [])
+    if (key != state.get("range_key") or not history
+            or not 0 <= observed - history[-1][0] <= SIGNAL_CONFIRM_MAX_GAP):
+        history = []
+        state.update(range_key=key, confirmations=[], turn_at=-100)
+    history = [p for p in history if observed-p[0] <= 60]
+    if not history or observed > history[-1][0]:
+        history.append([observed, distance])
+    state["range_history"] = history
+    sides = [d > 0 for _,d in history if abs(d) >= .05*atr]
+    crosses = sum(a != b for a,b in zip(sides,sides[1:]))
+    if fixed in ("UP","DOWN"):
+        state["active_direction"] = fixed
         _review_active_retention(state, signal, seconds_left, now)
-        return
-
-    _review_active_retention(state, signal, seconds_left, now)
-    if candidate == state.get("active_direction"):
-        state["pending_direction"] = None
-        state["pending_count"] = 0
-        state["pending_since"] = None
-        state["pending_last_at"] = None
-        return
-
-    if state.get("first_direction") in ("UP", "DOWN"):
-        last = state.get("pending_last_at")
-        if isinstance(last, str):
-            try:
-                last = datetime.fromisoformat(last)
-            except ValueError:
-                last = None
-        since = state.get("pending_since")
-        if isinstance(since, str):
-            try:
-                since = datetime.fromisoformat(since)
-            except ValueError:
-                since = None
-
-        if (last is not None and ((now - last).total_seconds() > SIGNAL_CONFIRM_MAX_GAP
-                                  or (now - last).total_seconds() < 0)):
-            state["pending_direction"] = None
-            state["pending_count"] = 0
-            state["pending_since"] = None
-            state["pending_last_at"] = None
-            last = since = None
-        if state.get("pending_direction") != candidate:
-            state["pending_direction"] = candidate
-            state["pending_count"] = 1
-            state["pending_since"] = now.isoformat()
-            state["pending_last_at"] = now.isoformat()
+    if crosses >= 3:
+        return wait("Mercado lateral · tres o más cruces del target en 60 s")
+    early = _early_turn(state,signal,history,atr,seconds_left)
+    if early and (not fixed or fixed==early):
+        candidate=early
+        signal.update(candidate=early,early_turn=True,quality="GIRO "+early+" · LIBRO + OPERACIONES + ACELERACIÓN")
+        state.update(opening_conflict=None, confirmations=[],confirmation_side=None)
+    if not candidate or (fixed and candidate != fixed):
+        return wait("Sin respaldo actual para la entrada")
+    sign = 1 if candidate == "UP" else -1
+    if early != candidate:
+        if sign * distance < .15 * atr:
+            return wait("Precio demasiado cerca del target o del lado contrario")
+        points = state.get("confirmations", [])
+        if state.get("confirmation_side") != candidate or (points and observed-points[-1][0]>SIGNAL_CONFIRM_MAX_GAP):
+            points = []
+        if not points or observed-points[-1][0] >= SIGNAL_CONFIRM_INTERVAL:
+            points = (points + [[observed, distance]])[-SIGNAL_CONFIRM_READINGS:]
+        state.update(confirmation_side=candidate, confirmations=points, pending_direction=candidate, pending_count=len(points))
+        if len(points) < SIGNAL_CONFIRM_READINGS:
+            state["opening_conflict"] = f"Confirmando {candidate} · {len(points)}/{SIGNAL_CONFIRM_READINGS}"
             return
-
-        if last is None or (now - last).total_seconds() >= SIGNAL_CONFIRM_INTERVAL:
-            state["pending_count"] = int(state.get("pending_count", 0)) + 1
-            state["pending_last_at"] = now.isoformat()
-
-        elapsed = (now - since).total_seconds() if since else 0
-        if (state["pending_count"] < SIGNAL_CONFIRM_READINGS
-                or elapsed < SIGNAL_CONFIRM_INTERVAL * (SIGNAL_CONFIRM_READINGS - 1)):
-            return
+        if sign*(distance-points[0][1]) <= 0 or sign*(distance-points[-2][1]) < 0:
+            return wait("Impulso debilitado · esperando nueva confirmación")
+    state.update(entry_ready=True, opening_conflict=None, pending_direction=None, pending_count=0)
+    if fixed:
+        return
     state["active_direction"] = candidate
     state["active_since"] = now
     if state.get("first_direction") is None:
@@ -1390,13 +1445,18 @@ class Bot:
         remaining=engine.get_seconds_remaining(market)
         if remaining is None or remaining<=0 or (book is not None and time.monotonic()-signal_at>5):
             raise ValueError('Lectura vencida durante la consulta; esperando ronda actual.')
+        _pressure(self.feed,market,book,sig)
         with self.lock:
             row=self.db.execute('SELECT state FROM rounds WHERE ticker=?',(market['ticker'],)).fetchone()
             state=json.loads(row[0]) if row else engine.new_round_state(market['ticker'],remaining)
             if state.get('engine_revision') != SIGNAL_ENGINE_REVISION:
                 # Old strategy confirmations cannot authorize a new-strategy
                 # purchase. Trade counts, open positions and their exits stay intact.
-                state = engine.new_round_state(market['ticker'], remaining)
+                previous = state
+                state = engine.new_round_state(market["ticker"], remaining)
+                if previous.get("first_direction") in ("UP","DOWN"):
+                    for field in ("first_direction","first_signal_time","first_signal_seconds","first_signal_price"):
+                        state[field] = previous.get(field)
                 state['engine_revision'] = SIGNAL_ENGINE_REVISION
             previous_side=state.get('active_direction')
             engine._confirmation_without_trace(state,sig.get('candidate'),market,remaining,utcnow(),sig)
@@ -1430,7 +1490,7 @@ class Bot:
                 message='Gestión de posición abierta.'
             elif time.monotonic()<getattr(self,'_enter_block_until',0):
                 message=getattr(self,'_enter_block_msg','Entrada en pausa breve tras un error.')
-            elif active not in ('UP', 'DOWN'):
+            elif active not in ('UP', 'DOWN') or not state.get('entry_ready'):
                 message=state.get('opening_conflict') or 'Esperando señal vigente confirmada de la ronda.'
             else:
                 try:
@@ -1442,7 +1502,7 @@ class Bot:
                         self._enter_block_until=time.monotonic()+20
                         self._enter_block_msg=message
                         self.event('ERROR DE ENTRADA',message[:400])
-            if not isinstance(self,ConnectedBot) and (not self.running or had_position or active not in ('UP','DOWN') or sig.get('data_valid') is not True or book is None):
+            if not isinstance(self,ConnectedBot) and (not self.running or had_position or not state.get('entry_ready') or active not in ('UP','DOWN') or sig.get('data_valid') is not True or book is None):
                 self._paper_entry_watch=None
             if not self.positions() and self.close_requested:
                 self.close_requested=False
@@ -1964,8 +2024,9 @@ class ConnectedBot(Bot):
         state = json.loads(row[0]) if row else {}
         if state.get('engine_revision') != SIGNAL_ENGINE_REVISION:
             return 'Esperando señal vigente confirmada de la ronda.'
+        _pressure(self.feed,market,fresh,latest)
         engine._confirmation_without_trace(state, latest.get('candidate'), market, remaining, utcnow(), latest)
-        if state.get('active_direction') != side:
+        if state.get('active_direction') != side or not state.get('entry_ready'):
             return 'La señal cambió; esperando lectura vigente.'
         self._intent('buy',side,market['ticker'],qty,limit,plan)
         return 'Compra enviada a Kalshi; se registra únicamente lo ejecutado.'
@@ -3648,6 +3709,10 @@ def _jc_decision(m, state, left):
         result.update(brief=text,key=key)
         return result
     if left is not None and left<=0:return brief('La ronda ya terminó.','closed')
+    if m.get('early_turn'):
+        why='Giro anticipado '+pick+'. El movimiento anterior perdió fuerza y BTC acelera en sentido contrario. El libro y las operaciones ejecutadas coinciden.'
+        result.update(why=why,reason=why)
+        return brief(why,'early'+pick)
     if not routes:return brief('Faltan datos válidos para evaluar los indicadores.','data')
     if all(v and v[0].get('name')=='PUNTUACIÓN' for v in routes.values()):
         scores={d:v[0]['met'] for d,v in routes.items()}
