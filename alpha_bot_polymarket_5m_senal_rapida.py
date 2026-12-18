@@ -1226,6 +1226,26 @@ class Bot:
         if reason:
             self._close(p,price,reason)
 
+    def _paper_entry_timing(self, market, book, side, price, limit, remaining):
+        # Observe executable average ASK, not the displayed probability.
+        key=(market['ticker'], side, limit)
+        at=book['at']
+        state=getattr(self,'_paper_entry_watch',None)
+        if state is None or state['key']!=key or at-state['at']>5:
+            state=dict(key=key,at=at,price=price,first=price,low=price,falling=False)
+            self._paper_entry_watch=state
+            return False, 'Esperando precio: primera cotización válida; buscando mejor entrada.'
+        if at<=state['at']:
+            return False, 'Esperando precio: próxima actualización del libro.'
+        previous=state['price']
+        state.update(at=at,price=price,low=min(state['low'],price))
+        if price<previous-1e-8 and remaining>2:
+            state['falling']=True
+            return False, f'Esperando precio: {side} baja de {previous:.2f} a {price:.2f} centavos.'
+        reason='rebote' if price>previous+1e-8 else 'precio estabilizado'
+        if remaining<=2: reason='cierre próximo'
+        return True, f'{side} · {reason} · primera {state["first"]:.2f}¢ · mínima observada {state["low"]:.2f}¢ · entrada {price:.2f}¢'
+
     def enter(self,market,book,side,remaining,signal=None):
         s=self.settings
         if not self.running or self.close_requested or self.positions() or side not in ('UP','DOWN'):
@@ -1256,11 +1276,23 @@ class Bot:
         # configurable del simulador para bloquear la entrada.
         entry_fee_rate = 0 if isinstance(self, ConnectedBot) else s['fee_cents_per_contract']
         sized=size_for_budget(book[side]['asks'],budget,entry_fee_rate,s['max_entry_cents'])
-        if sized is None:return 'No hay contratos ASK disponibles dentro de tu límite de precio.'
+        if sized is None:
+            if not isinstance(self,ConnectedBot): self._paper_entry_watch=None
+            return 'No hay contratos ASK disponibles dentro de tu límite de precio.'
         quantity,price=sized
         fee=quantity*entry_fee_rate/100
         cost=price*quantity/100+fee
         if cost>budget+1e-8 or cost>total['cash']+1e-8:return 'La compra supera el importe o el saldo disponible.'
+        if not isinstance(self,ConnectedBot):
+            ready, detail=self._paper_entry_timing(market,book,side,price,s['max_entry_cents'],actual)
+            if not ready:
+                if detail!=getattr(self,'_paper_entry_last_note',None):
+                    self.event('ANÁLISIS DE ENTRADA',detail)
+                    self._paper_entry_last_note=detail
+                return detail
+            self.event('DECISIÓN DE ENTRADA',detail)
+            self._paper_entry_watch=None
+            self._paper_entry_last_note=None
         return self._execute_entry(market,book,side,quantity,price,fee,cost,signal,routes)
 
     def _execute_entry(self,market,book,side,quantity,price,fee,cost,signal,routes):
@@ -1410,6 +1442,8 @@ class Bot:
                         self._enter_block_until=time.monotonic()+20
                         self._enter_block_msg=message
                         self.event('ERROR DE ENTRADA',message[:400])
+            if not isinstance(self,ConnectedBot) and (not self.running or had_position or active not in ('UP','DOWN') or sig.get('data_valid') is not True or book is None):
+                self._paper_entry_watch=None
             if not self.positions() and self.close_requested:
                 self.close_requested=False
             self.snapshot={'status':'ACTIVO' if self.running else 'PAUSADO','message':message,
