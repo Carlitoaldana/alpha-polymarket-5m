@@ -39,7 +39,7 @@ SIGNAL_CONFIRM_INTERVAL = 2.0
 SIGNAL_CONFIRM_MAX_GAP = 10.0
 LIVE_PRICE_MAX_AGE = 30.0
 _PRICE_OBSERVATIONS = threading.local()
-SIGNAL_ENGINE_REVISION = "btc_signal_v462_round_reset"
+SIGNAL_ENGINE_REVISION = "btc_signal_v461_no_ai_no_levels"
 
 def _valid_live_observation(price, observed_at, source):
     value = float(price)
@@ -446,7 +446,7 @@ def _round_ut_direction(df, live_price, market):
     if pd.isna(opened) or pd.isna(closed) or not opened <= now < closed:
         return None
     bucket = now.floor("min")
-    frame = (df.loc[(df["time"] >= opened) & (df["time"] <= bucket), ["time", "close", "high", "low"]]
+    frame = (df.loc[df["time"] <= bucket, ["time", "close", "high", "low"]]
              .sort_values("time").drop_duplicates("time").reset_index(drop=True))
     if frame.empty:
         return None
@@ -493,7 +493,7 @@ def _signal_engine_without_trace(df, target, seconds_left, live_price=None, whal
         "macd1":float(l1["macd_hist"]),"macd3":float(l3["macd_hist"]),"vol_ratio":rvol,
         "mom3":mom3,"target_atr":target_atr,"distance":distance,
         "price_ema9_atr":(price-float(l1["ema9"]))/atr,
-        "ema":"BULL" if l1["ema9"]>l1["ema21"] else "BEAR" if l1["ema9"]<l1["ema21"] else "NEUTRAL",
+        "ema":"BULL" if l1["ema9"]>l1["ema21"] else "BEAR",
         "trend3":d3,"impulse_internal":impulse,"flow_context_internal":flow_context}
     route_view = _entry_route_checks(route_input, seconds_left)
     eligible = {side:[route for route in route_view["sides"].get(side,[]) if route["complete"]]
@@ -516,7 +516,7 @@ def _signal_engine_without_trace(df, target, seconds_left, live_price=None, whal
         evidence = (1-weight)*evidence + weight*float(np.clip(target_atr, -2, 2))*3
     up_probability=float(np.clip(50+evidence*7,5,95)); down_probability=100-up_probability
     momentum="ALCISTA" if d3=="UP" else "BAJISTA" if d3=="DOWN" else "NEUTRAL"
-    return {"_voice_routes":route_view,"price":price,"candle_price":candle_price,"rsi":rsi1,"rsi3":rsi3,"rsi5":rsi5,"mom3":mom3,"mom5":mom5,"mom15":mom15,"vol_ratio":rvol,"ema":"BULL" if l1["ema9"]>l1["ema21"] else "BEAR" if l1["ema9"]<l1["ema21"] else "NEUTRAL","technical_score":evidence,"target_score":target_atr,"final_score":evidence,"distance":distance,"distance_pct":distance_pct,"momentum":momentum,"up_probability":round(up_probability),"down_probability":round(down_probability),"candidate":candidate,"quality":quality,"trend3":d3,"trend5":d5,"adx":adx5,"adx3":adx3,"plus_di":float(l5["plus_di"]),"minus_di":float(l5["minus_di"]),"macd3":float(l3["macd_hist"]),"macd5":float(l5["macd_hist"]),"atr":atr,"vwap":vwap,"vwap_atr":vwap_atr,"target_atr":target_atr,"impulse_internal":impulse,"entry_route_internal":quality,"flow_support_internal":flow_support,"flow_context_internal":flow_context,"ut_direction":ut_direction,"ut_replaced":selected.get("ut_replaced") if selected else None,"macd1":float(l1["macd_hist"]),"price_ema9_atr":(price-float(l1["ema9"]))/atr}
+    return {"_voice_routes":route_view,"price":price,"candle_price":candle_price,"rsi":rsi1,"rsi3":rsi3,"rsi5":rsi5,"mom3":mom3,"mom5":mom5,"mom15":mom15,"vol_ratio":rvol,"ema":"BULL" if l1["ema9"]>l1["ema21"] else "BEAR","technical_score":evidence,"target_score":target_atr,"final_score":evidence,"distance":distance,"distance_pct":distance_pct,"momentum":momentum,"up_probability":round(up_probability),"down_probability":round(down_probability),"candidate":candidate,"quality":quality,"trend3":d3,"trend5":d5,"adx":adx5,"adx3":adx3,"plus_di":float(l5["plus_di"]),"minus_di":float(l5["minus_di"]),"macd3":float(l3["macd_hist"]),"macd5":float(l5["macd_hist"]),"atr":atr,"vwap":vwap,"vwap_atr":vwap_atr,"target_atr":target_atr,"impulse_internal":impulse,"entry_route_internal":quality,"flow_support_internal":flow_support,"flow_context_internal":flow_context,"ut_direction":ut_direction,"ut_replaced":selected.get("ut_replaced") if selected else None,"macd1":float(l1["macd_hist"]),"price_ema9_atr":(price-float(l1["ema9"]))/atr}
 
 def _retention_assessment(state, signal):
     """Use the same evidence families as entry/reversal decisions."""
@@ -736,26 +736,10 @@ def _confirmation_without_trace(state, candidate, market, seconds_left, now, sig
 
 def _execution_signal(df, target, seconds_left, live_price, source, market=None, ut_live_price=None):
     """Señal oficial de ejecución: cerebro BTC Signal v4.6.1 (rutas técnicas y UT Bot)."""
-    # Never seed technical indicators with candles from another contract.
-    opened = pd.to_datetime((market or {}).get("open_time"), utc=True, errors="coerce")
-    closed = pd.to_datetime((market or {}).get("close_time"), utc=True, errors="coerce")
-    now = pd.Timestamp.now(tz="UTC")
-    if pd.isna(opened) or pd.isna(closed) or not opened <= now < closed:
-        raise ValueError("Horario de ronda no verificable.")
-    df = df.loc[(df["time"] >= opened) & (df["time"] <= now)].copy()
-    df = df.sort_values("time").drop_duplicates("time", keep="last")
-    if df.empty:
-        raise ValueError("Nueva ronda: esperando primera vela propia.")
     ut_direction = _round_ut_direction(df, ut_live_price, market)
     sig = _signal_engine_without_trace(df, target, seconds_left, live_price, whale=None,
                                        ut_direction=ut_direction)
-    # A single candle cannot establish a fresh direction.
-    if len(df) < 2:
-        sig.update(candidate=None, quality="ANALIZANDO NUEVA RONDA", ema="NEUTRAL",
-                   momentum="NEUTRAL", technical_score=0.0, final_score=0.0,
-                   up_probability=50, down_probability=50, ut_direction=None,
-                   _voice_routes={"valid":False,"sides":{},"noise_ok":False})
-    sig.update(price_source=source, data_valid=len(df)>=2, engine_revision=SIGNAL_ENGINE_REVISION)
+    sig.update(price_source=source, data_valid=True, engine_revision=SIGNAL_ENGINE_REVISION)
     sig["price_observed_at"] = (getattr(_PRICE_OBSERVATIONS, "values", {}).get(source)
                                 if live_price is not None else None)
     return sig
@@ -932,10 +916,6 @@ class MarketData:
         return m
 
     def signal(self, market):
-        if getattr(self, '_signal_ticker', None) != market['ticker']:
-            self._signal_ticker = market['ticker']
-            self.candles = None
-            self.candle_at = 0
         source = 'KALSHI LIVE'
         try:
             event = engine.get_event_ticker_from_market(market)
@@ -1482,7 +1462,7 @@ class Bot:
             except Exception as e:
                 with self.lock:
                     message = str(e) if isinstance(e, KalshiAPIError) else f'{type(e).__name__}: {e}'
-                    self.snapshot.update(status='SIN DATOS',message=message,signal=None,candidate=None,first_signal=None,book=None,metrics={},voice_decision={},retention=None)
+                    self.snapshot.update(status='SIN DATOS',message=message,signal=None,book=None)
             try:
                 self._resolve_signal_results()
             except Exception:
