@@ -39,7 +39,7 @@ SIGNAL_CONFIRM_INTERVAL = 2.0
 SIGNAL_CONFIRM_MAX_GAP = 10.0
 LIVE_PRICE_MAX_AGE = 30.0
 _PRICE_OBSERVATIONS = threading.local()
-SIGNAL_ENGINE_REVISION = "btc_signal_v462_round_confirmation"
+SIGNAL_ENGINE_REVISION = "btc_signal_v463_round_confirmation"
 
 def _valid_live_observation(price, observed_at, source):
     value = float(price)
@@ -700,6 +700,13 @@ def _confirmation_without_trace(state, candidate, market, seconds_left, now, sig
         state["fresh_samples"] = []
         state["opening_conflict"] = "Esperando lecturas actuales de esta ronda"
         return
+    last_by_source = state.setdefault("last_tick_by_source", {})
+    last = last_by_source.get(source)
+    if last and (observed < last[0] or (observed == last[0] and price != last[1])):
+        state["opening_conflict"] = "Lectura fuera de orden o contradictoria"
+        clear_pending()
+        return
+    last_by_source[source] = [observed, price]
     samples = [x for x in state.get("fresh_samples", [])
                if x.get("source") == source and 0 <= observed-x["at"] <= SIGNAL_CONFIRM_MAX_GAP
                and x["at"] >= opened.timestamp()]
@@ -730,6 +737,8 @@ def _confirmation_without_trace(state, candidate, market, seconds_left, now, sig
     if candidate not in ("UP", "DOWN"):
         clear_pending()
         return
+    if state.get("pending_since") is not None and observed-state["pending_since"] > SIGNAL_CONFIRM_MAX_GAP:
+        clear_pending()
     previous = state.get("last_confirmation_observed")
     if (state.get("pending_direction") != candidate or state.get("pending_price_source") != source
             or previous is None or observed-previous > SIGNAL_CONFIRM_MAX_GAP
@@ -797,7 +806,7 @@ API = 'https://external-api.kalshi.com/trade-api/v2'
 DEFAULTS = dict(entry_start_minute=0, contracts=1, min_entry_cents=0, max_entry_cents=60,
                 take_profit_pct=90, stop_loss_pct=50,
                 max_entries_round=1, daily_goal_dollars=50,
-                max_trade_dollars=10, starting_balance=200,
+                max_trade_dollars=10, starting_balance=300,
                 fee_cents_per_contract=2, close_on_reverse=False, risk_pct=10,
                 martingale_enabled=False, martingale_levels=4, martingale_initial=0.50)
 MARTINGALE_SETTINGS = ('martingale_enabled', 'martingale_levels', 'martingale_initial')
@@ -1436,7 +1445,7 @@ class Bot:
                            'rsi':sig['rsi'],'ema':sig['ema'],'metrics':clean_json(sig),'updated':stamp(),
                            'book':book,'target':engine.get_target_from_market(market),
                            'price_chart':round_price_chart(market,sig,self.snapshot.get('price_chart')),
-                           'retention':state.get('retention_warning')}
+                           'signal_ready':bool(state.get('entry_signal_ready')), 'retention':state.get('retention_warning')}
 
     def loop(self):
         while not self.stop_event.is_set():
@@ -2129,6 +2138,7 @@ def _lock_kalshi_file(path):
 
 
 def _connect_kalshi(controller,payload):
+    raise ValueError("Esta versión solo admite operaciones de prueba.")
     if time.monotonic()<getattr(controller,'connect_retry_at',0):
         raise ValueError(f'Espera {math.ceil(controller.connect_retry_at-time.monotonic())} segundos antes de volver a conectar (HTTP 429).')
     controller.connection_stage='validar el modo y el estado del bot'
@@ -2683,7 +2693,7 @@ window.addEventListener('DOMContentLoaded',function(){var a=document.querySelect
 <span class="rnum w">45</span>
 <div class="radar-core">
 <span class="radar-waiting" aria-hidden="true"><img class="radar-emblem" alt=""><small>ESPERANDO</small></span>
-<span class="radar-signal"><b id="radarSignal"></b><small>CONFIRMADA</small></span>
+<span class="radar-signal"><b id="radarSignal"></b><small id="signalValidity">CONFIRMADA</small></span>
 <span class="radar-outcome" role="status"><span class="radar-outcome-title">CERRADA</span><small>CON GANANCIA</small></span>
 </div>
 </div>
@@ -2787,7 +2797,7 @@ window.addEventListener('DOMContentLoaded',function(){var a=document.querySelect
 <div class="field">
 <label>Capital asignado al bot ($)<small><span id="cashLabel">Capital asignado</span></small>
 </label>
-<input type="number" name="balance" value="200" min="1" max="1000000" required>
+<input type="number" name="balance" value="300" min="1" max="1000000" required>
 </div>
 <div class="field">
 <label>Meta de ganancia acumulada ($)</label>
@@ -3314,7 +3324,7 @@ function updateRadarPosition(snapshot,net,netAtTarget){
 let settingsSignature='';
 function update(s){current=s;const fresh=s.updated&&Date.now()-Date.parse(s.updated)<15000&&s.status!=='SIN DATOS',active=fresh?s.signal:null;
 const entryStatus=!(s.execution_mode==='practice')?'SIN CONEXIÓN A KALSHI':s.running?'ACTIVO':'ENTRADAS PAUSADAS';
-setText($('#status'),entryStatus);setText($('#sideStatus'),entryStatus);$('#radar').classList.toggle('paused',!fresh);showRadarSignal(active);setText($('#activeSignal'),active||'ESPERANDO');setText($('#firstSignal'),s.first_signal||'—');setText($('#marketLabel'),fresh?(s.book?.source==='websocket'?' · WEBSOCKET ACTIVO':' · DATOS ACTIVOS'):' · SIN DATOS');setText($('#feedStatus'),fresh?'● Mercado conectado':'● Esperando datos');const linked=(s.execution_mode==='practice');
+setText($('#status'),entryStatus);setText($('#sideStatus'),entryStatus);$('#radar').classList.toggle('paused',!fresh);showRadarSignal(active);setText($('#signalValidity'),s.signal_ready?'CONFIRMADA':'EN REVISIÓN');setText($('#activeSignal'),active||'ESPERANDO');setText($('#firstSignal'),s.first_signal||'—');setText($('#marketLabel'),fresh?(s.book?.source==='websocket'?' · WEBSOCKET ACTIVO':' · DATOS ACTIVOS'):' · SIN DATOS');setText($('#feedStatus'),fresh?'● Mercado conectado':'● Esperando datos');const linked=(s.execution_mode==='practice');
 const pauseDetails=linked&&!s.running&&s.pause_reason?s.pause_reason+' · ':'';
 const positionDetails=linked&&!s.running&&s.positions.length?'Posición abierta registrada · ':'';
 setText($('#liveMessage'),''+pauseDetails+positionDetails+s.message);$('#start').disabled=!!pending||!linked;setText($('#executionModeLabel'),'● BTC');setText($('#executionFooter'),s.mode||'BTC');setText($('#accountTypeLabel'),'Mercado BTC');$('#positionNote').dataset.connected=String(linked);
@@ -3565,7 +3575,7 @@ class Controller:
         # Strategy inputs remain server-side, never sent to the terminal.
         for key in ('rsi', 'ema', 'metrics', 'candidate'):
             result.pop(key, None)
-        result['quality'] = 'SEÑAL CONFIRMADA' if result.get('signal') in ('UP', 'DOWN') else 'ANALIZANDO MERCADO'
+        result['quality'] = ('SEÑAL CONFIRMADA' if result.get('signal_ready') else 'SEÑAL EN REVISIÓN') if result.get('signal') in ('UP', 'DOWN') else 'ANALIZANDO MERCADO'
         for event in result.get('events', []):
             if isinstance(event.get('message'), str):
                 event['message'] = event['message'].replace('Esperando señal vigente y UT a favor.', 'Esperando señal vigente.').replace('UT + IMPULSO RÁPIDO', 'SEÑAL CONFIRMADA').replace('esperando UT a favor o datos válidos', 'esperando condiciones de entrada')
@@ -3657,7 +3667,7 @@ def _runtime_registry():
 
 def _shared_runtime_bot(db_path=None):
     db=Path(db_path or os.environ.get('ALPHA_DB',ROOT/'data'/'alpha.sqlite3'))
-    db=db.with_name(db.stem+'_practice200'+db.suffix)
+    db=db.with_name(db.stem+'_practice300_v34_reset1'+db.suffix)
     db=db.resolve()
     key=str(db)
     registry=_runtime_registry()
