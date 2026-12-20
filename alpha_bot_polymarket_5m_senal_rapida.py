@@ -675,6 +675,7 @@ def _confirmation_without_trace(state, candidate, market, seconds_left, now, sig
         state.update(signal_window=window, engine_revision=SIGNAL_ENGINE_REVISION,
                      position_open=position)
     state["entry_signal_ready"] = False
+    state.update(target_status=None, target_note=None, retention_warning=None)
     signal = signal or {}
     def clear_pending():
         state.update(pending_direction=None, pending_count=0, pending_since=None,
@@ -743,13 +744,39 @@ def _confirmation_without_trace(state, candidate, market, seconds_left, now, sig
     state["fresh_samples"] = samples[-12:]
     _review_active_retention(state, signal, seconds_left, now)
     active = state.get("active_direction")
+    def assess_target():
+        # Evaluar una dirección ya confirmada. Nunca autoriza una orden ni
+        # cambia la primera señal. El margen es descriptivo, no una probabilidad.
+        target = _plan_number(get_target_from_market(market))
+        if active not in ("UP","DOWN") or target is None:
+            return
+        edge = (price-target) * (1 if active=="UP" else -1)
+        atr = _plan_number(signal.get("atr"))
+        label = "EN REVISIÓN"
+        if edge > 0:
+            label = "A FAVOR"
+            if atr and atr > 0 and edge < atr * math.sqrt(seconds_left/60.0):
+                label = "MARGEN CORTO"
+        where = "por encima" if price>target else "por debajo"
+        gap = f"${abs(price-target):,.2f} {where} del objetivo" if price!=target else "en el objetivo"
+        note = f"{active} · BTC {gap} · {int(seconds_left)} s restantes"
+        if source != "KALSHI LIVE":
+            note += " · Referencia Coinbase"
+        if not state.get("position_open"):
+            note += " · Sin confirmación de entrada"
+        state.update(target_status=label, target_note=note, retention_warning=note)
+        if not state.get("position_open"):
+            state["opening_conflict"] = note
+
     if state.get("position_open"):
+        if candidate in (None, active):
+            assess_target()
         clear_pending()
         return
     if active in ("UP", "DOWN") and candidate is None:
         clear_pending()
-        state["opening_conflict"] = f"Señal {active} sin respaldo actual"
-        state["retention_warning"] = state["opening_conflict"]
+        state["opening_conflict"] = "Esperando confirmación de entrada"
+        assess_target()
         return
     if active in ("UP", "DOWN") and candidate == active:
         clear_pending()
@@ -761,6 +788,7 @@ def _confirmation_without_trace(state, candidate, market, seconds_left, now, sig
         if prior is None or sign*(price-prior["price"]) < -max(0.01, 0.10*atr):
             state["opening_conflict"] = "Esperando respaldo actual de " + active
             state["retention_warning"] = state["opening_conflict"]
+            assess_target()
             return
         state["entry_signal_ready"] = True
         return
@@ -1502,13 +1530,15 @@ class Bot:
             if not self.positions() and self.close_requested:
                 self.close_requested=False
             self.snapshot={'status':'ACTIVO' if self.running else 'PAUSADO','message':message,
-                           'mode':'','signal':active if state.get('entry_signal_ready') else None,
+                           'mode':'','signal':active if (state.get('entry_signal_ready') or
+                               state.get('target_status') in ('A FAVOR','MARGEN CORTO')) else None,
                            'signal_reason':state.get('opening_conflict') if not had_position else 'Gestión de posición abierta.','candidate':sig.get('candidate'),
                            'first_signal':state.get('first_direction'),'market':market,'seconds_left':remaining,
                            'price':sig['price'],'source':sig['price_source'],'quality':sig['quality'],
                            'rsi':sig['rsi'],'ema':sig['ema'],'metrics':clean_json(sig),'updated':stamp(),
                            'book':book,'target':engine.get_target_from_market(market),
                            'price_chart':round_price_chart(market,sig,self.snapshot.get('price_chart')),
+                           'target_status':state.get('target_status'), 'target_note':state.get('target_note'),
                            'signal_ready':bool(state.get('entry_signal_ready')), 'retention':state.get('retention_warning')}
 
     def loop(self):
@@ -1518,7 +1548,7 @@ class Bot:
             except Exception as e:
                 with self.lock:
                     message = str(e) if isinstance(e, KalshiAPIError) else f'{type(e).__name__}: {e}'
-                    self.snapshot.update(status='SIN DATOS',message=message,signal=None,signal_ready=False,signal_reason=message,book=None)
+                    self.snapshot.update(status='SIN DATOS',message=message,signal=None,target_status=None,target_note=None,retention=None,signal_ready=False,signal_reason=message,book=None)
             try:
                 self._resolve_signal_results()
             except Exception:
@@ -3388,7 +3418,7 @@ function updateRadarPosition(snapshot,net,netAtTarget){
 let settingsSignature='';
 function update(s){current=s;const fresh=s.updated&&Date.now()-Date.parse(s.updated)<15000&&s.status!=='SIN DATOS',active=fresh?s.signal:null;
 const entryStatus=!(s.execution_mode==='practice')?'SIN CONEXIÓN A KALSHI':s.running?'ACTIVO':'ENTRADAS PAUSADAS';
-setText($('#status'),entryStatus);setText($('#sideStatus'),entryStatus);$('#radar').classList.toggle('paused',!fresh);showRadarSignal(active);setText($('#signalValidity'),active&&s.signal_ready?'CONFIRMADA':'EN REVISIÓN');setText($('#activeSignal'),active||'ESPERANDO');setText($('#firstSignal'),s.first_signal||'—');setText($('#marketLabel'),fresh?(s.book?.source==='websocket'?' · WEBSOCKET ACTIVO':' · DATOS ACTIVOS'):' · SIN DATOS');setText($('#feedStatus'),fresh?'● Mercado conectado':'● Esperando datos');const linked=(s.execution_mode==='practice');
+setText($('#status'),entryStatus);setText($('#sideStatus'),entryStatus);$('#radar').classList.toggle('paused',!fresh);showRadarSignal(active);setText($('#signalValidity'),active&&s.signal_ready?'CONFIRMADA':(active&&s.target_status||'EN REVISIÓN'));setText($('#activeSignal'),active||'ESPERANDO');setText($('#firstSignal'),s.first_signal||'—');setText($('#marketLabel'),fresh?(s.book?.source==='websocket'?' · WEBSOCKET ACTIVO':' · DATOS ACTIVOS'):' · SIN DATOS');setText($('#feedStatus'),fresh?'● Mercado conectado':'● Esperando datos');const linked=(s.execution_mode==='practice');
 const pauseDetails=linked&&!s.running&&s.pause_reason?s.pause_reason+' · ':'';
 const positionDetails=linked&&!s.running&&s.positions.length?'Posición abierta registrada · ':'';
 setText($('#liveMessage'),''+pauseDetails+positionDetails+s.message);$('#start').disabled=!!pending||!linked;setText($('#executionModeLabel'),'● BTC');setText($('#executionFooter'),s.mode||'BTC');setText($('#accountTypeLabel'),'Mercado BTC');$('#positionNote').dataset.connected=String(linked);
@@ -3444,6 +3474,8 @@ function tick(){
     setText($('#signalTitle'),'ESPERANDO DATOS');
     setText($('#signalDirection'),'—');
     setText($('#signalDetail'),'Esperando la nueva ronda');
+    setText($('#radarNotice'),'Esperando la nueva ronda');
+    if(current?.target_note && current.message===current.target_note) setText($('#liveMessage'),'Esperando la nueva ronda');
     setText($('#signalFirst'),'—');
     setText($('#firstSignal'),'—');
     if(/Señal (UP|DOWN) confirmada/.test(current?.message||'')) setText($('#liveMessage'),'Esperando la nueva ronda');
@@ -3454,6 +3486,14 @@ function tick(){
     setText($('#signalTitle'),'ESPERANDO DATOS');
     setText($('#signalDetail'),'Esperando datos actuales de la ronda');
     setText($('#marketLabel'),' · DATOS ATRASADOS');
+    setText($('#radarNotice'),'Esperando datos vigentes');
+    setText($('#signalValidity'),'EN REVISIÓN');
+    if(current?.target_note){
+      setText($('#signalTitle'),'ESPERANDO DATOS');
+      setText($('#signalDirection'),'—');
+      setText($('#signalDetail'),'Esperando datos vigentes');
+      if(current.message===current.target_note) setText($('#liveMessage'),'Esperando datos vigentes');
+    }
     setText($('#activeSignal'),'ESPERANDO');
     $('#radar').classList.add('paused');
     showRadarSignal(null);
@@ -3657,6 +3697,8 @@ class Controller:
             result.pop(key, None)
         result['quality'] = ('SEÑAL CONFIRMADA' if result.get('signal_ready') and result.get('signal')
                              else result.get('signal_reason') or 'ANALIZANDO MERCADO')
+        if result.get('target_note'):
+            result['quality'] = result['target_note']
         for event in result.get('events', []):
             if isinstance(event.get('message'), str):
                 event['message'] = event['message'].replace('Esperando señal vigente y UT a favor.', 'Esperando señal vigente.').replace('UT + IMPULSO RÁPIDO', 'SEÑAL CONFIRMADA').replace('esperando UT a favor o datos válidos', 'esperando condiciones de entrada')
