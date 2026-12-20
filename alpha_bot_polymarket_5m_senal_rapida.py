@@ -34,12 +34,12 @@ from urllib.parse import quote
 from datetime import datetime, timezone
 NEW_ROUND_WAIT = 8
 NEW_ENTRY_LOCK = 75
-SIGNAL_CONFIRM_READINGS = 2
+SIGNAL_CONFIRM_READINGS = 3
 SIGNAL_CONFIRM_INTERVAL = 2.0
 SIGNAL_CONFIRM_MAX_GAP = 10.0
 LIVE_PRICE_MAX_AGE = 30.0
 _PRICE_OBSERVATIONS = threading.local()
-SIGNAL_ENGINE_REVISION = "btc_signal_v463_round_confirmation"
+SIGNAL_ENGINE_REVISION = "btc15_v36_persistence"
 
 def _valid_live_observation(price, observed_at, source):
     value = float(price)
@@ -621,7 +621,7 @@ def _direction_evidence(signal):
     return families
 
 def _direction_consistent(candidate, signal, active=None):
-    """Single policy for entry and reversal, using nonduplicated families.
+    """Compare technical evidence for a candidate.
 
     Reversal requires stronger consensus than first entry; a transient
     oscillation cannot override a previously confirmed signal.
@@ -632,7 +632,7 @@ def _direction_consistent(candidate, signal, active=None):
     agree = sum(v == candidate for v in families.values())
     oppose = len(families) - agree
     if active in ("UP", "DOWN") and active != candidate:
-        return agree >= 3 and agree > oppose
+        return agree >= 3 and oppose == 0
     return agree >= 3 and agree > oppose
 
 def _round_opening_crosscheck(state, candidate, signal, market, now):
@@ -667,7 +667,7 @@ def _confirmation_without_trace(state, candidate, market, seconds_left, now, sig
     state["entry_signal_ready"] = False
     signal = signal or {}
     def clear_pending():
-        state.update(pending_direction=None, pending_count=0, pending_since=None,
+        state.update(confirm_ticks=[], pending_direction=None, pending_count=0, pending_since=None,
                      pending_last_at=None, pending_price_source=None,
                      last_confirmation_observed=None)
     if seconds_left is None or seconds_left <= 0:
@@ -677,12 +677,16 @@ def _confirmation_without_trace(state, candidate, market, seconds_left, now, sig
         return
     if signal.get("data_valid") is not True:
         clear_pending()
-        state["fresh_samples"] = []
+        state.update(fresh_samples=[], confirmed_source=None)
         state["opening_conflict"] = "Esperando datos válidos"
         return
-    if not _direction_consistent(candidate, signal, state.get("active_direction")):
+    conflict = candidate in ("UP", "DOWN") and not _direction_consistent(
+        candidate, signal, state.get("active_direction"))
+    if conflict:
         candidate = None
     candidate = _round_opening_crosscheck(state, candidate, signal, market, now)
+    if conflict:
+        state["opening_conflict"] = "Indicadores divididos, falta consenso"
     source = signal.get("price_source")
     observed = _plan_number(signal.get("price_observed_at"))
     price = _plan_number(signal.get("price"))
@@ -697,12 +701,16 @@ def _confirmation_without_trace(state, candidate, market, seconds_left, now, sig
              and 0 <= now.timestamp() - observed <= SIGNAL_CONFIRM_MAX_GAP)
     if not valid:
         clear_pending()
-        state["fresh_samples"] = []
+        state.update(fresh_samples=[], confirmed_source=None)
         state["opening_conflict"] = "Esperando lecturas actuales de esta ronda"
         return
+    if state.get("sample_source") != source:
+        clear_pending()
+        state.update(sample_source=source, fresh_samples=[], confirmed_source=None)
     last_by_source = state.setdefault("last_tick_by_source", {})
     last = last_by_source.get(source)
     if last and (observed < last[0] or (observed == last[0] and price != last[1])):
+        state.update(fresh_samples=[], confirmed_source=None)
         state["opening_conflict"] = "Lectura fuera de orden o contradictoria"
         clear_pending()
         return
@@ -716,58 +724,72 @@ def _confirmation_without_trace(state, candidate, market, seconds_left, now, sig
     _review_active_retention(state, signal, seconds_left, now)
     active = state.get("active_direction")
     if state.get("position_open"):
+        state["confirmed_source"] = None
         clear_pending()
         return
-    if active in ("UP", "DOWN") and candidate is None:
+    # Keep the first call for scoring. A withdrawn call needs full confirmation.
+    def hold(reason):
         clear_pending()
-        state["opening_conflict"] = f"Señal {active} sin respaldo actual"
-        state["retention_warning"] = state["opening_conflict"]
+        state.update(confirmed_source=None, opening_conflict=reason, retention_warning=reason)
+
+    if candidate not in ("UP","DOWN"):
+        hold(state.get("opening_conflict") or "Sin respaldo actual")
         return
-    if active in ("UP", "DOWN") and candidate == active:
-        clear_pending()
-        # Do not buy if the source changed, or the new round-local price
-        # is moving sharply against the confirmed side despite historical indicators.
-        sign = 1 if active == "UP" else -1
-        prior = next((x for x in samples if observed-x["at"] >= SIGNAL_CONFIRM_INTERVAL), None)
-        atr = _plan_number(signal.get("atr")) or 0.0
-        if prior is None or sign*(price-prior["price"]) < -max(0.01, 0.10*atr):
-            state["opening_conflict"] = "Esperando respaldo actual de " + active
-            state["retention_warning"] = state["opening_conflict"]
+    sign = 1 if candidate == "UP" else -1
+    atr = _plan_number(signal.get("atr"))
+    if not atr or atr <= 0:
+        hold("Esperando volatilidad válida")
+        return
+    if observed - opened.timestamp() < NEW_ROUND_WAIT:
+        hold("Leyendo el inicio de la ronda")
+        return
+    # Provisional ATR thresholds, not calibrated probabilities.
+    margin = sign * float(signal["distance"]) / atr
+    required_margin = .20 if seconds_left <= 180 else .10 if seconds_left <= 450 else .05
+    if margin < required_margin:
+        hold("BTC demasiado cerca del objetivo o del lado contrario a " + candidate)
+        return
+    impulse = signal.get("impulse_internal") or {}
+    if (impulse.get("reliable") and impulse.get("efficiency",1) < .25
+            and abs(margin) < .60):
+        hold("Precio lateral cerca del objetivo")
+        return
+    # Compare the live price only with observations from this source and round.
+    retreat = max(sign*(x["price"]-price) for x in samples)
+    if retreat >= .18*atr:
+        hold("Retroceso reciente contra " + candidate)
+        return
+    if (active == candidate and state.get("confirmed_source") == source
+            and len(samples) >= 2 and observed - samples[0]["at"] >= SIGNAL_CONFIRM_INTERVAL):
+        if sign*(price-samples[0]["price"]) < -.08*atr:
+            hold("El movimiento perdió fuerza para " + candidate)
             return
-        state["entry_signal_ready"] = True
-        return
-    if candidate not in ("UP", "DOWN"):
         clear_pending()
+        state.update(entry_signal_ready=True, opening_conflict=None, retention_warning=None)
         return
-    if state.get("pending_since") is not None and observed-state["pending_since"] > SIGNAL_CONFIRM_MAX_GAP:
-        clear_pending()
-    if active in ("UP", "DOWN"):
-        state["retention_warning"] = f"Confirmando giro a {candidate}"
+
+    state["confirmed_source"] = None
+    reversal = active in ("UP","DOWN") and active != candidate
+    needed = SIGNAL_CONFIRM_READINGS + int(reversal)
     previous = state.get("last_confirmation_observed")
     if (state.get("pending_direction") != candidate or state.get("pending_price_source") != source
-            or previous is None or observed-previous > SIGNAL_CONFIRM_MAX_GAP
-            or observed < previous):
+            or previous is None or not 0 <= observed-previous <= SIGNAL_CONFIRM_MAX_GAP):
         clear_pending()
-        state.update(pending_direction=candidate, pending_count=1, pending_since=observed,
-                     pending_last_at=observed, pending_price_source=source,
-                     last_confirmation_observed=observed, pending_start_price=price)
-        state["opening_conflict"] = "Confirmando " + candidate + " con lecturas de la ronda"
+        state.update(pending_direction=candidate, pending_price_source=source, confirm_ticks=[])
+    ticks = [x for x in state.get("confirm_ticks",[]) if 0 <= observed-x[0] <= 20]
+    if not ticks or observed-ticks[-1][0] >= SIGNAL_CONFIRM_INTERVAL:
+        ticks.append([observed, price])
+    state.update(confirm_ticks=ticks, pending_count=len(ticks), pending_since=ticks[0][0],
+                 pending_last_at=ticks[-1][0], last_confirmation_observed=ticks[-1][0])
+    move = sign*(price-ticks[0][1])
+    path = sum(abs(y[1]-x[1]) for x,y in zip(ticks,ticks[1:])) + abs(price-ticks[-1][1])
+    threshold = max(.05, atr*(.09 if reversal else .05))
+    if len(ticks) < needed or move < threshold or move < .45*path:
+        reason = (f"Confirmando {candidate} · {len(ticks)}/{needed}" if len(ticks)<needed
+                  else f"Falta movimiento sostenido para {candidate}")
+        state.update(opening_conflict=reason, retention_warning=reason)
         return
-    if observed-previous >= SIGNAL_CONFIRM_INTERVAL:
-        state["pending_count"] += 1
-        state["pending_last_at"] = observed
-        state["last_confirmation_observed"] = observed
-    sign = 1 if candidate == "UP" else -1
-    local_move = sign*(price-state["pending_start_price"])
-    if (state["pending_count"] < SIGNAL_CONFIRM_READINGS
-            or observed-state["pending_since"] < SIGNAL_CONFIRM_INTERVAL
-            or local_move <= 0):
-        state["opening_conflict"] = "Confirmando " + candidate + " con movimiento en esta ronda"
-        # Restart after the corroboration window to avoid indefinitely comparing
-        # new prices with an old observation.
-        if observed-state["pending_since"] >= SIGNAL_CONFIRM_MAX_GAP:
-            clear_pending()
-        return
+    state["confirmed_source"] = source
     if state.get("first_direction") is None:
         state.update(first_direction=candidate, first_signal_time=now, first_signal_seconds=seconds_left,
                      first_signal_price=get_yes_ask(market) if candidate == "UP" else get_no_ask(market))
@@ -1323,6 +1345,9 @@ class Bot:
             ticker TEXT PRIMARY KEY, direction TEXT NOT NULL, close_at REAL NOT NULL,
             result TEXT, checked_at REAL NOT NULL DEFAULT 0)""")
 
+        self.db.execute("""CREATE TABLE IF NOT EXISTS signal_versions (
+            ticker TEXT PRIMARY KEY, revision TEXT NOT NULL)""")
+
     def _resolve_signal_results(self):
         # Poll only expired rounds, without affecting the trading path on API errors.
         now=time.time()
@@ -1347,7 +1372,8 @@ class Bot:
         wins,losses,pending=self.db.execute("""SELECT
             COALESCE(SUM(CASE WHEN (direction='UP' AND result='yes') OR (direction='DOWN' AND result='no') THEN 1 ELSE 0 END),0),
             COALESCE(SUM(CASE WHEN (direction='UP' AND result='no') OR (direction='DOWN' AND result='yes') THEN 1 ELSE 0 END),0),
-            COALESCE(SUM(CASE WHEN result IS NULL THEN 1 ELSE 0 END),0) FROM signal_results""").fetchone()
+            COALESCE(SUM(CASE WHEN result IS NULL THEN 1 ELSE 0 END),0) FROM signal_results
+            JOIN signal_versions USING(ticker) WHERE revision=?""",(SIGNAL_ENGINE_REVISION,)).fetchone()
         return dict(wins=wins,losses=losses,pending=pending)
 
     def step(self):
@@ -1415,8 +1441,11 @@ class Bot:
             if state.get('first_direction') in ('UP','DOWN'):
                 close_at=pd.to_datetime(market.get('close_time'),utc=True,errors='coerce')
                 if not pd.isna(close_at):
-                    self.db.execute('INSERT OR IGNORE INTO signal_results(ticker,direction,close_at) VALUES (?,?,?)',
+                    inserted=self.db.execute('INSERT OR IGNORE INTO signal_results(ticker,direction,close_at) VALUES (?,?,?)',
                                     (market['ticker'],state['first_direction'],close_at.timestamp()))
+                    if inserted.rowcount == 1:
+                        self.db.execute('INSERT INTO signal_versions VALUES (?,?)',
+                                        (market['ticker'],SIGNAL_ENGINE_REVISION))
             self.db.commit()
             active=state.get('active_direction')
             had_position=bool(self.positions())
@@ -1445,7 +1474,8 @@ class Bot:
             if not self.positions() and self.close_requested:
                 self.close_requested=False
             self.snapshot={'status':'ACTIVO' if self.running else 'PAUSADO','message':message,
-                           'mode':'','signal':active,'candidate':sig.get('candidate'),
+                           'mode':'','signal':active if state.get('entry_signal_ready') else None,
+                           'signal_reason':state.get('opening_conflict') if not had_position else 'Gestión de posición abierta.','candidate':sig.get('candidate'),
                            'first_signal':state.get('first_direction'),'market':market,'seconds_left':remaining,
                            'price':sig['price'],'source':sig['price_source'],'quality':sig['quality'],
                            'rsi':sig['rsi'],'ema':sig['ema'],'metrics':clean_json(sig),'updated':stamp(),
@@ -1460,7 +1490,7 @@ class Bot:
             except Exception as e:
                 with self.lock:
                     message = str(e) if isinstance(e, KalshiAPIError) else f'{type(e).__name__}: {e}'
-                    self.snapshot.update(status='SIN DATOS',message=message,signal=None,book=None)
+                    self.snapshot.update(status='SIN DATOS',message=message,signal=None,signal_ready=False,signal_reason=message,book=None)
             try:
                 self._resolve_signal_results()
             except Exception:
@@ -3256,8 +3286,8 @@ function updateGoalRing(stats){
   indicator.style.setProperty('--ring-color',total?'#39e6a0':'var(--gold)');
   indicator.querySelector('.ring-progress').style.background=total?'conic-gradient(#39e6a0 '+progress+'%, #ef5350 '+progress+'%)':'';
   setText($('.mini-radar strong'),total?progress.toFixed(0)+'%':'—');
-  setText($('#goalAmount'),total?'WIN '+progress.toFixed(0)+'% · LOSS '+(100-progress).toFixed(0)+'%': 'WIN 0 · LOSS 0');
-  setText($('#goalStatus'),'EFECTIVIDAD');
+  setText($('#goalAmount'),wins+' aciertos · '+losses+' fallos · '+Number(stats?.pending||0)+' pend.');
+  setText($('#goalStatus'),'EFECTIVIDAD V36');
   indicator.title='Primera señal por ronda · WIN: '+wins+' · LOSS: '+losses+' · Pendientes: '+Number(stats?.pending||0);
 }
 function showRadarSignal(signal){
@@ -3330,7 +3360,7 @@ function updateRadarPosition(snapshot,net,netAtTarget){
 let settingsSignature='';
 function update(s){current=s;const fresh=s.updated&&Date.now()-Date.parse(s.updated)<15000&&s.status!=='SIN DATOS',active=fresh?s.signal:null;
 const entryStatus=!(s.execution_mode==='practice')?'SIN CONEXIÓN A KALSHI':s.running?'ACTIVO':'ENTRADAS PAUSADAS';
-setText($('#status'),entryStatus);setText($('#sideStatus'),entryStatus);$('#radar').classList.toggle('paused',!fresh);showRadarSignal(active);setText($('#signalValidity'),s.signal_ready?'CONFIRMADA':'EN REVISIÓN');setText($('#activeSignal'),active||'ESPERANDO');setText($('#firstSignal'),s.first_signal||'—');setText($('#marketLabel'),fresh?(s.book?.source==='websocket'?' · WEBSOCKET ACTIVO':' · DATOS ACTIVOS'):' · SIN DATOS');setText($('#feedStatus'),fresh?'● Mercado conectado':'● Esperando datos');const linked=(s.execution_mode==='practice');
+setText($('#status'),entryStatus);setText($('#sideStatus'),entryStatus);$('#radar').classList.toggle('paused',!fresh);showRadarSignal(active);setText($('#signalValidity'),active&&s.signal_ready?'CONFIRMADA':'EN REVISIÓN');setText($('#activeSignal'),active||'ESPERANDO');setText($('#firstSignal'),s.first_signal||'—');setText($('#marketLabel'),fresh?(s.book?.source==='websocket'?' · WEBSOCKET ACTIVO':' · DATOS ACTIVOS'):' · SIN DATOS');setText($('#feedStatus'),fresh?'● Mercado conectado':'● Esperando datos');const linked=(s.execution_mode==='practice');
 const pauseDetails=linked&&!s.running&&s.pause_reason?s.pause_reason+' · ':'';
 const positionDetails=linked&&!s.running&&s.positions.length?'Posición abierta registrada · ':'';
 setText($('#liveMessage'),''+pauseDetails+positionDetails+s.message);$('#start').disabled=!!pending||!linked;setText($('#executionModeLabel'),'● BTC');setText($('#executionFooter'),s.mode||'BTC');setText($('#accountTypeLabel'),'Mercado BTC');$('#positionNote').dataset.connected=String(linked);
@@ -3378,7 +3408,11 @@ function tick(){
   const remaining=sec===null?'—':String(Math.floor(sec/60)).padStart(2,'0')+':'+String(sec%60).padStart(2,'0');
   setText($('#roundClock'),remaining+' / 15:00');
   setText($('#chartRoundClock'),remaining);
-  if(current?.updated&&now-Date.parse(current.updated)>15000){
+  if(current?.updated&&(now-Date.parse(current.updated)>15000 || (m && now>=Date.parse(m.close_time)))){
+    setText($('#signalValidity'),'EN REVISIÓN');
+    setText($('#signalDirection'),'—');
+    setText($('#signalTitle'),'ESPERANDO DATOS');
+    setText($('#signalDetail'),'Esperando datos actuales de la ronda');
     setText($('#marketLabel'),' · DATOS ATRASADOS');
     setText($('#activeSignal'),'ESPERANDO');
     $('#radar').classList.add('paused');
@@ -3581,7 +3615,8 @@ class Controller:
         # Strategy inputs remain server-side, never sent to the terminal.
         for key in ('rsi', 'ema', 'metrics', 'candidate'):
             result.pop(key, None)
-        result['quality'] = ('SEÑAL CONFIRMADA' if result.get('signal_ready') else 'SEÑAL EN REVISIÓN') if result.get('signal') in ('UP', 'DOWN') else 'ANALIZANDO MERCADO'
+        result['quality'] = ('SEÑAL CONFIRMADA' if result.get('signal_ready') and result.get('signal')
+                             else result.get('signal_reason') or 'ANALIZANDO MERCADO')
         for event in result.get('events', []):
             if isinstance(event.get('message'), str):
                 event['message'] = event['message'].replace('Esperando señal vigente y UT a favor.', 'Esperando señal vigente.').replace('UT + IMPULSO RÁPIDO', 'SEÑAL CONFIRMADA').replace('esperando UT a favor o datos válidos', 'esperando condiciones de entrada')
