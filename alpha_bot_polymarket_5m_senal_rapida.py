@@ -39,7 +39,7 @@ SIGNAL_CONFIRM_INTERVAL = 2.0
 SIGNAL_CONFIRM_MAX_GAP = 10.0
 LIVE_PRICE_MAX_AGE = 30.0
 _PRICE_OBSERVATIONS = threading.local()
-SIGNAL_ENGINE_REVISION = "btc_188_sim39"
+SIGNAL_ENGINE_REVISION = "btc_188_structure_flow_v1"
 
 def _valid_live_observation(price, observed_at, source):
     value = float(price)
@@ -908,6 +908,20 @@ def _reset_withdrawal(state):
     state.update(withdraw_direction=None, withdraw_source=None, withdraw_count=0,
                  withdraw_since=None, withdraw_last_at=None, retention_warning=None)
 
+def _review_active_retention(state, signal, seconds_left, now):
+    """Report weakening without silently withdrawing a confirmed direction.
+
+    Direction changes are handled by the same confirmation path as entries.
+    """
+    side = state.get("active_direction")
+    if side not in ("UP", "DOWN"):
+        _reset_withdrawal(state)
+        return
+    support, contrary = _retention_assessment(state, signal)
+    _reset_withdrawal(state)
+    if contrary > support and contrary >= 2:
+        state["retention_warning"] = side + " PERDIENDO FUERZA • REEVALUANDO RESPALDO"
+
 def _direction_evidence(signal):
     """Independent evidence families; price relative to target is NOT a trend vote."""
     if not isinstance(signal, dict) or signal.get("data_valid") is False:
@@ -972,7 +986,7 @@ def _round_opening_crosscheck(state, candidate, signal, market, now):
     return candidate
 
 def _confirmation_without_trace(state, candidate, market, seconds_left, now, signal=None):
-    """Lock the first confirmed direction until the ticker expires."""
+    """Keep the first signal for history and confirm reversals before entry."""
     state["entry_signal_ready"] = False
     signal = signal or {}
     def clear_pending():
@@ -989,14 +1003,9 @@ def _confirmation_without_trace(state, candidate, market, seconds_left, now, sig
         state["fresh_samples"] = []
         state["opening_conflict"] = "Esperando datos válidos"
         return
-    fixed = state.get("first_direction")
-    if fixed in ("UP","DOWN"):
-        state.update(active_direction=fixed, opening_conflict=None)
-        _reset_withdrawal(state)
-    elif not _direction_consistent(candidate, signal, state.get("active_direction")):
+    if not _direction_consistent(candidate, signal, state.get("active_direction")):
         candidate = None
-    if not fixed:
-        candidate = _round_opening_crosscheck(state, candidate, signal, market, now)
+    candidate = _round_opening_crosscheck(state, candidate, signal, market, now)
     source = signal.get("price_source")
     observed = _plan_number(signal.get("price_observed_at"))
     price = _plan_number(signal.get("price"))
@@ -1027,11 +1036,27 @@ def _confirmation_without_trace(state, candidate, market, seconds_left, now, sig
     if not samples or observed > samples[-1]["at"]:
         samples.append({"at":observed,"price":price,"source":source})
     state["fresh_samples"] = samples[-12:]
+    _review_active_retention(state, signal, seconds_left, now)
+    active = state.get("active_direction")
     if state.get("position_open"):
         clear_pending()
         return
-    if fixed in ("UP", "DOWN"):
+    if active in ("UP", "DOWN") and candidate is None:
         clear_pending()
+        state["opening_conflict"] = f"Señal {active} sin respaldo actual"
+        state["retention_warning"] = state["opening_conflict"]
+        return
+    if active in ("UP", "DOWN") and candidate == active:
+        clear_pending()
+        # Do not buy if the source changed, or the new round-local price
+        # is moving sharply against the confirmed side despite historical indicators.
+        sign = 1 if active == "UP" else -1
+        prior = next((x for x in samples if observed-x["at"] >= SIGNAL_CONFIRM_INTERVAL), None)
+        atr = _plan_number(signal.get("atr")) or 0.0
+        if prior is None or sign*(price-prior["price"]) < -max(0.01, 0.10*atr):
+            state["opening_conflict"] = "Esperando respaldo actual de " + active
+            state["retention_warning"] = state["opening_conflict"]
+            return
         state["entry_signal_ready"] = True
         return
     if candidate not in ("UP", "DOWN"):
@@ -1039,6 +1064,8 @@ def _confirmation_without_trace(state, candidate, market, seconds_left, now, sig
         return
     if state.get("pending_since") is not None and observed-state["pending_since"] > SIGNAL_CONFIRM_MAX_GAP:
         clear_pending()
+    if active in ("UP", "DOWN"):
+        state["retention_warning"] = f"Confirmando giro a {candidate}"
     previous = state.get("last_confirmation_observed")
     if (state.get("pending_direction") != candidate or state.get("pending_price_source") != source
             or previous is None or observed-previous > SIGNAL_CONFIRM_MAX_GAP
@@ -1071,58 +1098,10 @@ def _confirmation_without_trace(state, candidate, market, seconds_left, now, sig
                  opening_conflict=None, retention_warning=None)
     clear_pending()
 
-
-def _projection39(df, price, target, seconds_left, flow):
-    # Momentum uses only completed one-minute candles, anchored to the live price.
-    result = dict(ready=False, flow=flow, votes=0, reason="Esperando 31 velas completas")
-    if target is None or not seconds_left or seconds_left <= 0:
-        result['reason']="Esperando target y tiempo válidos"
-        return result
-    history=df.iloc[:-1].tail(31)
-    if len(history)<31 or not history.time.diff().dropna().eq(pd.Timedelta(minutes=1)).all():
-        return result
-    x=history.close.to_numpy(dtype=float)
-    if not np.isfinite(x).all() or not all(math.isfinite(float(z)) and z>0 for z in [price,target,seconds_left]):
-        return result
-    d=np.diff(x)
-    sigma=max(.01, float(np.sqrt(.65*np.mean(d[-10:]**2)+.35*np.mean(d**2))))
-    moves={str(n):float(x[-1]-x[-1-n]) for n in (1,5,10,30)}
-    velocity=sum(w*moves[str(n)]/n for w,n in zip((.35,.30,.20,.15),(1,5,10,30)))
-    minutes=seconds_left/60
-    drift=float(np.clip(velocity,-sigma,sigma))*3*(-math.expm1(-minutes/3))
-    close=float(price+drift)
-    gap=close-target
-    result.update(ready=True,moves=moves,sigma=sigma,close=close,gap=gap,
-                  required=(target-price)/seconds_left,
-                  model='UP' if gap>0 else 'DOWN' if gap<0 else None,
-                  target_side='UP' if price>target else 'DOWN' if price<target else None,
-                  reason=None)
-    return result
-
-def _consensus39(sig):
-    info=sig['projection39']
-    if not info['ready']:
-        sig['candidate']=None
-        return
-    side=sig.get('candidate')
-    ref=side or info['model']
-    info['reference']=ref
-    info['votes']=sum(bool(ref and info[k]==ref) for k in ('model','target_side','flow'))
-    if not side:
-        info['reason']='Sin candidata del 188'
-    elif info['votes'] != 3:
-        info['reason']='Esperando 3/3 para '+side
-        sig['candidate']=None
-    else:
-        info['reason']='Coincidencia 3/3 · '+side
-
 def _execution_signal(df, target, seconds_left, live_price, source, market=None, ut_live_price=None):
     """Señal oficial de ejecución: cerebro BTC Signal 188 (estructura, niveles y flujo)."""
     ut_direction = _round_ut_direction(df, ut_live_price, market)
     sig = _signal_engine_without_trace(df, target, seconds_left, live_price, whale=_recent_flow())
-    flow=sig['flow_context_internal']
-    sig['projection39']=_projection39(df,sig['price'],target,seconds_left,flow['direction'] if flow['valid'] else None)
-    _consensus39(sig)
     sig.update(ut_direction=ut_direction, ut_replaced=None)
     sig.update(price_source=source, data_valid=True, engine_revision=SIGNAL_ENGINE_REVISION)
     sig["price_observed_at"] = (getattr(_PRICE_OBSERVATIONS, "values", {}).get(source)
@@ -1419,7 +1398,7 @@ class Bot:
         self.lock = threading.RLock()
         self.stop_event = threading.Event()
         self.feed = feed or MarketData()
-        self.db = sqlite3.connect(str(db_path or ROOT/'data'/'alpha_sim39.sqlite3'), check_same_thread=False)
+        self.db = sqlite3.connect(str(db_path or os.environ.get('ALPHA_DB',ROOT/'data'/'alpha.sqlite3')), check_same_thread=False)
         self.db.row_factory = sqlite3.Row
         self.db.execute('PRAGMA journal_mode=WAL')
         self.db.executescript('''
@@ -1656,7 +1635,7 @@ class Bot:
     def _execute_entry(self,market,book,side,quantity,price,fee,cost,signal,routes):
         if not entry_window_allowed(market,self.settings) or engine.get_seconds_remaining(market)<=0:
             return 'Fuera de ventana de entrada.'
-        evidence=dumps({'projection39':signal.get('projection39'),'martingale_level':self.martingale_plan()['level'],'client_order_id':str(time.time_ns())})
+        evidence=dumps({'martingale_level':self.martingale_plan()['level'],'client_order_id':str(time.time_ns())})
         self.db.execute('INSERT INTO trades(ticker,side,quantity,entry,entry_fee,opened,tp_pct,sl_pct,entry_evidence) VALUES (?,?,?,?,?,?,?,?,?)',(market['ticker'],side,quantity,price,fee,stamp(),self.settings['take_profit_pct'],self.settings['stop_loss_pct'],evidence))
         self.event('COMPRA',f'{side} · {quantity} contratos · {price:.2f}¢')
         return 'Compra registrada.'
@@ -2115,7 +2094,6 @@ class AccountMarketData(MarketData):
 class ConnectedBot(Bot):
     """Separate account ledger. Only confirmed exchange fills create/close trades."""
     def __init__(self,db_path,account):
-        raise RuntimeError('Simulador sin conexión a cuentas reales')
         self.credentials_lock = threading.RLock()
         self.auth_error = None
         self.account=account;self.account_cash=account.balance();self.balance_at=time.monotonic()
@@ -2161,7 +2139,6 @@ class ConnectedBot(Bot):
         resting=self.account.pages('/portfolio/orders','orders',{'ticker':ticker,'status':'resting'})
         if resting:raise ValueError('Hay órdenes abiertas en ese mercado; no se mezclan con las órdenes de JC.')
     def _intent(self,action,side,ticker,count,limit,plan):
-        raise RuntimeError('Órdenes reales deshabilitadas')
         import uuid
         if self.pending_orders():raise ValueError('Esperando confirmación de la orden anterior.')
         client_id=str(uuid.uuid4());yes_price=limit if side=='UP' else 100-limit
@@ -2372,7 +2349,6 @@ class ConnectedBot(Bot):
 
 
 def _portal_connect(root, client, cash):
-    raise RuntimeError('Simulador sin conexión a cuentas reales')
     """Keep the authenticated portal member's ledger when their key changes."""
     with root.lock:
         registry = getattr(root, 'connected_accounts', {})
@@ -2491,7 +2467,6 @@ def _lock_kalshi_file(path):
 
 
 def _connect_kalshi(controller,payload):
-    raise RuntimeError('Simulador sin conexión a cuentas reales')
     raise ValueError("Esta versión solo admite operaciones de prueba.")
     if time.monotonic()<getattr(controller,'connect_retry_at',0):
         raise ValueError(f'Espera {math.ceil(controller.connect_retry_at-time.monotonic())} segundos antes de volver a conectar (HTTP 429).')
@@ -3061,8 +3036,6 @@ window.addEventListener('DOMContentLoaded',function(){var a=document.querySelect
 </div>
 </article>
 <article class="panel">
-<h2>Proyección BTC · 15 min</h2>
-<div id="projection39" style="white-space:pre-line;line-height:1.6;font-size:13px;color:#bcd6ed;padding:6px 0 12px">Esperando datos</div>
 <h2>Posición</h2>
 <div class="position">
 <div class="position-money">
@@ -3679,15 +3652,6 @@ function updateRadarPosition(snapshot,net,netAtTarget){
 }
 let settingsSignature='';
 function update(s){current=s;const fresh=s.updated&&Date.now()-Date.parse(s.updated)<15000&&s.status!=='SIN DATOS',active=fresh?s.signal:null;
-const q39=fresh?s.projection39:null;
-setText($('#projection39'),q39?.ready?[
-  'Cierre estimado $'+q39.close.toFixed(2)+' · '+(q39.model||'—'),
-  'Para cruzar el target '+q39.required.toFixed(2)+' $/s',
-  'Volatilidad 1m $'+q39.sigma.toFixed(2),
-  'Cambio en USD · '+[1,5,10,30].map(n=>n+'m '+q39.moves[n].toFixed(1)).join(' / '),
-  'Modelo '+(q39.model||'—')+' · Target '+(q39.target_side||'—')+' · Flujo '+(q39.flow||'—'),
-  q39.votes+'/3 para '+(q39.reference||'—')+' · '+q39.reason
-].join('\n'):(q39?.reason||'Esperando datos'));
 const entryStatus=!(s.execution_mode==='practice')?'SIN CONEXIÓN A KALSHI':s.running?'ACTIVO':'ENTRADAS PAUSADAS';
 setText($('#status'),entryStatus);setText($('#sideStatus'),entryStatus);$('#radar').classList.toggle('paused',!fresh);showRadarSignal(active);setText($('#signalValidity'),s.signal_ready?'CONFIRMADA':'EN REVISIÓN');setText($('#activeSignal'),active||'ESPERANDO');setText($('#firstSignal'),s.first_signal||'—');setText($('#marketLabel'),fresh?(s.book?.source==='websocket'?' · WEBSOCKET ACTIVO':' · DATOS ACTIVOS'):' · SIN DATOS');setText($('#feedStatus'),fresh?'● Mercado conectado':'● Esperando datos');const linked=(s.execution_mode==='practice');
 const pauseDetails=linked&&!s.running&&s.pause_reason?s.pause_reason+' · ':'';
@@ -3937,9 +3901,6 @@ class Controller:
         if getattr(self.bot, 'auth_error', None):
             result['connection'].update(message=self.bot.auth_error, state='error')
         result.update(mode='',execution_mode='practice',account_balance=None)
-        result['projection39']=(result.get('metrics') or {}).get('projection39')
-        if result['projection39'] and result.get('first_signal') in ('UP','DOWN'):
-            result['projection39']=dict(result['projection39'],reason='Primera señal fija · '+result['first_signal'])
         # Strategy inputs remain server-side, never sent to the terminal.
         for key in ('rsi', 'ema', 'metrics', 'candidate'):
             result.pop(key, None)
@@ -4035,7 +3996,7 @@ def _runtime_registry():
 
 def _shared_runtime_bot(db_path=None):
     db=Path(db_path or os.environ.get('ALPHA_DB',ROOT/'data'/'alpha.sqlite3'))
-    db=db.with_name(db.stem+'_practice300_39'+db.suffix)
+    db=db.with_name(db.stem+'_practice300_v34_reset1'+db.suffix)
     db=db.resolve()
     key=str(db)
     registry=_runtime_registry()
