@@ -86,25 +86,73 @@ class Feed:
         self.last_access=time.time()
         self.refresh_event=threading.Event();self.last_refresh_request=0
         self.result_cache={};self.result_checks={}
+        self.ws_quotes={};self.ws_tickers=();self.ws_lock=threading.Lock();self.ws_enabled=bool(os.getenv('KALSHI_API_KEY_ID') and (os.getenv('KALSHI_PRIVATE_KEY') or os.getenv('KALSHI_PRIVATE_KEY_PATH')));self.http_rows={};self.http_at=0
+        if start and self.ws_enabled:
+            threading.Thread(target=self.ws_loop,daemon=True).start()
         if start:
             self.thread=threading.Thread(target=self.loop,daemon=True);self.thread.start()
             self.spot_thread=threading.Thread(target=self.spot_loop,daemon=True);self.spot_thread.start()
+    def ws_loop(self):
+        delay=2
+        while True:
+            sock=None
+            try:
+                import websocket, base64
+                from cryptography.hazmat.primitives import hashes, serialization
+                from cryptography.hazmat.primitives.asymmetric import padding
+                key=os.getenv('KALSHI_PRIVATE_KEY')
+                if not key:key=open(os.environ['KALSHI_PRIVATE_KEY_PATH'],'rb').read().decode()
+                private=serialization.load_pem_private_key(key.replace('\\n','\n').encode(),password=None)
+                with self.ws_lock: tickers=self.ws_tickers
+                if not tickers or time.time()-self.last_access>120:
+                    time.sleep(2);continue
+                stamp=str(int(time.time()*1000));path='/trade-api/ws/v2'
+                sig=private.sign((stamp+'GET'+path).encode(),padding.PSS(mgf=padding.MGF1(hashes.SHA256()),salt_length=32),hashes.SHA256())
+                sock=websocket.create_connection('wss://external-api.kalshi.com'+path,header=['KALSHI-ACCESS-KEY: '+os.environ['KALSHI_API_KEY_ID'],'KALSHI-ACCESS-TIMESTAMP: '+stamp,'KALSHI-ACCESS-SIGNATURE: '+base64.b64encode(sig).decode()],timeout=5)
+                sock.send(json.dumps({'id':1,'cmd':'subscribe','params':{'channels':['ticker'],'market_tickers':list(tickers)}}))
+                while True:
+                    with self.ws_lock:
+                        if tickers!=self.ws_tickers:break
+                    if time.time()-self.last_access>120:break
+                    try: raw=sock.recv()
+                    except websocket.WebSocketTimeoutException:continue
+                    if not raw:break
+                    event=json.loads(raw)
+                    if event.get('type')=='error':raise RuntimeError('WS subscription error')
+                    if event.get('type')!='ticker':continue
+                    m=event.get('msg',{});t=m.get('market_ticker')
+                    if t not in tickers:continue
+                    yb,ya=cents(m,'yes_bid'),cents(m,'yes_ask')
+                    if yb is None or ya is None or yb>ya:continue
+                    with self.ws_lock:self.ws_quotes[t]=(time.time(),yb,ya)
+                    delay=2;self.refresh_event.set()
+            except Exception:
+                time.sleep(delay);delay=min(60,delay*2)
+            finally:
+                if sock:
+                    try:sock.close()
+                    except Exception:pass
+                with self.ws_lock:self.ws_quotes.clear()
+
     def request_refresh(self):
         with self.lock:
             now=time.time()
-            if now-self.last_refresh_request>=5:
+            if now-self.last_refresh_request>=1:
                 self.last_refresh_request=now;self.refresh_event.set()
     def spot_loop(self):
         while True:
             if time.time()-self.last_access<=120:self.update_spot(time.time())
-            time.sleep(8)
+            time.sleep(3)
     def read(self,ticker=None):
         with self.lock:
             self.last_access=time.time()
             if isinstance(ticker,str) and re.fullmatch(r'KX(?:BTC|ETH|SOL|XRP|DOGE|BNB|ZEC|HYPE)15M-[A-Z0-9-]{1,64}',ticker):
                 self.watch[ticker]=time.time()
                 self.watch={k:v for k,v in self.watch.items() if time.time()-v<120}
-            return self.snapshot
+            snapshot=self.snapshot
+            if snapshot.get("updated") and time.time()-snapshot["updated"]>8:
+                return {**snapshot,"coins":[],"updated":0,"status":"Cotizaciones atrasadas; actualizando"}
+            return snapshot
     def discover(self,s,now):
         rows=kalshi('/markets',{'series_ticker':'KX'+s+'15M','min_close_ts':int(now),'max_close_ts':int(now)+901,'limit':100}).get('markets',[])
         valid=[x for m in rows if (x:=parse_market(s,m,now))]
@@ -119,12 +167,12 @@ class Feed:
             with self.lock:self.spot={}
         self.spot_refresh=now
     def loop(self):
-        delay=4
+        delay=1
         while True:
             if time.time()-self.last_access>120:
                 time.sleep(3);continue
             try:
-                self.cycle(); delay=4
+                self.refresh_event.clear(); self.cycle(); delay=1
             except HTTPError as e:
                 delay=min(120,max(10,delay*2)) if e.code==429 else 8
                 if e.code==429:
@@ -139,8 +187,11 @@ class Feed:
                 delay=8
                 with self.lock:self.snapshot={**self.snapshot,'status':'Sin conexión con Kalshi; reintentando','updated':0,'coins':[]}
             # Never bypass rate-limit backoff on a refresh request.
-            if delay==4:time.sleep(delay);self.refresh_event.clear()
-            else:time.sleep(delay);self.refresh_event.clear()
+            if delay==1:
+                self.refresh_event.wait(timeout=delay)
+                self.refresh_event.clear()
+            else:
+                time.sleep(delay);self.refresh_event.clear()
     def cycle(self):
         now=time.time()
         if now>=self.series_refresh or any(t<=now for t in self.close.values()):
@@ -163,10 +214,22 @@ class Feed:
             with self.lock:self.snapshot={'coins':[],'results':{},'updated':0,'status':'Sin contratos vigentes verificados'}
             return
         # Una consulta agrupada para precios y resultados; sin ocho consultas cada segundo.
-        rows=[]
-        for i in range(0,len(tickers),80):
-            rows.extend(kalshi('/markets',{'tickers':','.join(tickers[i:i+80]),'limit':100}).get('markets',[]))
-        marketmap={m.get('ticker'):m for m in rows}
+        with self.ws_lock:
+            self.ws_tickers=tuple(sorted(self.ids.values()))
+            live={t:q for t,q in self.ws_quotes.items() if now-q[0]<=3 and t in self.ids.values()}
+        all_live=bool(self.ids) and all(t in live for t in self.ids.values())
+        if not all_live or now-self.http_at>=5 or any(t not in self.http_rows for t in tickers):
+            rows=[]
+            for i in range(0,len(tickers),80):
+                rows.extend(kalshi('/markets',{'tickers':','.join(tickers[i:i+80]),'limit':100}).get('markets',[]))
+            self.http_rows={m.get('ticker'):m for m in rows};self.http_at=time.time()
+        marketmap={t:dict(m) for t,m in self.http_rows.items()}
+        for t,(qt,yb,ya) in live.items():
+            if t not in marketmap or time.time()-qt>3:continue
+            m=marketmap[t]
+            for field,value in [('yes_bid',yb),('yes_ask',ya),('no_bid',100-ya),('no_ask',100-yb)]:
+                m[field+'_dollars']=str(value/100)
+            for field in ('yes_ask_size_fp','no_ask_size_fp','yes_bid_size_fp','no_bid_size_fp'):m.pop(field,None)
         quote_time=time.time()
         with self.lock:spot=dict(self.spot);spot_time=self.spot_time
         result={};coins=[];fallback_used=False
@@ -218,7 +281,7 @@ class Feed:
         self.hist={k:v for k,v in self.hist.items() if k in self.ids.values()}
         with self.lock:
             self.snapshot={'coins':coins,'results':result,'updated':quote_time if coins else 0,
-                           'status':f'Kalshi · {len(coins)}/8 contratos' if coins else 'Sin contratos vigentes verificados'}
+                           'status':f'Kalshi · {len(coins)}/8 contratos · '+('WS' if all_live else 'HTTP') if coins else 'Sin contratos vigentes verificados'}
 
 
 import base64, zlib, hashlib, tempfile
@@ -254,7 +317,7 @@ def run_app():
         return Feed()
     component=frontend()
     feed=data_feed()
-    @st.fragment(run_every=3)
+    @st.fragment(run_every=1)
     def app_fragment():
         snapshot=feed.read(st.session_state.get("titan_tracking_ticker"))
         event=component(snapshot=snapshot,default=None,key="titan_dashboard")
