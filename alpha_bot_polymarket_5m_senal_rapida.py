@@ -39,7 +39,7 @@ SIGNAL_CONFIRM_INTERVAL = 2.0
 SIGNAL_CONFIRM_MAX_GAP = 10.0
 LIVE_PRICE_MAX_AGE = 30.0
 _PRICE_OBSERVATIONS = threading.local()
-SIGNAL_ENGINE_REVISION = "btc_188_structure_flow_v1"
+SIGNAL_ENGINE_REVISION = "btc_188_adaptive_regime_v2"
 
 def _valid_live_observation(price, observed_at, source):
     value = float(price)
@@ -427,6 +427,14 @@ def _entry_route_checks(sig, seconds_left):
             ("Tendencia de 3 minutos compatible o momentum reforzado", d3 != other or mom * sign >= .025),
             ("Impulso fiable sin agotamiento", reliable and not exhausted),
         ]))
+        regime = sig.get("regime_internal") or {}
+        if regime.get("valid") and regime.get("trend_weight",1)<.6:
+            routes.append(("PRESIÓN ADAPTATIVA", [
+                ("Presión local y aceleración a favor", regime["local"]*sign>.12 and regime["pressure"]*sign>.10),
+                ("Movimiento actual confirmado", live_ema*sign>0 and m1*sign>0),
+                ("RSI o momentum actual a favor", (r1-50)*sign>0 or mom*sign>0),
+                ("Sin agotamiento detectado", not exhausted),
+            ]))
         target_ok = True
         if sig.get("distance") is not None and seconds_left is not None:
             remaining = float(np.clip(seconds_left,0,900))
@@ -806,6 +814,33 @@ def _opening_level_gate(df, price, atr, rvol, target=None):
                   break_up=ctx["break_up"], break_down=ctx["break_down"])
     return result
 
+def _adaptive_regime(one, price, atr, target, seconds_left, whale):
+    """Continuous regime weights from observed candles; no new waiting gate."""
+    c = one['close'].astype(float).tail(13).to_numpy().copy()
+    if len(c) < 13 or not np.isfinite(c).all() or not np.isfinite(atr) or atr <= 0:
+        return {"valid":False, "regime":"UNKNOWN"}
+    c[-1] = price
+    d = np.diff(c) / atr
+    er = lambda a: abs(float(a.sum())) / max(float(np.abs(a).sum()), 1e-9)
+    slow, fast = er(d), er(d[-4:])
+    trend = float(np.clip((slow-.20)/.50, 0, 1))
+    recent = float(np.mean(d[-2:]))
+    acceleration = recent - float(np.mean(d[-6:-2]))
+    transition = float(np.clip(abs(acceleration)*fast, 0, 1))
+    trend *= 1-.65*transition
+    local = float(np.clip(.65*recent + .35*acceleration, -1, 1))
+    flow = 0.
+    if isinstance(whale, dict):
+        buy = _plan_number(whale.get('buy30')) or 0.
+        sell = _plan_number(whale.get('sell30')) or 0.
+        if buy+sell >= 500000:
+            flow = float(np.clip((buy-sell)/(buy+sell), -1, 1))
+    cushion = 0. if target is None else float(np.clip((price-target)/atr,-2,2))/2
+    remaining = float(np.clip(seconds_left if seconds_left is not None else 900,0,900))
+    target_weight = .15+.45*(1-remaining/900)**2
+    pressure = (1-target_weight)*(.8*local+.2*flow)+target_weight*cushion
+    return {"valid":True,"regime":"TRANSITION" if transition>.45 else "TREND" if trend>.6 else "RANGE" if trend<.35 else "MIXED", "efficiency":slow,"fast_efficiency":fast,"trend_weight":trend,"transition":transition,"local":local,"pressure":pressure,"acceleration":acceleration}
+
 def _signal_engine_without_trace(df, target, seconds_left, live_price=None, whale=None):
     one=add_indicators(df); three=_resample_indicators(df,3); five=_resample_indicators(df,5)
     l1,l3,l5=one.iloc[-1],three.iloc[-1],five.iloc[-1]
@@ -837,6 +872,8 @@ def _signal_engine_without_trace(df, target, seconds_left, live_price=None, whal
         "price_ema9_atr":(price-float(l1["ema9"]))/atr,
         "ema":"BULL" if l1["ema9"]>l1["ema21"] else "BEAR",
         "trend3":d3,"impulse_internal":impulse,"flow_context_internal":flow_context}
+    regime = _adaptive_regime(one, price, atr, target, seconds_left, whale)
+    route_input["regime_internal"] = regime
     route_view = _entry_route_checks(route_input, seconds_left)
     eligible = {side:[route for route in route_view["sides"].get(side,[]) if route["complete"]]
                 for side in ("UP","DOWN")}
@@ -871,6 +908,10 @@ def _signal_engine_without_trace(df, target, seconds_left, live_price=None, whal
         eligible[blocked_side] = []
     choices = [side for side in ("UP","DOWN") if eligible[side]]
     candidate = choices[0] if len(choices)==1 else None
+    if len(choices)==2 and regime.get("valid"):
+        pressure = regime["pressure"]
+        if abs(pressure)>.18:
+            candidate = "UP" if pressure>0 else "DOWN"
     quality = eligible[candidate][0]["name"] if candidate else "SIN CONFIRMACIÓN" if not choices else "EVIDENCIA CONTRADICTORIA"
     flow_support = {"used":quality=="FLUJO + IMPULSO", "direction":flow_side if flow_context["valid"] else None,
                     "reason":"FLUJO CORROBORADO" if quality=="FLUJO + IMPULSO" else "CONTEXTO"}
@@ -880,13 +921,16 @@ def _signal_engine_without_trace(df, target, seconds_left, live_price=None, whal
     di_spread = _plan_number(l3["plus_di"] - l3["minus_di"])
     di_evidence = .75 * np.sign(di_spread or 0.0)
     evidence = trend_evidence + macd_evidence + di_evidence + float(np.clip(target_atr, -2, 2))
+    if regime.get("valid"):
+        w = regime["trend_weight"]
+        evidence = w*evidence + (1-w)*(4*regime["pressure"] + float(np.clip(target_atr,-2,2)))
     # Closing support adapts continuously; it is NOT a calibrated win probability.
     if seconds_left is not None and 0 < seconds_left <= 180 and distance is not None:
         weight = .35 + .35 * (180 - seconds_left) / 180
         evidence = (1-weight)*evidence + weight*float(np.clip(target_atr, -2, 2))*3
     up_probability=float(np.clip(50+evidence*7,5,95)); down_probability=100-up_probability
     momentum="ALCISTA" if d3=="UP" else "BAJISTA" if d3=="DOWN" else "NEUTRAL"
-    return {"price":price,"candle_price":candle_price,"rsi":rsi1,"rsi3":rsi3,"rsi5":rsi5,"mom3":mom3,"mom5":mom5,"mom15":mom15,"vol_ratio":rvol,"ema":"BULL" if l1["ema9"]>l1["ema21"] else "BEAR","technical_score":evidence,"target_score":target_atr,"final_score":evidence,"distance":distance,"distance_pct":distance_pct,"momentum":momentum,"up_probability":round(up_probability),"down_probability":round(down_probability),"candidate":candidate,"quality":quality,"trend3":d3,"trend5":d5,"adx":adx5,"adx3":adx3,"plus_di":float(l5["plus_di"]),"minus_di":float(l5["minus_di"]),"macd3":float(l3["macd_hist"]),"macd5":float(l5["macd_hist"]),"atr":atr,"vwap":vwap,"vwap_atr":vwap_atr,"target_atr":target_atr,"impulse_internal":impulse,"entry_route_internal":quality,"flow_support_internal":flow_support,"flow_context_internal":flow_context,"structure_internal":structure,"macd1":float(l1["macd_hist"]),"price_ema9_atr":(price-float(l1["ema9"]))/atr}
+    return {"price":price,"candle_price":candle_price,"rsi":rsi1,"rsi3":rsi3,"rsi5":rsi5,"mom3":mom3,"mom5":mom5,"mom15":mom15,"vol_ratio":rvol,"ema":"BULL" if l1["ema9"]>l1["ema21"] else "BEAR","technical_score":evidence,"target_score":target_atr,"final_score":evidence,"distance":distance,"distance_pct":distance_pct,"momentum":momentum,"up_probability":round(up_probability),"down_probability":round(down_probability),"candidate":candidate,"quality":quality,"trend3":d3,"trend5":d5,"adx":adx5,"adx3":adx3,"plus_di":float(l5["plus_di"]),"minus_di":float(l5["minus_di"]),"macd3":float(l3["macd_hist"]),"macd5":float(l5["macd_hist"]),"atr":atr,"vwap":vwap,"vwap_atr":vwap_atr,"target_atr":target_atr,"impulse_internal":impulse,"entry_route_internal":quality,"regime_internal":regime,"flow_support_internal":flow_support,"flow_context_internal":flow_context,"structure_internal":structure,"macd1":float(l1["macd_hist"]),"price_ema9_atr":(price-float(l1["ema9"]))/atr}
 
 def _retention_assessment(state, signal):
     """Use the same evidence families as entry/reversal decisions."""
@@ -956,7 +1000,14 @@ def _direction_consistent(candidate, signal, active=None):
     oppose = len(families) - agree
     if active in ("UP", "DOWN") and active != candidate:
         return agree >= 3 and oppose == 0
-    return agree >= 3 and agree > oppose
+    if agree >= 3 and agree > oppose:
+        return True
+    regime = signal.get("regime_internal") or {}
+    sign = 1 if candidate == "UP" else -1
+    return (signal.get("entry_route_internal") == "PRESIÓN ADAPTATIVA"
+            and regime.get("valid",False) and regime.get("pressure",0)*sign>.10
+            and families.get("trend")==candidate
+            and (families.get("oscillator")==candidate or families.get("momentum")==candidate))
 
 def _round_opening_crosscheck(state, candidate, signal, market, now):
     """Validate the live price used for this round’s first signal."""
