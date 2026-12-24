@@ -39,7 +39,7 @@ SIGNAL_CONFIRM_INTERVAL = 2.0
 SIGNAL_CONFIRM_MAX_GAP = 10.0
 LIVE_PRICE_MAX_AGE = 30.0
 _PRICE_OBSERVATIONS = threading.local()
-SIGNAL_ENGINE_REVISION = "btc_188_structure_flow_v1"
+SIGNAL_ENGINE_REVISION = "btc_ut_fast_v1"
 
 def _valid_live_observation(price, observed_at, source):
     value = float(price)
@@ -837,43 +837,10 @@ def _signal_engine_without_trace(df, target, seconds_left, live_price=None, whal
         "price_ema9_atr":(price-float(l1["ema9"]))/atr,
         "ema":"BULL" if l1["ema9"]>l1["ema21"] else "BEAR",
         "trend3":d3,"impulse_internal":impulse,"flow_context_internal":flow_context}
-    route_view = _entry_route_checks(route_input, seconds_left)
-    eligible = {side:[route for route in route_view["sides"].get(side,[]) if route["complete"]]
-                for side in ("UP","DOWN")}
-    # One coherent structure evaluation, shared by all official entry routes.
-    # PRESEÑAL is computed separately and is not modified.
     structure = _structure_context(df, price, atr, rvol)
-    levels = _level_decision_context(
-        df, price, atr, seconds_left, target, mom3, rsi1, rvol, whale)
-    structure["level_decision"] = levels
-    if levels["veto"] in ("UP", "DOWN"):
-        eligible[levels["veto"]] = []
-    if levels["reversal"] in ("UP", "DOWN"):
-        side = levels["reversal"]
-        opposite = "DOWN" if side == "UP" else "UP"
-        if not eligible[opposite]:
-            eligible[side].append({
-                "name": "RECHAZO ESTRUCTURAL CONFIRMADO",
-                "checks": [("Nivel probado previamente", True),
-                           ("Rechazo y presión actual", True),
-                           ("Tiempo y distancia al target compatibles", True)],
-                "met": 3, "total": 3, "complete": True})
-    # Preserve chart-level protection; confirmed breakouts may pass it.
-    if structure["up_blocked"] and levels["breakout"] != "UP":
-        eligible["UP"] = []
-    if structure["down_blocked"] and levels["breakout"] != "DOWN":
-        eligible["DOWN"] = []
-    # Mandatory boundary gate on the OFFICIAL entry candidate, independent
-    # of route scoring or EMA momentum. Presignal is untouched.
-    opening_levels = _opening_level_gate(df, price, atr, rvol, target)
-    structure["opening_level_gate"] = opening_levels
-    for blocked_side in opening_levels["blocked"]:
-        eligible[blocked_side] = []
-    choices = [side for side in ("UP","DOWN") if eligible[side]]
-    candidate = choices[0] if len(choices)==1 else None
-    quality = eligible[candidate][0]["name"] if candidate else "SIN CONFIRMACIÓN" if not choices else "EVIDENCIA CONTRADICTORIA"
-    flow_support = {"used":quality=="FLUJO + IMPULSO", "direction":flow_side if flow_context["valid"] else None,
-                    "reason":"FLUJO CORROBORADO" if quality=="FLUJO + IMPULSO" else "CONTEXTO"}
+    candidate = None
+    quality = "UT RÁPIDO"
+    flow_support = {"used":False,"direction":flow_side,"reason":"CONTEXTO"}
     # Compatibility score: descriptive evidence for existing UI/closing reader; no longer gates entries at +/-4.
     trend_evidence = 2.5 if d3 == "UP" else -2.5 if d3 == "DOWN" else 0
     macd_evidence = .75 * np.sign(l3["macd_hist"])
@@ -1003,9 +970,6 @@ def _confirmation_without_trace(state, candidate, market, seconds_left, now, sig
         state["fresh_samples"] = []
         state["opening_conflict"] = "Esperando datos válidos"
         return
-    if not _direction_consistent(candidate, signal, state.get("active_direction")):
-        candidate = None
-    candidate = _round_opening_crosscheck(state, candidate, signal, market, now)
     source = signal.get("price_source")
     observed = _plan_number(signal.get("price_observed_at"))
     price = _plan_number(signal.get("price"))
@@ -1036,64 +1000,69 @@ def _confirmation_without_trace(state, candidate, market, seconds_left, now, sig
     if not samples or observed > samples[-1]["at"]:
         samples.append({"at":observed,"price":price,"source":source})
     state["fresh_samples"] = samples[-12:]
-    _review_active_retention(state, signal, seconds_left, now)
-    active = state.get("active_direction")
     if state.get("position_open"):
-        clear_pending()
         return
-    # Conservar la señal vigente en lecturas neutrales y retrocesos.
-    # Un giro candidato sigue su propia confirmación más abajo.
-    if active in ("UP", "DOWN") and candidate in (None, active):
-        clear_pending()
-        if _plan_number(signal.get("distance")) is None:
-            state["opening_conflict"] = "Esperando distancia al objetivo"
-            return
-        state.update(entry_signal_ready=True, opening_conflict=None)
-        return
+    clear_pending()
     if candidate not in ("UP", "DOWN"):
-        clear_pending()
-        return
-    if state.get("pending_since") is not None and observed-state["pending_since"] > SIGNAL_CONFIRM_MAX_GAP:
-        clear_pending()
-    if active in ("UP", "DOWN"):
-        state["retention_warning"] = f"Confirmando giro a {candidate}"
-    previous = state.get("last_confirmation_observed")
-    if (state.get("pending_direction") != candidate or state.get("pending_price_source") != source
-            or previous is None or observed-previous > SIGNAL_CONFIRM_MAX_GAP
-            or observed < previous):
-        clear_pending()
-        state.update(pending_direction=candidate, pending_count=1, pending_since=observed,
-                     pending_last_at=observed, pending_price_source=source,
-                     last_confirmation_observed=observed, pending_start_price=price)
-        state["opening_conflict"] = "Confirmando " + candidate + " con lecturas de la ronda"
-        return
-    if observed-previous >= SIGNAL_CONFIRM_INTERVAL:
-        state["pending_count"] += 1
-        state["pending_last_at"] = observed
-        state["last_confirmation_observed"] = observed
-    sign = 1 if candidate == "UP" else -1
-    local_move = sign*(price-state["pending_start_price"])
-    if (state["pending_count"] < SIGNAL_CONFIRM_READINGS
-            or observed-state["pending_since"] < SIGNAL_CONFIRM_INTERVAL
-            or local_move <= 0):
-        state["opening_conflict"] = "Confirmando " + candidate + " con movimiento en esta ronda"
-        # Restart after the corroboration window to avoid indefinitely comparing
-        # new prices with an old observation.
-        if observed-state["pending_since"] >= SIGNAL_CONFIRM_MAX_GAP:
-            clear_pending()
+        state.update(opening_conflict="Esperando coincidencia UT 30s/1m", active_direction=None)
         return
     if state.get("first_direction") is None:
         state.update(first_direction=candidate, first_signal_time=now, first_signal_seconds=seconds_left,
                      first_signal_price=get_yes_ask(market) if candidate == "UP" else get_no_ask(market))
     state.update(active_direction=candidate, active_since=now, entry_signal_ready=True,
                  opening_conflict=None, retention_warning=None)
-    clear_pending()
+
+
+def _fast_ut_side(frame):
+    markers = _chart_ut_markers(frame)
+    return markers[-1]["direction"] if markers else None
+
+# Accumulate actual trade observations across polls, not fabricated 30s candles.
+_fast_tape = {}
+_fast_tape_lock = threading.Lock()
+
+def _fast_ut_30():
+    now = time.time()
+    with _flow_lock:
+        trades = list(_flow_state.get("whale_flow_tape", []))
+    with _fast_tape_lock:
+        for t in trades:
+            if t.get("size",0)>0:
+                _fast_tape[t["id"]] = (t["t"], t["notional"]/t["size"])
+        for k in list(_fast_tape):
+            if now-_fast_tape[k][0]>1800:
+                del _fast_tape[k]
+        rows = sorted(_fast_tape.values())
+    if not rows or now-rows[-1][0]>15:
+        return None
+    frame = pd.DataFrame(rows,columns=["time","price"])
+    frame["time"] = pd.to_datetime(frame["time"],unit="s",utc=True)
+    bars = frame.set_index("time")["price"].resample("30s").ohlc().dropna().reset_index()
+    if len(bars)<11:
+        return None
+    return _fast_ut_side(bars)
 
 def _execution_signal(df, target, seconds_left, live_price, source, market=None, ut_live_price=None):
     """Señal oficial de ejecución: cerebro BTC Signal 188 (estructura, niveles y flujo)."""
-    ut_direction = _round_ut_direction(df, ut_live_price, market)
-    sig = _signal_engine_without_trace(df, target, seconds_left, live_price, whale=_recent_flow())
-    sig.update(ut_direction=ut_direction, ut_replaced=None)
+    flow = _recent_flow()
+    frame = df[["time","close","high","low"]].copy().sort_values("time")
+    if ut_live_price is not None and frame.iloc[-1]["time"] == pd.Timestamp.now(tz="UTC").floor("min"):
+        idx = frame.index[-1]
+        frame.at[idx,"close"] = ut_live_price
+        frame.at[idx,"high"] = max(frame.at[idx,"high"],ut_live_price)
+        frame.at[idx,"low"] = min(frame.at[idx,"low"],ut_live_price)
+    ut_direction = _fast_ut_side(frame)
+    ut30 = _fast_ut_30()
+    sig = _signal_engine_without_trace(df, target, seconds_left, live_price, whale=flow)
+    candidate = ut_direction if ut_direction in ("UP","DOWN") and (ut30 is None or ut30 == ut_direction) else None
+    # Strong opposing trade flow can veto only a counter-target entry.
+    distance = sig.get("distance")
+    if distance is None or live_price is None:
+        candidate = None
+    elif candidate and flow and flow.get("flow_direction") not in (None,candidate) and flow.get("flow_strength",0)>=.35 and (distance if candidate=="UP" else -distance)<0:
+        candidate = None
+    sig.update(candidate=candidate, quality="UT 30s + 1m" if ut30 else "UT 1m (30s calentando)",
+               ut_direction=ut_direction, ut30_direction=ut30, ut_replaced=None)
     sig.update(price_source=source, data_valid=True, engine_revision=SIGNAL_ENGINE_REVISION)
     sig["price_observed_at"] = (getattr(_PRICE_OBSERVATIONS, "values", {}).get(source)
                                 if live_price is not None else None)
