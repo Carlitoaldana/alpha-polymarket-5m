@@ -413,7 +413,7 @@ HTML_APP = r"""<!DOCTYPE html>
               $0.00
             </div>
             <div id="openPnlCardSub" class="font-mono-tech text-[10px] text-[#94a3b8] mt-1">
-              Esperando señal ≥ 72%
+              Esperando señal del cerebro
             </div>
           </div>
 
@@ -479,7 +479,7 @@ HTML_APP = r"""<!DOCTYPE html>
               <div id="signalPercent" class="font-mono-tech text-5xl sm:text-[3.4rem] font-extrabold leading-none tracking-tight mt-1.5" style="color:#f8fafc; text-shadow: 0 0 22px rgba(0,229,160,0.65);">--</div>
 
               <div id="radarMetaText" class="font-mono-tech text-[9px] sm:text-[10px] text-[#cbd5e1] mt-1.5 tracking-[0.06em]">
-                META $5,500 · <span class="text-[#ffb830] font-bold">UMBRAL 72%</span>
+                META $5,500
               </div>
               <div id="radarPolyPrice" class="font-mono-tech text-[9px] sm:text-[10px] text-[#94a3b8] tracking-[0.08em]">--</div>
 
@@ -621,7 +621,7 @@ HTML_APP = r"""<!DOCTYPE html>
         </div>
 
         <div id="posDistanceText" class="mt-2.5 text-center font-mono-tech text-xs text-[#94a3b8]">
-          Cuando la señal supere el umbral y el precio esté ≤ máx configurado, el bot entra automáticamente.
+          Cuando exista señal y el precio esté ≤ máx configurado, el bot entra automáticamente.
         </div>
       </section>
 
@@ -714,14 +714,6 @@ HTML_APP = r"""<!DOCTYPE html>
             </select>
           </div>
 
-          <div class="py-3.5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
-            <div class="text-sm font-semibold text-[#f1f5f9]">Umbral mínimo de señal (%)</div>
-            <select id="cfgThreshold" class="hud-select w-full sm:w-44">
-              <option value="65">65%</option><option value="70">70%</option>
-              <option value="72" selected>72%</option><option value="75">75%</option>
-              <option value="80">80%</option><option value="85">85%</option>
-            </select>
-          </div>
 
           <div class="py-3.5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
             <div class="text-sm font-semibold text-[#f1f5f9]">Máximo de entradas por ronda</div>
@@ -821,7 +813,6 @@ HTML_APP = r"""<!DOCTYPE html>
     let accountCash = 5000.00;
     let metaBalance = 5500.00;
     let stakePct = 5;
-    let signalThreshold = 72;
     let maxEntriesPerRound = 1;
     let maxEntryPriceCents = 55;
     let takeProfitCents = 80;
@@ -863,29 +854,61 @@ HTML_APP = r"""<!DOCTYPE html>
       if(m.type==='l2update'){for(const [side,p,q] of m.changes){const book=side==='buy'?bids:asks; +q?book.set(+p,+q):book.delete(+p)}bookAt=Date.now()}
       if(m.type==='match'){const t=Date.parse(m.time); if(!Number.isFinite(t))return; trades.push({t,v:+m.price*+m.size*(m.side==='sell'?1:-1)});btcSpot=+m.price;tradeAt=t;samples.push({t,p:btcSpot});const minute=Math.floor(t/60000);if(candle.length&&candle.at(-1).minute===minute)candle.at(-1).p=btcSpot;else candle.push({minute,p:btcSpot});candle=candle.slice(-40)}
     });
-    socket('wss://ws-live-data.polymarket.com',ws=>ws.send(JSON.stringify({action:'subscribe',subscriptions:[{topic:'crypto_prices_chainlink',type:'*',filters:JSON.stringify({symbol:'btc/usd'})}]})),m=>{
-      if(m.topic!=='crypto_prices_chainlink')return;const p=m.payload;if(!p||p.symbol!=='btc/usd')return;const t=+p.timestamp; if(!Number.isFinite(t)||!Number.isFinite(+p.value))return;oracleAt=t;oraclePrice=+p.value;
-      const start=Math.floor(t/300000)*300000;if(t===start)target={start,p:oraclePrice};
+    let oracleSamples=new Map();
+    function ingestOracle(p){
+      if(!p || (p.symbol && p.symbol.toLowerCase()!=='btc/usd'))return;
+      if(Array.isArray(p.data)){for(const x of p.data)ingestOracle({...x,symbol:x.symbol||p.symbol});return;}
+      if(p.symbol?.toLowerCase()!=='btc/usd')return;
+      let t=Number(p.timestamp), v=Number(p.value);
+      if(t<1e12)t*=1000;
+      if(!Number.isFinite(t)||!Number.isFinite(v)||v<=0)return;
+      if(t>=oracleAt){oracleAt=t;oraclePrice=v;}
+      oracleSamples.set(t,v);
+      const start=Math.floor(t/300000)*300000;
+      if(t===start)target={start,p:v};
+      for(const k of oracleSamples.keys())if(k<Date.now()-900000)oracleSamples.delete(k);
+    }
+    socket('wss://ws-live-data.polymarket.com',ws=>ws.send(JSON.stringify({action:'subscribe',subscriptions:[{topic:'crypto_prices_chainlink',type:'*',filters:''}]})),m=>{
+      if(m.topic!=='crypto_prices_chainlink')return;
+      const p=m.payload;if(!p)return;
+      if(Array.isArray(p))p.forEach(ingestOracle);else ingestOracle(p);
     });
+    let seedBusy=false, lastSeed=0, lastTargetRequest=0;
+    async function seedCandles(){
+      if(seedBusy||Date.now()-lastSeed<30000||candle.length>=9)return;
+      seedBusy=true;lastSeed=Date.now();
+      try{const rows=await get('https://api.exchange.coinbase.com/products/BTC-USD/candles?granularity=60');
+      const merged=new Map(rows.slice(0,40).map(r=>[Math.floor(r[0]/60),{minute:Math.floor(r[0]/60),p:Number(r[4])}]));
+      for(const c of candle)merged.set(c.minute,c);candle=[...merged.values()].sort((a,b)=>a.minute-b.minute).slice(-40);
+      }catch(e){}finally{seedBusy=false;}
+    }
+    async function recoverTarget(start){
+      if(target?.start===start*1000||Date.now()-lastTargetRequest<10000)return;
+      lastTargetRequest=Date.now();
+      try{const q=new URLSearchParams({symbol:'BTC',eventStartTime:new Date(start*1000).toISOString(),variant:'fiveminute',endDate:new Date((start+300)*1000).toISOString()});
+      const data=await get('https://polymarket.com/api/crypto/crypto-price?'+q);
+      if(data.openPrice!=null&&Number.isFinite(Number(data.openPrice))&&Number(data.openPrice)>0&&market?.start===start)target={start:start*1000,p:Number(data.openPrice)};
+      }catch(e){}
+    }
     async function get(url){const r=await fetch(url,{cache:'no-store',signal:AbortSignal.timeout(5000)});if(!r.ok)throw Error('HTTP '+r.status);return r.json()}
     async function pollLiveBtcPrice(){if(busy)return;busy=true;try{
       const start=Math.floor(Date.now()/300000)*300;const slug='btc-updown-5m-'+start;
       if(!market||market.slug!==slug){const rows=await get('https://gamma-api.polymarket.com/markets?slug='+slug);const m=rows[0];if(!m||!m.acceptingOrders)throw Error('Mercado no disponible');const names=parse(m.outcomes),ids=parse(m.clobTokenIds);market={slug,start,ids:{UP:ids[names.findIndex(x=>x.toLowerCase()==='up')],DOWN:ids[names.findIndex(x=>x.toLowerCase()==='down')]}};quotes={};polyAt=0;entriesThisRound=0;locked=null;roundNumber=start; $('roundIdBadge').textContent='BTC-5M '+new Date(start*1000).toLocaleTimeString();}
-      const t0=performance.now();const result=await Promise.all(['UP','DOWN'].map(async d=>{const b=await get('https://clob.polymarket.com/book?token_id='+encodeURIComponent(market.ids[d]));return [d,{ask:Math.min(...b.asks.map(x=>+x.price))*100,bid:Math.max(...b.bids.map(x=>+x.price))*100,asks:b.asks,bids:b.bids}]}));quotes=Object.fromEntries(result);polyAt=Date.now();$('feedLatency').textContent=Math.round(performance.now()-t0)+' ms';
+      seedCandles(); recoverTarget(start); const t0=performance.now();const result=await Promise.all(['UP','DOWN'].map(async d=>{const b=await get('https://clob.polymarket.com/book?token_id='+encodeURIComponent(market.ids[d]));return [d,{ask:Math.min(...b.asks.map(x=>+x.price))*100,bid:Math.max(...b.bids.map(x=>+x.price))*100,asks:b.asks,bids:b.bids}]}));quotes=Object.fromEntries(result);polyAt=Date.now();$('feedLatency').textContent=Math.round(performance.now()-t0)+' ms';
       if(activePos&&activePos.slug!==slug){const old=(await get('https://gamma-api.polymarket.com/markets?slug='+activePos.slug))[0];if(old?.closed){const names=parse(old.outcomes),prices=parse(old.outcomePrices);const price=+prices[names.findIndex(x=>x.toUpperCase()===activePos.direction)];if(price===0||price===1)closeActivePosition(price===1?'EXPIRE_WIN':'EXPIRE_LOSS')}}
     }catch(e){polyAt=0;$('feedLatency').textContent='SIN DATOS'}finally{busy=false;runBrainCycle()}}
     function runBrainCycle(){const now=Date.now();trades=trades.filter(x=>x.t>now-30000);samples=samples.filter(x=>x.t>now-60000);
       const fresh=market&&market.start===Math.floor(now/300000)*300&&now-polyAt<5000&&now-bookAt<5000&&now-tradeAt<5000&&now-oracleAt<5000&&target?.start===market.start*1000&&samples.length>1&&samples[0].t<now-10000&&candle.length>=9;
       $('feedDot').style.background=now-polyAt<5000?'#00e5a0':'#ff4d5a';
-      $('btcLivePrice').textContent=oraclePrice===null?'--':'$'+oraclePrice.toFixed(2);$('btcTargetSub').textContent=target?.start===market?.start*1000?'TARGET $'+target.p.toFixed(2)+' · '+(oraclePrice-target.p).toFixed(2)+'$':'TARGET: esperando apertura Chainlink';
+      $('btcLivePrice').textContent=oraclePrice===null?(btcSpot>0?'$'+btcSpot.toFixed(2)+' · Coinbase':'SIN DATOS BTC'):'$'+oraclePrice.toFixed(2);$('btcTargetSub').textContent=target?.start===market?.start*1000?'TARGET $'+target.p.toFixed(2)+' · '+(oraclePrice===null?'--':(oraclePrice-target.p).toFixed(2))+'$':'TARGET: esperando apertura Chainlink';
       if(quotes.UP&&quotes.DOWN){polyUpCents=quotes.UP.ask;polyDownCents=quotes.DOWN.ask;$('radarPolyPrice').textContent=`POLY ASK: UP ${polyUpCents.toFixed(1)}¢ / DN ${polyDownCents.toFixed(1)}¢`}
       if(activePos&&activePos.slug===market?.slug&&now-polyAt<5000)updateActivePosition();
-      if(!fresh){$('signalDir').textContent='ESPERA';$('signalPercent').textContent='--';$('brainDecisionBadge').textContent='ESPERANDO DATOS REALES / TARGET / EMA';return}
+      if(!fresh){$('signalDir').textContent='ESPERA';$('signalPercent').textContent='--';$('brainDecisionBadge').textContent='FALTAN: '+[now-polyAt>=5000?'POLY':null,now-bookAt>=5000?'LIBRO':null,now-tradeAt>=5000?'TRADES':null,now-oracleAt>=5000?'CHAINLINK':null,target?.start!==market?.start*1000?'TARGET':null,candle.length<9?'EMA':null,samples.length<2||samples[0]?.t>=now-10000?'MOMENTUM':null].filter(Boolean).join(' / ');return}
       const sum=(map,desc)=>[...map].sort((a,b)=>desc?b[0]-a[0]:a[0]-b[0]).slice(0,10).reduce((v,[p,q])=>v+p*q,0);const buy=sum(bids,true),sell=sum(asks,false);const obi=(buy-sell)/Math.max(1,buy+sell);const cvd=trades.reduce((v,x)=>v+x.v,0),vol=trades.reduce((v,x)=>v+Math.abs(x.v),0);const flow=cvd/Math.max(1,vol);const past=samples.find(x=>x.t>=now-15000)||samples[0];const mom=btcSpot-past.p;const ema=n=>candle.reduce((v,x)=>v+(x.p-v)*2/(n+1),candle[0].p);const trend=ema(5)-ema(9);const dist=oraclePrice-target.p;const remaining=Math.max(1,300-(now/1000-market.start));const directional=.30*clamp(obi*2)+.25*flow+.20*clamp(mom/20)+.10*clamp(trend/30)+.15*clamp(dist/(10+Math.sqrt(remaining)*2));const direction=directional>=0?'UP':'DOWN';const confidence=Math.round(50+50*Math.abs(directional));
       $('indObiVal').textContent=(50+50*obi).toFixed(1)+'% BIDS';$('indCvdVal').textContent='$'+Math.round(cvd);$('indMomVal').textContent=mom.toFixed(2)+'$ / 15s';$('indEmaVal').textContent=trend>=0?'ALCISTA':'BAJISTA';$('indLagVal').textContent=dist.toFixed(2)+'$';for(const [id,v] of [['Obi',obi],['Cvd',flow],['Mom',clamp(mom/20)],['Ema',clamp(trend/30)],['Lag',clamp(dist/30)]])$('ind'+id+'Bar').style.width=(50+50*v)+'%';
-      if(confidence>=signalThreshold&&!locked)locked=direction;applySignalUI(locked||direction,locked&&locked!==direction?100-confidence:confidence);
+      if(!locked)locked=direction;applySignalUI(locked||direction,locked&&locked!==direction?100-confidence:confidence);
       const d=locked||direction,price=quotes[d].ask; $('brainDecisionBadge').textContent=`${d} · SCORE ${confidence}% · ASK ${price.toFixed(1)}¢`;
-      if(!activePos&&botRunning&&locked===direction&&confidence>=signalThreshold&&entriesThisRound<maxEntriesPerRound&&accountCash<metaBalance&&price>0&&price<=maxEntryPriceCents&&price<takeProfitCents&&remaining>2)openSimulatedPosition(d,price);
+      if(!activePos&&botRunning&&locked&&entriesThisRound<maxEntriesPerRound&&accountCash<metaBalance&&price>0&&price<=maxEntryPriceCents&&price<takeProfitCents&&remaining>2)openSimulatedPosition(d,price);
     }
 
     // =========================================================
@@ -996,7 +1019,7 @@ HTML_APP = r"""<!DOCTYPE html>
       document.getElementById('posTag').className = 'font-mono-tech text-[11px] font-bold text-[#94a3b8] tracking-wider';
       document.getElementById('openPnlCardVal').textContent = '$0.00';
       document.getElementById('openPnlCardVal').className = 'font-mono-tech text-2xl sm:text-3xl font-extrabold text-[#cbd5e1] leading-none';
-      document.getElementById('openPnlCardSub').textContent = `Esperando señal ≥ ${signalThreshold}%`;
+      document.getElementById('openPnlCardSub').textContent = 'Esperando señal del cerebro';
       document.getElementById('livePriceDisplay').innerHTML = `--¢ <span class="text-xs font-bold">($0.00)</span>`;
     }
 
@@ -1122,7 +1145,6 @@ HTML_APP = r"""<!DOCTYPE html>
       accountCash = Number(document.getElementById('cfgCapital').value) || 5000;
       metaBalance = Number(document.getElementById('cfgMeta').value) || 5500;
       stakePct = Number(document.getElementById('cfgStakePct').value) || 5;
-      signalThreshold = Number(document.getElementById('cfgThreshold').value) || 72;
       maxEntriesPerRound = Number(document.getElementById('cfgMaxEntries').value) || 1;
       maxEntryPriceCents = Number(document.getElementById('cfgMaxPrice').value) || 55;
       takeProfitCents = Number(document.getElementById('cfgTakeProfit').value) || 80;
@@ -1131,7 +1153,7 @@ HTML_APP = r"""<!DOCTYPE html>
       document.getElementById('activeStakeSummary').textContent = `${stakePct}%`;
       document.getElementById('activeMaxEntries').textContent = maxEntriesPerRound;
       document.getElementById('targetCentsDisplay').textContent = `${takeProfitCents}¢`;
-      document.getElementById('radarMetaText').innerHTML = `META $${metaBalance.toLocaleString('en-US')} · <span class="text-[#ffb830] font-bold">UMBRAL ${signalThreshold}%</span>`;
+      document.getElementById('radarMetaText').innerHTML = `META $${metaBalance.toLocaleString('en-US')}`;
       document.getElementById('accountCashVal').textContent = `$${accountCash.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
       showToast('✓ Ajustes del cerebro guardados');
     }
