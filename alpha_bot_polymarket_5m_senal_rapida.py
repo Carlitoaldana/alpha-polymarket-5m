@@ -478,11 +478,6 @@ HTML_APP = r"""<!DOCTYPE html>
 
               <div id="signalPercent" class="font-mono-tech text-5xl sm:text-[3.4rem] font-extrabold leading-none tracking-tight mt-1.5" style="color:#f8fafc; text-shadow: 0 0 22px rgba(0,229,160,0.65);">--</div>
 
-              <div id="radarMetaText" class="font-mono-tech text-[9px] sm:text-[10px] text-[#cbd5e1] mt-1.5 tracking-[0.06em]">
-                META $300
-              </div>
-              <div id="radarPolyPrice" class="font-mono-tech text-[9px] sm:text-[10px] text-[#94a3b8] tracking-[0.08em]">--</div>
-
               <div id="roundTimer" class="font-mono-tech text-lg sm:text-xl font-extrabold tracking-[0.16em] mt-1.5 px-2.5 py-0.5 rounded bg-black/45 border border-white/10" style="color:#00e5a0;">
                 05:00
               </div>
@@ -719,8 +714,7 @@ HTML_APP = r"""<!DOCTYPE html>
           <div class="py-3.5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
             <div class="text-sm font-semibold text-[#f1f5f9]">Precio máximo de compra (¢)</div>
             <select id="cfgMaxPrice" class="hud-select w-full sm:w-44">
-              <option value="45">45¢</option><option value="50">50¢</option>
-              <option value="55" selected>55¢</option><option value="60">60¢</option><option value="65">65¢</option>
+              <option value="5">5¢</option><option value="10">10¢</option><option value="15">15¢</option><option value="20">20¢</option><option value="25">25¢</option><option value="30">30¢</option><option value="35">35¢</option><option value="40">40¢</option><option value="45">45¢</option><option value="50">50¢</option><option value="55" selected>55¢</option><option value="60">60¢</option><option value="65">65¢</option>
             </select>
           </div>
 
@@ -735,8 +729,7 @@ HTML_APP = r"""<!DOCTYPE html>
           <div class="py-3.5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
             <div class="text-sm font-semibold text-[#f1f5f9]">Stop loss (%)</div>
             <select id="cfgStopLoss" class="hud-select w-full sm:w-44">
-              <option value="0">Desactivado</option><option value="15">15%</option>
-              <option value="25" selected>25%</option><option value="35">35%</option><option value="50">50%</option>
+              <option value="0">Desactivado</option><option value="5">5%</option><option value="10">10%</option><option value="15">15%</option><option value="20">20%</option><option value="25" selected>25%</option><option value="30">30%</option><option value="35">35%</option><option value="40">40%</option><option value="45">45%</option><option value="50">50%</option><option value="55">55%</option><option value="60">60%</option><option value="65">65%</option><option value="70">70%</option><option value="75">75%</option><option value="80">80%</option><option value="85">85%</option><option value="90">90%</option><option value="95">95%</option>
             </select>
           </div>
         </div>
@@ -882,13 +875,13 @@ HTML_APP = r"""<!DOCTYPE html>
       const v=f.state; const old=JSON.stringify(roundHistoryData);roundHistoryData.splice(0,roundHistoryData.length,...v.history);if(old!==JSON.stringify(v.history))renderRoundHistory();
       ({accountCash,assignedCapital,metaBalance,stakePct,maxEntriesPerRound,maxEntryPriceCents,takeProfitCents,stopLossPct,activePos,roundNumber,botRunning}=v);
       if(!initialized){initialized=true;for(const [id,value] of Object.entries({cfgCapital:assignedCapital,cfgMeta:metaBalance,cfgStakePct:stakePct,cfgMaxEntries:maxEntriesPerRound,cfgMaxPrice:maxEntryPriceCents,cfgTakeProfit:takeProfitCents,cfgStopLoss:stopLossPct}))$(id).value=value;renderRoundHistory();}
-      $('historyStorageStatus').textContent=f.storageError||'Guardado en servidor';$('statusText').textContent=botRunning?'EN LÍNEA':'PAUSADO';$('accountCashVal').textContent='$'+accountCash.toFixed(2);$('cfgCashDisplay').textContent='$'+accountCash.toFixed(2);$('activeStakeSummary').textContent=stakePct+'%';$('activeMaxEntries').textContent=maxEntriesPerRound;$('radarMetaText').textContent='META $'+metaBalance.toLocaleString('en-US');
+      $('historyStorageStatus').textContent=f.storageError||'Guardado en servidor';$('statusText').textContent=botRunning?'EN LÍNEA':'PAUSADO';$('accountCashVal').textContent='$'+accountCash.toFixed(2);$('cfgCashDisplay').textContent='$'+accountCash.toFixed(2);$('activeStakeSummary').textContent=stakePct+'%';$('activeMaxEntries').textContent=maxEntriesPerRound;
       $('roundIdBadge').textContent='BTC-5M '+roundLabel(roundNumber);$('feedLatency').textContent=f.error||'Servidor activo';$('feedDot').style.background=f.error?'#ff4d5a':'#00e5a0';$('btcLivePrice').textContent=f.btc?'$'+f.btc.toFixed(2)+' · '+f.source:'SIN DATOS BTC';$('btcTargetSub').style.color=f.target&&f.btc<f.target?'#ff4d5a':'#00e5a0';$('btcTargetSub').textContent=f.target?'TARGET $'+f.target.toFixed(2)+' · '+(f.btc?(f.btc-f.target).toFixed(2)+'$':'--'):'Esperando apertura oficial';
-      quotes=f.quotes||{};if(quotes.UP&&quotes.DOWN)$('radarPolyPrice').textContent=`POLY ASK: UP ${quotes.UP.ask.toFixed(1)}¢ / DN ${quotes.DOWN.ask.toFixed(1)}¢`;
-      if(!activePos)$('openPnlCardSub').textContent=(f.entryStatus||f.error||'Esperando señal del cerebro')+(v.pendingPositions?.length?' · '+v.pendingPositions.length+' pendiente(s) de liquidación':'');
+      quotes=f.quotes||{};
+      if(!activePos)$('openPnlCardSub').textContent=(f.entryStatus||f.error||'Esperando señal del cerebro');
       applyPressureUI(f.pressureUp);
       if(f.signal){applySignalUI(f.signal.direction,f.signal.score);$('brainDecisionBadge').textContent=f.signal.label;for(const [id,val,num] of f.signal.ind){$('ind'+id+'Val').textContent=val;$('ind'+id+'Bar').style.width=Math.min(100,Math.abs(num)*100)+'%';$('ind'+id+'Bar').style.background=num>=0?'#00e5a0':'#ff4d5a';$('ind'+id+'Val').style.color=num>=0?'#00e5a0':'#ff4d5a';}}else{$('signalDir').textContent=v.locked==='UP'?'▲ UP':v.locked==='DOWN'?'▼ DOWN':'ESPERA';$('signalPercent').textContent='--';$('brainDecisionBadge').textContent=f.error||'Esperando datos';for(const id of ['Obi','Cvd','Mom','Ema','Lag']){$('ind'+id+'Val').textContent='--';$('ind'+id+'Bar').style.width='0%';}}
-      if(activePos){if(f.positionFresh)updateActivePosition();else{$('posTag').textContent='POSICIÓN ABIERTA · SIN COTIZACIÓN VIGENTE';$('livePriceDisplay').textContent='--¢';}}else{resetPositionUI();$('posTag').textContent='SIN POSICIÓN · ESCANEANDO';$('openPnlCardVal').textContent='$0.00';$('openPnlCardSub').textContent=(f.entryStatus||f.error||'Esperando señal del cerebro')+(v.pendingPositions?.length?' · '+v.pendingPositions.length+' pendiente(s) de liquidación':'');$('livePriceDisplay').textContent='--¢';}
+      if(activePos){if(f.positionFresh)updateActivePosition();else{$('posTag').textContent='POSICIÓN ABIERTA · SIN COTIZACIÓN VIGENTE';$('livePriceDisplay').textContent='--¢';}}else{resetPositionUI();$('posTag').textContent='SIN POSICIÓN · ESCANEANDO';$('openPnlCardVal').textContent='$0.00';$('openPnlCardSub').textContent=(f.entryStatus||f.error||'Esperando señal del cerebro');$('livePriceDisplay').textContent='--¢';}
       if(f.notice&&f.notice!==window.lastNotice){window.lastNotice=f.notice;showToast(f.notice);}
     }
     // =========================================================
@@ -1276,24 +1269,47 @@ class PaperEngine:
         if s['roundNumber']!=start:
             s.update(roundNumber=start,entriesThisRound=0,locked=None);self.obi_filtered=None;self.obi_at=0;changed=True
         if changed:self.save()
+    def official_result(self, p):
+        slug=p['slug']
+        rows=self.get('https://gamma-api.polymarket.com/markets',slug=slug,closed='true')
+        if not rows:
+            rows=self.get('https://gamma-api.polymarket.com/markets',slug=slug)
+        for m in rows:
+            if m.get('slug')!=slug or not m.get('closed'):continue
+            status=str(m.get('umaResolutionStatus') or '').lower()
+            if status and status!='resolved':continue
+            outcomes=[str(x).upper() for x in self.parse(m['outcomes'])]
+            prices=list(map(float,self.parse(m['outcomePrices'])))
+            if len(outcomes)==len(prices)==2 and set(outcomes)=={'UP','DOWN'} and sorted(prices)==[0.,1.]:
+                return dict(zip(outcomes,prices))[p['direction']]
+        return None
+    def settle_pending(self,p,price):
+        with self.lock:
+            if p not in self.state['pendingPositions']:return
+            before=copy.deepcopy(self.state)
+            try:
+                self.record_close(p,price*100,'EXPIRE_WIN' if price else 'EXPIRE_LOSS')
+                self.state['pendingPositions'].remove(p)
+                self.save()
+                if self.storageError:
+                    self.state=before;self.state['botRunning']=False
+            except Exception:
+                self.state=before;self.state['botRunning']=False
+                raise
     def settlement_loop(self):
+        import logging
+        log=logging.getLogger('jc.settlement')
         while True:
             with self.lock:
                 self.rollover(int(time.time())//300*300)
                 pending=copy.deepcopy(self.state['pendingPositions'])
             for p in pending:
                 try:
-                    rows=self.get('https://gamma-api.polymarket.com/markets',slug=p['slug'])
-                    if not rows or not rows[0].get('closed'):continue
-                    m=rows[0];prices=dict(zip([x.upper() for x in self.parse(m['outcomes'])],map(float,self.parse(m['outcomePrices']))))
-                    if sorted(prices.values())!=[0.,1.]:continue
-                    price=prices[p['direction']]
-                    with self.lock:
-                        if p in self.state['pendingPositions']:
-                            self.record_close(p,price*100,'EXPIRE_WIN' if price else 'EXPIRE_LOSS')
-                            self.state['pendingPositions'].remove(p);self.save()
-                except Exception:continue
-            time.sleep(3)
+                    price=self.official_result(p)
+                    if price is not None:self.settle_pending(p,price)
+                except Exception as exc:
+                    log.warning('Liquidacion pendiente %s: %s',p.get('slug'),exc)
+            time.sleep(10)
     def cycle(self,start):
         self.rollover(start);s=self.state;now=time.time();f=self.feed.snapshot();pos=s['activePos'];self.error='';self.signal=None;self.entryStatus='Esperando señal del cerebro'
         if pos and pos['slug']==self.market['slug']:
@@ -1326,7 +1342,7 @@ class PaperEngine:
         elif not self.market or self.market['slug']!='btc-updown-5m-'+str(start) or now-self.polyAt>=5: status='Esperando cotización vigente'
         elif remaining<=2: status='Ronda por finalizar'
         elif not 0<price<100: status='Sin oferta de compra disponible'
-        elif price>s['maxEntryPriceCents']: status=f'Esperando precio de entrada · {price:.1f}¢ / máximo {s["maxEntryPriceCents"]}¢'
+        elif price>s['maxEntryPriceCents']: status='Esperando precio de entrada'
         elif price>=s['takeProfitCents']: status='Precio igual o superior al Take Profit'
         elif not 0<stake<=available: status='Saldo insuficiente para la apuesta'
         else:
