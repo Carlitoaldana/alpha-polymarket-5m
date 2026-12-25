@@ -3,5 +3,6 @@ requests
 cryptography
 pandas
 edge-tts>=6.1.12
+websocket-client
 
 
