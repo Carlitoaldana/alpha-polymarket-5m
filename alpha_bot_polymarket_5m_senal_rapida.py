@@ -1201,8 +1201,7 @@ HTML_APP = r"""<!DOCTYPE html>
 # El componente conserva su estado JS mientras Streamlit entrega datos del servidor.
 import asyncio, datetime, json, pathlib, tempfile, threading, time
 import requests
-from tornado.websocket import websocket_connect
-from tornado.httpclient import HTTPRequest
+
 
 class OfficialFeed:
     def __init__(self):
@@ -1213,7 +1212,7 @@ class OfficialFeed:
         self.target_error = 'Buscando apertura oficial'
         self.ws_error = 'Conectando Chainlink'
         threading.Thread(target=self.target_loop, daemon=True).start()
-        threading.Thread(target=lambda: asyncio.run(self.oracle_loop()), daemon=True).start()
+        threading.Thread(target=self.oracle_loop, daemon=True).start()
 
     def target_loop(self):
         session = requests.Session()
@@ -1257,25 +1256,34 @@ class OfficialFeed:
                     self.ws_error=''
         except (ValueError,KeyError,TypeError): return
 
-    async def oracle_loop(self):
+    def oracle_loop(self):
         while True:
-            ws=None
+            ws = None
             try:
-                ws=await websocket_connect(HTTPRequest('wss://ws-live-data.polymarket.com',connect_timeout=10,request_timeout=15))
-                await ws.write_message(json.dumps({'action':'subscribe','subscriptions':[{'topic':'crypto_prices_chainlink','type':'*','filters':json.dumps({'symbol':'btc/usd'})}]}))
+                import websocket
+                ws = websocket.create_connection('wss://ws-live-data.polymarket.com', timeout=5)
+                ws.send(json.dumps({'action':'subscribe','subscriptions':[{'topic':'crypto_prices_chainlink','type':'*','filters':json.dumps({'symbol':'btc/usd'})}]}))
+                last_ping = time.monotonic()
                 while True:
-                    try: msg=await asyncio.wait_for(ws.read_message(),timeout=5)
-                    except asyncio.TimeoutError:
-                        await ws.write_message('PING'); continue
-                    if msg is None: raise ConnectionError('socket cerrado')
-                    try: data=json.loads(msg)
-                    except (ValueError,TypeError): continue
-                    if isinstance(data,dict) and data.get('topic')=='crypto_prices_chainlink': self.ingest(data.get('payload'))
+                    if time.monotonic() - last_ping >= 5:
+                        ws.send('PING')
+                        last_ping = time.monotonic()
+                    try:
+                        msg = ws.recv()
+                    except websocket.WebSocketTimeoutException:
+                        continue
+                    if not msg: raise ConnectionError('socket cerrado')
+                    try: data = json.loads(msg)
+                    except (ValueError, TypeError): continue
+                    if isinstance(data, dict) and data.get('topic') == 'crypto_prices_chainlink':
+                        self.ingest(data.get('payload'))
             except Exception as exc:
-                with self.lock: self.ws_error='Chainlink: '+str(exc)[:100]
+                with self.lock: self.ws_error = 'Chainlink: '+str(exc)[:100]
             finally:
-                if ws is not None: ws.close()
-            await asyncio.sleep(2)
+                if ws is not None:
+                    try: ws.close()
+                    except Exception: pass
+            time.sleep(2)
 
     def snapshot(self):
         with self.lock:
