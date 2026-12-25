@@ -902,14 +902,14 @@ HTML_APP = r"""<!DOCTYPE html>
       const isWin = pnlUsd >= 0;
 
       // Actualizar UI
-      document.getElementById('posTag').textContent = `POLYMARKET · ${activePos.direction} @ ${activePos.entryCents}¢ ($${activePos.stakeUsd.toFixed(2)})`;
+      document.getElementById('posTag').textContent = `POLYMARKET · ${activePos.direction} @ ${cents(activePos.entryCents)} ($${activePos.stakeUsd.toFixed(2)})`;
       document.getElementById('posTag').className = `font-mono-tech text-[11px] font-bold tracking-wider ${activePos.direction === 'UP' ? 'text-[#00e5a0]' : 'text-[#ff4d5a]'}`;
       document.getElementById('stopCentsDisplay').textContent = activePos.stopPct > 0 ? `${activePos.stopCents.toFixed(2)}¢ (${activePos.stopPct}%)` : "OFF";
-      document.getElementById('entryCentsDisplay').textContent = `${activePos.entryCents}¢`;
-      document.getElementById('targetCentsDisplay').textContent = `${activePos.targetCents}¢`;
+      document.getElementById('entryCentsDisplay').textContent = `${cents(activePos.entryCents)}`;
+      document.getElementById('targetCentsDisplay').textContent = `${cents(activePos.targetCents)}`;
 
       const pnlStr = `${isWin ? '+' : '-'}$${Math.abs(pnlUsd).toFixed(2)}`;
-      document.getElementById('livePriceDisplay').innerHTML = `${cur}¢ <span class="text-xs font-bold">(${pnlStr} · ${(100*pnlUsd/activePos.stakeUsd).toFixed(2)}%)</span>`;
+      document.getElementById('livePriceDisplay').innerHTML = `${cents(cur)} <span class="text-xs font-bold">(${pnlStr} · ${(100*pnlUsd/activePos.stakeUsd).toFixed(2)}%)</span>`;
       document.getElementById('livePriceDisplay').className = `text-base sm:text-xl font-extrabold ${isWin ? 'text-[#00e5a0]' : 'text-[#ff4d5a]'}`;
 
       document.getElementById('openPnlCardVal').textContent = pnlStr;
@@ -931,11 +931,11 @@ HTML_APP = r"""<!DOCTYPE html>
     // =========================================================
     function renderRoundHistory(){
       const total=roundHistoryData.length,wins=roundHistoryData.filter(r=>r.resultado==='GANADA').length;
-      $('roundHistoryBody').innerHTML=roundHistoryData.slice(0,historyLimit).map(r=>`<article class="rounded-xl border border-[#26343d] bg-[#0b1014] p-3 font-mono-tech text-xs flex flex-col gap-2">
-        <div class="flex flex-wrap justify-between gap-2 text-[#94a3b8]"><span>${r.fecha||''} · ${r.hora}</span><span>Cierre ${r.cierre||'--'}</span></div>
-        <div class="flex justify-between gap-2 font-bold"><span style="color:${r.senal==='UP'?'#00e5a0':'#ff4d5a'}">${r.senal==='UP'?'▲':'▼'} ${r.senal}</span><span style="color:${r.resultado==='GANADA'?'#00e5a0':'#ff4d5a'}">${r.resultado} · ${r.pnl}</span></div>
-        <div class="grid grid-cols-2 gap-2 text-[#cbd5e1]"><span>Entrada: ${cents(r.entry)}</span><span>Salida: ${cents(r.exit)}</span><span>Inversión: ${r.inversion}</span><span>Stop: ${r.stop==='OFF'?'OFF':cents(r.stop)}</span><span>Objetivo: ${cents(r.objetivo)}</span><span>Retorno: ${(100*r.net/Number(r.inversion.slice(1))).toFixed(2)}%</span></div>
-        <div class="text-[#94a3b8]">Motivo: ${({'TP':'Take Profit','SL':'Stop Loss','SL (deslizamiento)':'Stop Loss (deslizamiento)','MANUAL':'Cierre manual','EXPIRE_WIN':'Liquidación ganada','EXPIRE_LOSS':'Liquidación perdida'})[r.motivo]||r.motivo}</div></article>`).join('')||'<p class="text-[#94a3b8] text-xs">Sin operaciones cerradas.</p>';
+      const reasons={'TP':'Take Profit','SL':'Stop Loss','SL (deslizamiento)':'Stop Loss','MANUAL':'Cierre manual','EXPIRE_WIN':'Liquidación oficial','EXPIRE_LOSS':'Liquidación oficial'};
+      $('roundHistoryBody').innerHTML=roundHistoryData.slice(0,historyLimit).map(r=>`<article class="rounded-xl border border-[#26343d] bg-[#0b1014] px-3 py-2 flex items-center justify-between gap-2">
+        <div class="min-w-0 flex-1"><div class="text-xs font-bold text-[#f1f5f9]">BTC · <span style="color:${r.senal==='UP'?'#00e5a0':'#ff4d5a'}">${r.senal}</span> · ${reasons[r.motivo]||r.motivo}</div>
+        <div class="text-[11px] text-[#94a3b8] mt-1">${cents(r.entry)} → ${cents(r.exit)} · ${r.fecha||''} ${r.cierre||r.hora}</div></div>
+        <span class="text-sm font-bold whitespace-nowrap" style="color:${r.net>=0?'#00e5a0':'#ff4d5a'}">${r.pnl}</span></article>`).join('')||'<p class="text-[#94a3b8] text-xs">Sin operaciones cerradas.</p>';
       $('historyMore').classList.toggle('hidden',total<=historyLimit);$('historyMore').textContent=`Ver más (${Math.min(historyLimit,total)} de ${total})`;
       $('histTotalCount').textContent=total;$('histWinCount').textContent=wins;$('histWinRate').textContent=(total?Math.round(wins/total*100):0)+'%';
       $('accountingSummary').textContent=`${total} operaciones · ${wins}G / ${total-wins}P`;
