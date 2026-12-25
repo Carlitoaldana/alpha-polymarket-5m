@@ -748,32 +748,48 @@ HTML_APP = r"""<!DOCTYPE html>
     <section id="tabPanel-conexion" class="hidden flex-col gap-4">
       <div class="hud-panel hud-panel-gold p-4 sm:p-6">
         <h2 class="font-mono-tech text-sm font-bold tracking-[0.16em] text-[#ffb830] uppercase pb-3 mb-4 border-b border-[#1d2730]">
-          CONEXIÓN POLYMARKET CLOB API
+          CONEXIÓN POLYMARKET · TARGET + POLYBOLT CHAINLINK
         </h2>
 
-        <div id="connStatusBanner" class="p-3.5 rounded-lg border border-[#f5a623]/40 bg-[#f5a623]/10 text-[#f1f5f9] text-sm mb-5">
-          <strong>MODO SIMULACIÓN (PAPER) CON FEED EN VIVO.</strong>
-          <div class="font-mono-tech text-xs text-[#cbd5e1] mt-1">Usa datos públicos reales de BTC + libro simulado Polymarket 5m.</div>
+        <div id="connStatusBanner" class="p-3.5 rounded-lg border border-[#00e5a0]/35 bg-[#00e5a0]/10 text-[#f1f5f9] text-sm mb-5">
+          <strong>FEED PÚBLICO OFICIAL (sin login).</strong>
+          <div class="font-mono-tech text-xs text-[#cbd5e1] mt-1">Target: /api/crypto/crypto-price (openPrice). BTC en vivo: /api/crypto/price-history (mismo endpoint que la web de Polymarket).</div>
         </div>
 
         <div class="flex flex-col gap-4">
           <div class="flex flex-col sm:flex-row sm:items-center gap-2 sm:gap-4">
-            <label for="apiKeyInput" class="sm:w-36 font-mono-tech text-xs font-bold text-[#cbd5e1] shrink-0">API Key ID (L2)</label>
-            <input id="apiKeyInput" type="text" placeholder="Solo requerido para modo REAL (va en Streamlit Secrets)" class="hud-input w-full" />
+            <label for="apiKeyInput" class="sm:w-40 font-mono-tech text-xs font-bold text-[#cbd5e1] shrink-0">CLOB API Key</label>
+            <input id="apiKeyInput" type="password" autocomplete="off" placeholder="POLYMARKET_API_KEY (solo en Streamlit Secrets)" class="hud-input w-full" />
           </div>
 
-          <div class="flex flex-col sm:flex-row sm:items-start gap-2 sm:gap-4">
-            <label for="apiSecretInput" class="sm:w-36 font-mono-tech text-xs font-bold text-[#cbd5e1] shrink-0 sm:pt-2">Private Key / Secret</label>
-            <textarea id="apiSecretInput" rows="3" placeholder="Recomendado guardar en st.secrets de Streamlit Cloud" class="hud-textarea w-full resize-y"></textarea>
+          <div class="flex flex-col sm:flex-row sm:items-center gap-2 sm:gap-4">
+            <label for="apiSecretInput" class="sm:w-40 font-mono-tech text-xs font-bold text-[#cbd5e1] shrink-0">CLOB Secret</label>
+            <input id="apiSecretInput" type="password" autocomplete="off" placeholder="POLYMARKET_API_SECRET" class="hud-input w-full" />
+          </div>
+
+          <div class="flex flex-col sm:flex-row sm:items-center gap-2 sm:gap-4">
+            <label for="apiPassphraseInput" class="sm:w-40 font-mono-tech text-xs font-bold text-[#cbd5e1] shrink-0">CLOB Passphrase</label>
+            <input id="apiPassphraseInput" type="password" autocomplete="off" placeholder="POLYMARKET_API_PASSPHRASE" class="hud-input w-full" />
+          </div>
+
+          <div class="flex flex-col sm:flex-row sm:items-center gap-2 sm:gap-4">
+            <label for="chainlinkKeyInput" class="sm:w-40 font-mono-tech text-xs font-bold text-[#cbd5e1] shrink-0">Chainlink API Key</label>
+            <input id="chainlinkKeyInput" type="password" autocomplete="off" placeholder="CHAINLINK_API_KEY (formulario Polymarket Institutional)" class="hud-input w-full" />
+          </div>
+
+          <div class="rounded-lg border border-[#1d2730] bg-[#0b1118] p-3 font-mono-tech text-[11px] text-[#94a3b8] leading-relaxed">
+            <div class="text-[#ffb830] font-bold mb-1">DATOS · SIN FORMULARIOS</div>
+            Target y BTC actual se leen de las mismas APIs públicas que muestra polymarket.com sin iniciar sesión.
+            Las claves CLOB de abajo solo harían falta si en el futuro activas trading REAL; el feed PAPER no las necesita.
           </div>
 
           <p id="connHelperText" class="font-mono-tech text-xs text-[#94a3b8]">
-            En modo PAPER el cerebro corre 100% en vivo sin arriesgar dinero real.
+            PAPER con feed oficial público. Sin target/BTC vigentes no se permiten compras.
           </p>
 
           <div>
             <button type="button" onclick="connectPolymarket()" class="tac-btn btn-iniciar px-8 py-3 text-sm">
-              VERIFICAR CONEXIÓN
+              VERIFICAR FEED OFICIAL
             </button>
           </div>
         </div>
@@ -1037,7 +1053,8 @@ HTML_APP = r"""<!DOCTYPE html>
     function toggleAccountMode(){showToast('Solo PAPER');}
     function saveConfig(){sendCommand('config',{assignedCapital:Number($('cfgCapital').value),metaBalance:Number($('cfgMeta').value),stakePct:Number($('cfgStakePct').value),maxEntriesPerRound:Number($('cfgMaxEntries').value),maxEntryPriceCents:Number($('cfgMaxPrice').value),takeProfitCents:Number($('cfgTakeProfit').value),stopLossPct:Number($('cfgStopLoss').value)});}
     function connectPolymarket() {
-      pollLiveBtcPrice(); showToast('Consultando conexión pública');
+      sendCommand('poll');
+      showToast('Verificando feed público oficial Polymarket');
     }
 
     // =========================================================
@@ -1078,114 +1095,162 @@ import requests
 
 
 class OfficialFeed:
+    """
+    Mismas fuentes públicas que la web de Polymarket (sin login ni formularios):
+    - Target: GET /api/crypto/crypto-price → openPrice (Price to Beat)
+    - BTC en vivo: GET /api/crypto/price-history → último value (Current Price del gráfico)
+    Parámetros alineados con la UI: variant=fiveminute, twapEnabled=true, twapLookbackSeconds=60
+    """
     def __init__(self):
         self.lock = threading.Lock()
         self.oracle = None
         self.start = 0
         self.target = None
         self.target_error = 'Buscando apertura oficial'
-        self.ws_error = 'Conectando Chainlink'
-        threading.Thread(target=self.target_loop, daemon=True).start()
-        threading.Thread(target=self.oracle_loop, daemon=True).start()
+        self.ws_error = 'Conectando precio oficial'
+        self._last_log = 0
+        threading.Thread(target=self.target_loop, daemon=True, name='pm-target').start()
+        threading.Thread(target=self.oracle_loop, daemon=True, name='pm-oracle').start()
+
+    def _log(self, msg):
+        try:
+            print(f'[OfficialFeed {time.strftime("%H:%M:%S")}] {msg}', flush=True)
+        except Exception:
+            pass
+
+    def _session(self):
+        s = requests.Session()
+        s.headers.update({
+            'Accept': 'application/json',
+            'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+            'Origin': 'https://polymarket.com',
+            'Referer': 'https://polymarket.com/',
+            'Cache-Control': 'no-cache',
+        })
+        return s
+
+    @staticmethod
+    def _iso(ts):
+        return datetime.datetime.fromtimestamp(ts, datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%S.000Z')
 
     def target_loop(self):
-        session = requests.Session()
+        session = self._session()
         while True:
-            start = int(time.time()) // 300 * 300
+            now = time.time()
+            start = int(now) // 300 * 300
             with self.lock:
                 if self.start != start:
-                    self.start, self.target = start, None
+                    self.start = start
+                    self.target = None
                     self.target_error = 'Buscando apertura oficial'
-                needed = self.target is None and time.time() >= start + 3
-            if needed:
-                try:
-                    iso = lambda t: datetime.datetime.fromtimestamp(t, datetime.timezone.utc).isoformat(timespec='milliseconds').replace('+00:00','Z')
-                    r = session.get('https://polymarket.com/api/crypto/crypto-price', params={'symbol':'BTC','eventStartTime':iso(start),'variant':'fiveminute','endDate':iso(start+300)}, headers={'Accept':'application/json','User-Agent':'Mozilla/5.0'}, timeout=8)
-                    r.raise_for_status()
-                    payload = r.json()
-                    if payload.get('completed') is True or payload.get('closePrice') is not None:
-                        raise ValueError('respuesta de ronda cerrada')
-                    value = float(payload['openPrice'])
-                    # No aceptar una apertura contradictoria con el cierre oficial anterior.
-                    previous = session.get('https://polymarket.com/api/crypto/crypto-price', params={'symbol':'BTC','eventStartTime':iso(start-300),'variant':'fiveminute','endDate':iso(start)}, headers={'Accept':'application/json','User-Agent':'Mozilla/5.0'}, timeout=8)
-                    previous.raise_for_status()
-                    prior = previous.json().get('closePrice')
-                    if prior is not None and abs(float(prior)-value)>0.01: raise ValueError('Target no coincide con cierre anterior')
-                    if payload.get('eventStartTime') and datetime.datetime.fromisoformat(payload['eventStartTime'].replace('Z','+00:00')).timestamp()!=start: raise ValueError('apertura de otra ronda')
-                    if not 0 < value < 10000000: raise ValueError('apertura inválida')
-                    time.sleep(0.5)
-                    check = session.get(r.url, headers={'Accept':'application/json','User-Agent':'Mozilla/5.0','Cache-Control':'no-cache'}, timeout=8)
-                    check.raise_for_status()
-                    verified = check.json()
-                    if verified.get('completed') is True or verified.get('closePrice') is not None or abs(float(verified['openPrice'])-value)>0.005:
-                        raise ValueError('Apertura todavía no confirmada')
-                    with self.lock:
-                        if self.start == start and int(time.time())//300*300 == start:
-                            self.target, self.target_error = value, ''
-                except Exception as exc:
-                    with self.lock:
-                        if self.start == start and int(time.time())//300*300 == start and self.target is None:
-                            self.target_error = 'Apertura: '+str(exc)[:110]
-            # Reintentar solo mientras falta la apertura; vigilar el cambio de ronda.
-            time.sleep(min(3 if needed else 0.25, max(0.01, start+300-time.time())))
-
-    def ingest(self, p, symbol=None):
-        if isinstance(p,list):
-            for item in p: self.ingest(item,symbol)
-            return
-        if not isinstance(p,dict): return
-        symbol=p.get('symbol',symbol)
-        if isinstance(p.get('data'),list):
-            self.ingest(p['data'],symbol); return
-        if str(symbol).lower()!='btc/usd': return
-        try:
-            t=float(p['timestamp']); v=float(p['value'])
-            if t<1e12: t*=1000
-            if not 0<v<10000000 or t>time.time()*1000+2000: return
+                    self._log(f'Nueva ronda start={start}')
+            if now < start + 1.0:
+                time.sleep(0.2)
+                continue
             with self.lock:
-                if self.oracle is None or t>=self.oracle['timestamp']:
-                    self.oracle={'symbol':'btc/usd','timestamp':t,'value':v}
-                    self.ws_error=''
-        except (ValueError,KeyError,TypeError): return
+                if self.target is not None and self.start == start:
+                    time.sleep(0.5)
+                    continue
+            try:
+                params = {
+                    'symbol': 'BTC',
+                    'eventStartTime': self._iso(start),
+                    'variant': 'fiveminute',
+                    'endDate': self._iso(start + 300),
+                    'twapEnabled': 'true',
+                    'twapLookbackSeconds': '60',
+                }
+                r = session.get('https://polymarket.com/api/crypto/crypto-price', params=params, timeout=8)
+                if r.status_code != 200:
+                    raise ValueError(f'HTTP {r.status_code}: {r.text[:160]}')
+                payload = r.json()
+                if payload.get('completed') is True or payload.get('closePrice') is not None:
+                    raise ValueError('ronda cerrada en respuesta')
+                if payload.get('openPrice') is None:
+                    raise ValueError(f'sin openPrice: {payload}')
+                value = float(payload['openPrice'])
+                if not (1000 < value < 10_000_000):
+                    raise ValueError(f'openPrice inválido: {value}')
+                time.sleep(0.3)
+                r2 = session.get(r.url, timeout=8)
+                r2.raise_for_status()
+                v2 = float(r2.json()['openPrice'])
+                if abs(v2 - value) > 0.05:
+                    raise ValueError(f'openPrice inestable {value} vs {v2}')
+                with self.lock:
+                    if self.start == start and int(time.time()) // 300 * 300 == start:
+                        self.target = value
+                        self.target_error = ''
+                        self._log(f'TARGET oficial openPrice={value}')
+            except Exception as exc:
+                msg = f'Apertura: {exc}'
+                with self.lock:
+                    if self.start == start and self.target is None:
+                        self.target_error = msg[:160]
+                if time.time() - self._last_log > 8:
+                    self._log(msg)
+                    self._last_log = time.time()
+            time.sleep(1.0)
 
     def oracle_loop(self):
+        """Poll del mismo endpoint público price-history que usa la UI de Polymarket."""
+        session = self._session()
         while True:
-            ws = None
             try:
-                import websocket
-                ws = websocket.create_connection('wss://ws-live-data.polymarket.com', timeout=2, origin='https://polymarket.com')
-                ws.send(json.dumps({'action':'subscribe','subscriptions':[{'topic':'crypto_prices_chainlink','type':'*','filters':''}]}))
-                last_ping = time.monotonic()
-                connected_at = time.monotonic()
-                while True:
-                    with self.lock:
-                        recent = self.oracle is not None and time.time()*1000-self.oracle['timestamp']<15000
-                    if not recent and time.monotonic()-connected_at>25: raise ConnectionError('sin ticks BTC recientes')
-                    if time.monotonic() - last_ping >= 4:
-                        ws.send('PING')
-                        last_ping = time.monotonic()
-                    try:
-                        msg = ws.recv()
-                    except websocket.WebSocketTimeoutException:
-                        continue
-                    if not msg: continue
-                    try: data = json.loads(msg)
-                    except (ValueError, TypeError): continue
-                    for frame in data if isinstance(data,list) else [data]:
-                        if not isinstance(frame,dict): continue
-                        if frame.get('topic') == 'crypto_prices_chainlink':
-                            self.ingest(frame.get('payload'))
+                now = time.time()
+                start = int(now) // 300 * 300
+                params = {
+                    'symbol': 'BTC',
+                    'eventStartTime': self._iso(start),
+                    'variant': 'fiveminute',
+                    'endDate': self._iso(start + 300),
+                    'twapEnabled': 'true',
+                    'historySeed': 'true',
+                    'twapLookbackSeconds': '60',
+                }
+                r = session.get('https://polymarket.com/api/crypto/price-history', params=params, timeout=8)
+                if r.status_code != 200:
+                    raise ValueError(f'HTTP {r.status_code}: {r.text[:160]}')
+                series = r.json()
+                if not isinstance(series, list) or not series:
+                    raise ValueError('price-history vacío')
+                last = series[-1]
+                if not isinstance(last, dict) or last.get('value') is None:
+                    raise ValueError(f'punto inválido: {last}')
+                value = float(last['value'])
+                ts = last.get('timestamp')
+                if ts is None:
+                    ts = time.time() * 1000
+                else:
+                    ts = float(ts)
+                    if ts < 1e12:
+                        ts *= 1000
+                if not (1000 < value < 10_000_000):
+                    raise ValueError(f'value fuera de rango: {value}')
+                # No aceptar puntos de otra ronda (timestamp antes del start)
+                if ts < start * 1000 - 5000:
+                    raise ValueError('punto de ronda anterior')
+                with self.lock:
+                    if self.oracle is None or ts >= self.oracle['timestamp']:
+                        self.oracle = {'symbol': 'btc/usd', 'timestamp': ts, 'value': value}
+                        self.ws_error = ''
             except Exception as exc:
-                with self.lock: self.ws_error = 'Chainlink: '+str(exc)[:100]
-            finally:
-                if ws is not None:
-                    try: ws.close()
-                    except Exception: pass
-            time.sleep(2)
+                msg = f'PriceHistory: {exc}'
+                with self.lock:
+                    self.ws_error = msg[:160]
+                if time.time() - self._last_log > 8:
+                    self._log(msg)
+                    self._last_log = time.time()
+            time.sleep(1.0)
 
     def snapshot(self):
         with self.lock:
-            return {'start':self.start,'target':self.target,'oracle':self.oracle,'error':self.target_error or self.ws_error}
+            return {
+                'start': self.start,
+                'target': self.target,
+                'oracle': self.oracle,
+                'error': self.target_error or self.ws_error,
+            }
 
 @st.cache_resource
 def get_feed(): return OfficialFeed()
