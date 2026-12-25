@@ -810,7 +810,7 @@ HTML_APP = r"""<!DOCTYPE html>
     let entriesThisRound = 0;
 
     // Capital y configuración
-    let accountCash = 5000.00;
+    let accountCash = 5000.00; let assignedCapital=5000;
     let metaBalance = 5500.00;
     let stakePct = 5;
     let maxEntriesPerRound = 1;
@@ -916,12 +916,12 @@ HTML_APP = r"""<!DOCTYPE html>
       $('feedDot').style.background=now-polyAt<5000?'#00e5a0':'#ff4d5a';
       $('btcLivePrice').textContent=now-oracleAt>=5000?(btcSpot>0?'$'+btcSpot.toFixed(2)+' · Coinbase':'SIN DATOS BTC'):'$'+oraclePrice.toFixed(2);$('btcTargetSub').textContent=target?.start===market?.start*1000?'TARGET $'+target.p.toFixed(2)+' · '+(now-oracleAt<5000?(oraclePrice-target.p).toFixed(2)+'$':now-tradeAt<5000?(btcSpot-target.p).toFixed(2)+'$ aprox. Coinbase':'--$'):'TARGET: '+(serverFeedError||'esperando apertura oficial');
       if(quotes.UP&&quotes.DOWN){polyUpCents=quotes.UP.ask;polyDownCents=quotes.DOWN.ask;$('radarPolyPrice').textContent=`POLY ASK: UP ${polyUpCents.toFixed(1)}¢ / DN ${polyDownCents.toFixed(1)}¢`}
-      if(activePos&&activePos.slug===market?.slug&&now-polyAt<5000)updateActivePosition();
-      if(!fresh){$('signalDir').textContent='ESPERA';$('signalPercent').textContent='--';$('brainDecisionBadge').textContent='FALTAN: '+[now-polyAt>=5000?'POLY':null,now-bookAt>=5000?'LIBRO':null,now-tradeAt>=5000?'TRADES':null,target?.start!==market?.start*1000?'TARGET':null,candle.length<9?'EMA':null,samples.length<2||samples[0]?.t>=now-10000?'MOMENTUM':null].filter(Boolean).join(' / ');return}
+      if(activePos&&activePos.slug===market?.slug&&now-polyAt<5000)updateActivePosition();else if(activePos){$("posTag").textContent="POSICIÓN ABIERTA · SIN COTIZACIÓN VIGENTE";$("livePriceDisplay").textContent="--¢";$("posDistanceText").textContent="Esperando cotización o liquidación oficial";$("openPnlCardSub").textContent="Última valoración, no actual";}
+      if(!fresh){for(const id of ['Obi','Cvd','Mom','Ema','Lag']){$('ind'+id+'Val').textContent='--';$('ind'+id+'Bar').style.width='0%'} $('pressureUpLabel').textContent='--';$('pressureDownLabel').textContent='--';$('pressureUpBar').style.width='50%';$('pressureDownBar').style.width='50%';drawProgressArc(0,'UP');$('signalDir').textContent='ESPERA';$('signalPercent').textContent='--';$('brainDecisionBadge').textContent='FALTAN: '+[now-polyAt>=5000?'POLY':null,now-bookAt>=5000?'LIBRO':null,now-tradeAt>=5000?'TRADES':null,target?.start!==market?.start*1000?'TARGET':null,candle.length<9?'EMA':null,samples.length<2||samples[0]?.t>=now-10000?'MOMENTUM':null].filter(Boolean).join(' / ');return}
       const sum=(map,desc)=>[...map].sort((a,b)=>desc?b[0]-a[0]:a[0]-b[0]).slice(0,10).reduce((v,[p,q])=>v+p*q,0);const buy=sum(bids,true),sell=sum(asks,false);const obi=(buy-sell)/Math.max(1,buy+sell);const cvd=trades.reduce((v,x)=>v+x.v,0),vol=trades.reduce((v,x)=>v+Math.abs(x.v),0);const flow=cvd/Math.max(1,vol);const past=samples.find(x=>x.t>=now-15000)||samples[0];const mom=btcSpot-past.p;const ema=n=>candle.reduce((v,x)=>v+(x.p-v)*2/(n+1),candle[0].p);const trend=ema(5)-ema(9);const oracleFresh=now-oracleAt<5000;const dist=(oracleFresh?oraclePrice:btcSpot)-target.p;const remaining=Math.max(1,300-(now/1000-market.start));const directional=.30*clamp(obi*2)+.25*flow+.20*clamp(mom/20)+.10*clamp(trend/30)+.15*clamp(dist/(10+Math.sqrt(remaining)*2));const direction=directional>=0?'UP':'DOWN';const confidence=Math.round(50+50*Math.abs(directional));
-      $('indObiVal').textContent=(50+50*obi).toFixed(1)+'% BIDS';$('indCvdVal').textContent='$'+Math.round(cvd);$('indMomVal').textContent=mom.toFixed(2)+'$ / 15s';$('indEmaVal').textContent=trend>=0?'ALCISTA':'BAJISTA';$('indLagVal').textContent=dist.toFixed(2)+'$'+(oracleFresh?'':' aprox. Coinbase');for(const [id,v] of [['Obi',obi],['Cvd',flow],['Mom',clamp(mom/20)],['Ema',clamp(trend/30)],['Lag',clamp(dist/30)]])$('ind'+id+'Bar').style.width=(50+50*v)+'%';
-      if(!locked)locked=direction;applySignalUI(locked||direction,locked&&locked!==direction?100-confidence:confidence);
-      const d=locked||direction,price=quotes[d].ask; $('brainDecisionBadge').textContent=`${d} · SCORE ${confidence}% · ASK ${price.toFixed(1)}¢${oracleFresh?'':' · BTC Coinbase (aprox.)'}`;
+      $('indObiVal').textContent=(50+50*obi).toFixed(1)+'% BIDS';$('indCvdVal').textContent='$'+Math.round(cvd);$('indMomVal').textContent=mom.toFixed(2)+'$ / 15s';$('indEmaVal').textContent=trend>=0?'ALCISTA':'BAJISTA';$('indLagVal').textContent=dist.toFixed(2)+'$'+(oracleFresh?'':' aprox. Coinbase');for(const [id,v] of [['Obi',obi],['Cvd',flow],['Mom',clamp(mom/20)],['Ema',clamp(trend/30)],['Lag',clamp(dist/30)]]){ $('ind'+id+'Bar').style.width=(Math.abs(v)*100)+'%'; $('ind'+id+'Bar').style.background=v>=0?'#00e5a0':'#ff4d5a'; $('ind'+id+'Val').style.color=v>=0?'#00e5a0':'#ff4d5a'; }
+      if(!locked)locked=direction;const shownScore=locked!==direction?100-confidence:confidence;applySignalUI(locked,shownScore);
+      const d=locked||direction,price=quotes[d].ask; $('brainDecisionBadge').textContent=`${d} · SCORE ${shownScore}% · ACTUAL ${direction} ${confidence}% · ASK ${price.toFixed(1)}¢${oracleFresh?'':' · BTC Coinbase (aprox.)'}`;
       if(!activePos&&botRunning&&locked&&entriesThisRound<maxEntriesPerRound&&accountCash<metaBalance&&price>0&&price<=maxEntryPriceCents&&price<takeProfitCents&&remaining>2)openSimulatedPosition(d,price);
     }
 
@@ -942,10 +942,10 @@ HTML_APP = r"""<!DOCTYPE html>
       if (stakeUsd <= 0 || stakeUsd > accountCash) return;
 
       const contracts = stakeUsd / (entryCents / 100);
-      const stopCents = stopLossPct > 0 ? Math.max(5, Math.round(entryCents * (1 - stopLossPct / 100))) : 1;
+      const stopCents = stopLossPct > 0 ? entryCents * (1 - stopLossPct / 100) : 0;
 
       activePos = {
-        direction, slug:market.slug,
+        direction, slug:market.slug, round:roundNumber, stopPct:stopLossPct,
         entryCents,
         stopCents,
         targetCents: takeProfitCents,
@@ -959,9 +959,16 @@ HTML_APP = r"""<!DOCTYPE html>
       updateActivePosition();
     }
 
+    function resetPositionUI(){
+      $('entryCentsDisplay').textContent='--¢'; $('stopCentsDisplay').textContent='--¢';
+      $('targetCentsDisplay').textContent='--¢'; $('posMarker').style.left='50%';
+      $('posMarker').className='pos-marker absolute top-1/2 -translate-y-1/2 -translate-x-1/2 w-5 h-5 rounded-full border-2 border-white bg-[#1e293b]';
+      $('posDistanceText').textContent='Sin operación abierta';
+      $('livePriceDisplay').className='text-base sm:text-xl font-extrabold text-[#cbd5e1]';
+    }
     function updateActivePosition() {
       if (!activePos) return;
-      const cur = quotes[activePos.direction]?.bid; if(!Number.isFinite(cur)||cur<0)return;
+      const cur = quotes[activePos.direction]?.bid; if(!Number.isFinite(cur)||cur<0||cur>100){$("livePriceDisplay").textContent="SIN BID";return;}
       activePos.currentCents = cur;
 
       const valueUsd = activePos.contracts * (cur / 100);
@@ -971,12 +978,12 @@ HTML_APP = r"""<!DOCTYPE html>
       // Actualizar UI
       document.getElementById('posTag').textContent = `POLYMARKET · ${activePos.direction} @ ${activePos.entryCents}¢ ($${activePos.stakeUsd.toFixed(2)})`;
       document.getElementById('posTag').className = `font-mono-tech text-[11px] font-bold tracking-wider ${activePos.direction === 'UP' ? 'text-[#00e5a0]' : 'text-[#ff4d5a]'}`;
-      document.getElementById('stopCentsDisplay').textContent = `${activePos.stopCents}¢`;
+      document.getElementById('stopCentsDisplay').textContent = activePos.stopPct > 0 ? `${activePos.stopCents.toFixed(2)}¢ (${activePos.stopPct}%)` : "OFF";
       document.getElementById('entryCentsDisplay').textContent = `${activePos.entryCents}¢`;
       document.getElementById('targetCentsDisplay').textContent = `${activePos.targetCents}¢`;
 
       const pnlStr = `${isWin ? '+' : '-'}$${Math.abs(pnlUsd).toFixed(2)}`;
-      document.getElementById('livePriceDisplay').innerHTML = `${cur}¢ <span class="text-xs font-bold">(${pnlStr})</span>`;
+      document.getElementById('livePriceDisplay').innerHTML = `${cur}¢ <span class="text-xs font-bold">(${pnlStr} · ${(100*pnlUsd/activePos.stakeUsd).toFixed(2)}%)</span>`;
       document.getElementById('livePriceDisplay').className = `text-base sm:text-xl font-extrabold ${isWin ? 'text-[#00e5a0]' : 'text-[#ff4d5a]'}`;
 
       document.getElementById('openPnlCardVal').textContent = pnlStr;
@@ -989,12 +996,12 @@ HTML_APP = r"""<!DOCTYPE html>
       marker.style.left = `${leftPct}%`;
       marker.className = `pos-marker absolute top-1/2 -translate-y-1/2 -translate-x-1/2 w-5 h-5 rounded-full border-2 ${isWin ? 'is-winning' : 'is-losing'}`;
 
-      document.getElementById('posDistanceText').innerHTML = `BTC-5M #${roundNumber} · A <span class="text-[#ff4d5a] font-bold">${Math.max(0, cur - activePos.stopCents)}¢</span> del stop · A <span class="text-[#00e5a0] font-bold">${Math.max(0, activePos.targetCents - cur)}¢</span> del objetivo`;
+      document.getElementById('posDistanceText').innerHTML = `BTC-5M #${roundNumber} · A <span class="text-[#ff4d5a] font-bold">${activePos.stopPct>0?Math.max(0, cur - activePos.stopCents).toFixed(2)+"¢":"OFF"}</span> del stop · A <span class="text-[#00e5a0] font-bold">${Math.max(0, activePos.targetCents - cur).toFixed(2)}¢</span> del objetivo`;
 
       // Auto Take Profit / Stop Loss
       if (cur >= activePos.targetCents) {
         closeActivePosition('TP');
-      } else if (stopLossPct > 0 && cur <= activePos.stopCents) {
+      } else if (activePos.stopPct > 0 && cur <= activePos.stopCents) {
         closeActivePosition('SL');
       }
     }
@@ -1017,7 +1024,7 @@ HTML_APP = r"""<!DOCTYPE html>
 
       roundHistoryData.unshift({
         hora: activePos.openTime,
-        ronda: `BTC-5M #${roundNumber}`,
+        ronda: `BTC-5M #${activePos.round}`, motivo:reason==='SL'&&exitCents<activePos.stopCents?'SL (deslizamiento)':reason, stop:activePos.stopPct>0?activePos.stopCents.toFixed(2):"OFF", objetivo:activePos.targetCents,
         senal: activePos.direction,
         entrada: `${activePos.entryCents}¢ → ${exitCents}¢`,
         resultado: isWin ? 'GANADA' : 'PERDIDA',
@@ -1029,6 +1036,7 @@ HTML_APP = r"""<!DOCTYPE html>
       showToast(`${isWin ? '✅ GANADA' : '❌ PERDIDA'} (${reason}): ${isWin ? '+' : '-'}$${Math.abs(pnlUsd).toFixed(2)}`);
 
       activePos = null;
+      resetPositionUI();
       document.getElementById('posTag').textContent = 'SIN POSICIÓN · ESCANEANDO';
       document.getElementById('posTag').className = 'font-mono-tech text-[11px] font-bold text-[#94a3b8] tracking-wider';
       document.getElementById('openPnlCardVal').textContent = '$0.00';
@@ -1057,7 +1065,7 @@ HTML_APP = r"""<!DOCTYPE html>
             <td class="py-2.5 px-3 font-semibold text-[#f1f5f9]">${r.ronda}</td>
             <td class="py-2.5 px-3"><span class="px-2 py-0.5 rounded text-[10px] font-bold ${isUp ? 'bg-[#00e5a0]/15 text-[#00e5a0]' : 'bg-[#ff4d5a]/15 text-[#ff4d5a]'}">${isUp ? '▲ UP' : '▼ DOWN'}</span></td>
             <td class="py-2.5 px-3 text-[#cbd5e1]">${r.entrada}</td>
-            <td class="py-2.5 px-3 font-bold ${isWin ? 'text-[#00e5a0]' : 'text-[#ff4d5a]'}">${r.resultado}</td>
+            <td class="py-2.5 px-3 font-bold ${isWin ? 'text-[#00e5a0]' : 'text-[#ff4d5a]'}">${r.resultado} · ${r.motivo} · SL ${r.stop} · TP ${r.objetivo}¢</td>
             <td class="py-2.5 px-3 text-right text-[#cbd5e1]">${r.inversion}</td>
             <td class="py-2.5 px-3 text-right font-bold ${isWin ? 'text-[#00e5a0]' : 'text-[#ff4d5a]'}">${r.pnl}</td>
           </tr>
@@ -1156,7 +1164,8 @@ HTML_APP = r"""<!DOCTYPE html>
     }
 
     function saveConfig() {
-      accountCash = Number(document.getElementById('cfgCapital').value) || 5000;
+      if(activePos)return showToast('Cierra la posición antes de cambiar ajustes');
+      const capital = Number($('cfgCapital').value); if(Number.isFinite(capital)&&capital>0&&capital!==assignedCapital){accountCash=capital;assignedCapital=capital;}
       metaBalance = Number(document.getElementById('cfgMeta').value) || 5500;
       stakePct = Number(document.getElementById('cfgStakePct').value) || 5;
       maxEntriesPerRound = Number(document.getElementById('cfgMaxEntries').value) || 1;
@@ -1166,7 +1175,7 @@ HTML_APP = r"""<!DOCTYPE html>
 
       document.getElementById('activeStakeSummary').textContent = `${stakePct}%`;
       document.getElementById('activeMaxEntries').textContent = maxEntriesPerRound;
-      document.getElementById('targetCentsDisplay').textContent = `${takeProfitCents}¢`;
+      resetPositionUI(); $('cfgCashDisplay').textContent='$'+accountCash.toFixed(2);
       document.getElementById('radarMetaText').innerHTML = `META $${metaBalance.toLocaleString('en-US')}`;
       document.getElementById('accountCashVal').textContent = `$${accountCash.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
       showToast('✓ Ajustes del cerebro guardados');
@@ -1202,6 +1211,8 @@ HTML_APP = r"""<!DOCTYPE html>
 
     // INIT
     buildOuterCalibrationRing();
+    resetPositionUI();
+    saveConfig();
     renderRoundHistory();
     tickClocks();
     pollLiveBtcPrice();
