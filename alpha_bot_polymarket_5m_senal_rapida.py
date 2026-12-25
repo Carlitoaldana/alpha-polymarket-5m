@@ -362,7 +362,7 @@ HTML_APP = r"""<!DOCTYPE html>
             <span id="statusDot" class="w-2 h-2 rounded-full bg-[#00e5a0] pulse-dot"></span>
             <span id="statusText">PAUSADO</span>
           </div>
-          <button id="headerModePill" type="button" onclick="toggleAccountMode()" class="mode-pill" title="Alternar entre modo PAPER y REAL">
+          <button id="headerModePill" type="button" onclick="toggleAccountMode()" class="mode-pill" title="Simulación PAPER">
             PAPER
           </button>
           <div id="roundIdBadge" class="px-2.5 py-1 rounded-full bg-[#0d1217] border border-[#1d2730] font-mono-tech text-[10px] text-[#ffb830] font-bold">
@@ -521,7 +521,7 @@ HTML_APP = r"""<!DOCTYPE html>
             <div role="progressbar" id="goalProgressTrack" aria-label="Progreso de meta" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" style="height:10px;background:#253039;border-radius:8px;overflow:hidden">
               <div id="goalProgressBar" style="height:100%;width:0%;background:#00e5a0;border-radius:8px;transition:width .3s"></div>
             </div>
-            <div id="goalProgressRemaining" class="font-mono-tech text-xs text-[#cbd5e1] mt-2">Faltan $100.00</div>
+            <div id="goalProgressRemaining" class="font-mono-tech text-xs text-[#cbd5e1] mt-2">Faltan $300.00</div>
           </div>
 
           <div class="hud-panel p-4 flex flex-col justify-center">
@@ -569,7 +569,7 @@ HTML_APP = r"""<!DOCTYPE html>
           </div>
           <!-- 4. Lag Polymarket -->
           <div class="p-3 rounded-lg bg-[#090d12] border border-[#1d2730]">
-            <div class="flex justify-between text-[10px] text-[#94a3b8]"><span>TARGET / TIEMPO (35%)</span><span id="indLagVal" class="text-[#ffb830] font-bold">--</span></div>
+            <div class="flex justify-between text-[10px] text-[#94a3b8]"><span>DISTANCIA AL TARGET (35%)</span><span id="indLagVal" class="text-[#ffb830] font-bold">--</span></div>
             <div class="w-full h-1.5 rounded-full bg-[#13191e] mt-2 overflow-hidden">
               <div id="indLagBar" class="h-full bg-[#ffb830] transition-all duration-300" style="width: 70%;"></div>
             </div>
@@ -684,10 +684,10 @@ HTML_APP = r"""<!DOCTYPE html>
 
           <div class="py-3.5 flex flex-col sm:flex-row sm:items-start sm:justify-between gap-3">
             <div class="sm:max-w-xs">
-              <div class="text-sm font-semibold text-[#f1f5f9]">Meta de saldo acumulado ($)</div>
-              <div class="font-mono-tech text-[11px] text-[#94a3b8] mt-1">Al alcanzarla se detienen las entradas automáticas.</div>
+              <div class="text-sm font-semibold text-[#f1f5f9]">Meta de ganancias netas ($)</div>
+              <div class="font-mono-tech text-[11px] text-[#94a3b8] mt-1">Solo cuentan operaciones cerradas. Al alcanzar la meta se detienen las entradas.</div>
             </div>
-            <input id="cfgMeta" type="number" value="300" min="10" step="10" class="hud-input w-full sm:w-44 text-right" />
+            <input id="cfgMeta" type="number" value="300" min="1" step="0.01" class="hud-input w-full sm:w-44 text-right" />
           </div>
 
           <div class="py-3.5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
@@ -748,48 +748,24 @@ HTML_APP = r"""<!DOCTYPE html>
     <section id="tabPanel-conexion" class="hidden flex-col gap-4">
       <div class="hud-panel hud-panel-gold p-4 sm:p-6">
         <h2 class="font-mono-tech text-sm font-bold tracking-[0.16em] text-[#ffb830] uppercase pb-3 mb-4 border-b border-[#1d2730]">
-          CONEXIÓN POLYMARKET · TARGET + POLYBOLT CHAINLINK
+          CONEXIÓN POLYMARKET · PAPER
         </h2>
 
         <div id="connStatusBanner" class="p-3.5 rounded-lg border border-[#00e5a0]/35 bg-[#00e5a0]/10 text-[#f1f5f9] text-sm mb-5">
-          <strong>FEED PÚBLICO OFICIAL (sin login).</strong>
-          <div class="font-mono-tech text-xs text-[#cbd5e1] mt-1">Target: /api/crypto/crypto-price (openPrice). BTC en vivo: /api/crypto/price-history (mismo endpoint que la web de Polymarket).</div>
+          Comprobando datos públicos…
         </div>
-
         <div class="flex flex-col gap-4">
-          <div class="flex flex-col sm:flex-row sm:items-center gap-2 sm:gap-4">
-            <label for="apiKeyInput" class="sm:w-40 font-mono-tech text-xs font-bold text-[#cbd5e1] shrink-0">CLOB API Key</label>
-            <input id="apiKeyInput" type="password" autocomplete="off" placeholder="POLYMARKET_API_KEY (solo en Streamlit Secrets)" class="hud-input w-full" />
+          <div class="rounded-lg border border-[#1d2730] bg-[#0b1118] p-3 font-mono-tech text-xs text-[#cbd5e1]">
+            <div class="text-[#ffb830] font-bold mb-1">CUENTA REAL · NO CONECTADA</div>
+            Solo simulación. El saldo y las órdenes son de prueba. Esta versión no admite claves ni envía órdenes reales.
           </div>
-
-          <div class="flex flex-col sm:flex-row sm:items-center gap-2 sm:gap-4">
-            <label for="apiSecretInput" class="sm:w-40 font-mono-tech text-xs font-bold text-[#cbd5e1] shrink-0">CLOB Secret</label>
-            <input id="apiSecretInput" type="password" autocomplete="off" placeholder="POLYMARKET_API_SECRET" class="hud-input w-full" />
-          </div>
-
-          <div class="flex flex-col sm:flex-row sm:items-center gap-2 sm:gap-4">
-            <label for="apiPassphraseInput" class="sm:w-40 font-mono-tech text-xs font-bold text-[#cbd5e1] shrink-0">CLOB Passphrase</label>
-            <input id="apiPassphraseInput" type="password" autocomplete="off" placeholder="POLYMARKET_API_PASSPHRASE" class="hud-input w-full" />
-          </div>
-
-          <div class="flex flex-col sm:flex-row sm:items-center gap-2 sm:gap-4">
-            <label for="chainlinkKeyInput" class="sm:w-40 font-mono-tech text-xs font-bold text-[#cbd5e1] shrink-0">Chainlink API Key</label>
-            <input id="chainlinkKeyInput" type="password" autocomplete="off" placeholder="CHAINLINK_API_KEY (formulario Polymarket Institutional)" class="hud-input w-full" />
-          </div>
-
-          <div class="rounded-lg border border-[#1d2730] bg-[#0b1118] p-3 font-mono-tech text-[11px] text-[#94a3b8] leading-relaxed">
-            <div class="text-[#ffb830] font-bold mb-1">DATOS · SIN FORMULARIOS</div>
-            Target y BTC actual se leen de las mismas APIs públicas que muestra polymarket.com sin iniciar sesión.
-            Las claves CLOB de abajo solo harían falta si en el futuro activas trading REAL; el feed PAPER no las necesita.
-          </div>
-
           <p id="connHelperText" class="font-mono-tech text-xs text-[#94a3b8]">
             PAPER con feed oficial público. Sin target/BTC vigentes no se permiten compras.
           </p>
 
           <div>
             <button type="button" onclick="connectPolymarket()" class="tac-btn btn-iniciar px-8 py-3 text-sm">
-              VERIFICAR FEED OFICIAL
+              VERIFICAR DATOS PÚBLICOS
             </button>
           </div>
         </div>
@@ -889,35 +865,33 @@ HTML_APP = r"""<!DOCTYPE html>
     function pollLiveBtcPrice(){sendCommand('poll')}
     function renderServer(f){
       if(bootToken!==f.bootToken){bootToken=f.bootToken;pendingCommand=null;commandQueue.length=0;initialized=false;}
-      if(pendingCommand && f.ack===pendingCommand.id){pendingCommand=null;showToast(f.notice||'Orden recibida');if(commandQueue.length)sendCommand('poll');}
+      if(pendingCommand && f.ack===pendingCommand.id){pendingCommand=null;if(f.ack!==checkRequested)showToast(f.notice||'Orden recibida');if(commandQueue.length)sendCommand('poll');}
       const v=f.state; const old=JSON.stringify(roundHistoryData);roundHistoryData.splice(0,roundHistoryData.length,...v.history);if(old!==JSON.stringify(v.history))renderRoundHistory();
       ({accountCash,assignedCapital,metaBalance,stakePct,maxEntriesPerRound,maxEntryPriceCents,takeProfitCents,stopLossPct,activePos,roundNumber,botRunning}=v);
       if(!initialized){initialized=true;for(const [id,value] of Object.entries({cfgCapital:assignedCapital,cfgMeta:metaBalance,cfgStakePct:stakePct,cfgMaxEntries:maxEntriesPerRound,cfgMaxPrice:maxEntryPriceCents,cfgTakeProfit:takeProfitCents,cfgStopLoss:stopLossPct}))$(id).value=value;renderRoundHistory();}
-      $('historyStorageStatus').textContent=f.storageError||'Guardado en servidor';$('statusText').textContent=botRunning?'EN LÍNEA':'PAUSADO';$('accountCashVal').textContent='$'+accountCash.toFixed(2);const goalPct=metaBalance>assignedCapital?Math.max(0,Math.min(100,(accountCash-assignedCapital)/(metaBalance-assignedCapital)*100)):(accountCash>=metaBalance?100:0);$('goalProgressPct').textContent=goalPct.toFixed(2)+'%';$('goalProgressTarget').textContent='Meta $'+metaBalance.toFixed(2);$('goalProgressBar').style.width=goalPct+'%';$('goalProgressTrack').setAttribute('aria-valuenow',goalPct.toFixed(2));$('goalProgressRemaining').textContent=accountCash>=metaBalance?'Meta alcanzada':'Faltan $'+Math.max(0,metaBalance-accountCash).toFixed(2);$('cfgCashDisplay').textContent='$'+accountCash.toFixed(2);$('activeStakeSummary').textContent=stakePct+'%';$('activeMaxEntries').textContent=maxEntriesPerRound;
+      $('historyStorageStatus').textContent=f.storageError||'Guardado en servidor';$('statusText').textContent=botRunning?'EN LÍNEA':'PAUSADO';$('accountCashVal').textContent='$'+accountCash.toFixed(2);const goalPct=f.goal.percent;$('goalProgressPct').textContent=goalPct.toFixed(2)+'%';$('goalProgressTarget').textContent='Meta $'+metaBalance.toFixed(2);$('goalProgressBar').style.width=goalPct+'%';$('goalProgressTrack').setAttribute('aria-valuenow',goalPct.toFixed(2));$('goalProgressRemaining').textContent=f.goal.reached?'Meta alcanzada':'Faltan $'+f.goal.remaining.toFixed(2);$('cfgCashDisplay').textContent='$'+accountCash.toFixed(2);$('activeStakeSummary').textContent=stakePct+'%';$('activeMaxEntries').textContent=maxEntriesPerRound;
       $('roundIdBadge').textContent='BTC-5M '+roundLabel(roundNumber);$('feedLatency').textContent=f.error||'Servidor activo';$('feedDot').style.background=f.error?'#ff4d5a':'#00e5a0';$('btcLivePrice').textContent=f.btc?'$'+f.btc.toFixed(2)+' · '+f.source:'SIN DATOS BTC';$('btcTargetSub').style.color=f.target&&f.btc<f.target?'#ff4d5a':'#00e5a0';$('btcTargetSub').textContent=f.target?'TARGET $'+f.target.toFixed(2)+' · '+(f.btc?(f.btc-f.target).toFixed(2)+'$':'--'):'Esperando apertura oficial';
-      // Pestaña Conexión: antigüedad real del precio (timestamp original Polymarket)
-      const lagTxt = (f.btcLag!=null && f.btcLag!==undefined) ? (Number(f.btcLag).toFixed(1)+'s') : '--';
-      const liveTxt = f.btc ? ('$'+Number(f.btc).toFixed(2)) : 'SIN DATOS';
-      const tgtTxt = f.target ? ('$'+Number(f.target).toFixed(2)) : '—';
-      const lagOk = f.btc && f.btcLag!=null && Number(f.btcLag)<12;
-      const banner = document.getElementById('connStatusBanner');
-      if(banner){
-        banner.innerHTML = '<strong>FEED PÚBLICO OFICIAL</strong>'
-          + '<div class="font-mono-tech text-xs text-[#cbd5e1] mt-1">Target (fijo): <span class="text-[#f1f5f9]">'+tgtTxt+'</span> · BTC: <span class="text-[#f1f5f9]">'+liveTxt+'</span> · Antigüedad real: <span class="'+(lagOk?'text-[#00e5a0]':'text-[#f5a623]')+'">'+lagTxt+'</span>'+(lagOk?'':' · sin nuevas compras')+'</div>'
-          + '<div class="font-mono-tech text-[10px] text-[#94a3b8] mt-1">Timestamp original de price-history. Se muestra el último precio aunque esté atrasado; compras solo con datos &lt;12s.</div>';
-      }
-      const helper = document.getElementById('connHelperText');
-      if(helper){
-        helper.textContent = f.btc
-          ? ('BTC oficial vigente · lag '+lagTxt+' · source '+(f.source||'Polymarket'))
-          : ('Sin BTC vigente (lag '+(lagTxt)+'). No se permiten compras con datos obsoletos.');
+      const checks = [
+        ['Apertura', f.target != null, f.target],
+        ['BTC Polymarket', f.btcFresh, f.btc],
+        ['Libros UP y DOWN', f.booksOk],
+        ['Libro y operaciones Coinbase', f.coinbaseOk]
+      ];
+      const ready = checks.every(row=>row[1]);
+      $('connStatusBanner').innerHTML = checks.map(([name,ok,value]) =>
+        '<div>'+name+' · <strong style="color:'+(ok?'#00e5a0':'#ffb830')+'">'+
+        (ok ? (value == null ? 'OK' : '$'+value.toFixed(2)) : 'PENDIENTE')+'</strong></div>').join('');
+      $('connHelperText').textContent=ready?'Datos públicos disponibles.':'Esperando datos vigentes.';
+      if(checkRequested && f.ack===checkRequested){
+        checkRequested=null;
+        showToast($('connHelperText').textContent);
       }
 
       quotes=f.quotes||{};
       if(!activePos)$('openPnlCardSub').textContent=(f.entryStatus||f.error||'Esperando señal del cerebro');
       applyPressureUI(f.pressureUp);
-      if(f.signal){applySignalUI(f.signal.direction,f.signal.score);$('brainDecisionBadge').textContent=f.signal.label;for(const [id,val,num] of f.signal.ind){$('ind'+id+'Val').textContent=val;$('ind'+id+'Bar').style.width=Math.min(100,Math.abs(num)*100)+'%';$('ind'+id+'Bar').style.background=num>=0?'#00e5a0':'#ff4d5a';$('ind'+id+'Val').style.color=num>=0?'#00e5a0':'#ff4d5a';}}else{$('signalDir').textContent=v.locked==='UP'?'▲ UP':v.locked==='DOWN'?'▼ DOWN':'ESPERA';$('signalPercent').textContent='--';$('brainDecisionBadge').textContent=f.error||'Esperando datos';for(const id of ['Obi','Cvd','Mom','Ema','Lag']){$('ind'+id+'Val').textContent='--';$('ind'+id+'Bar').style.width='0%';}}
-      if(activePos){if(f.positionFresh)updateActivePosition();else{$('posTag').textContent='POSICIÓN ABIERTA · SIN COTIZACIÓN VIGENTE';$('livePriceDisplay').textContent='--¢';}}else{resetPositionUI();$('posTag').textContent='SIN POSICIÓN · ESCANEANDO';$('openPnlCardVal').textContent='$0.00';$('openPnlCardSub').textContent=(f.entryStatus||f.error||'Esperando señal del cerebro');$('livePriceDisplay').textContent='--¢';}
+      if(f.signal){applySignalUI(f.signal.direction,f.signal.score);$('brainDecisionBadge').textContent=f.signal.label;for(const [id,val,num] of f.signal.ind){$('ind'+id+'Val').textContent=val;$('ind'+id+'Bar').style.width=Math.min(100,Math.abs(num)*100)+'%';$('ind'+id+'Bar').style.background=num>=0?'#00e5a0':'#ff4d5a';$('ind'+id+'Val').style.color=num>=0?'#00e5a0':'#ff4d5a';}}else{drawProgressArc(0,v.locked||'UP');$('signalDir').textContent=v.locked==='UP'?'▲ UP':v.locked==='DOWN'?'▼ DOWN':'ESPERA';$('signalPercent').textContent='--';$('brainDecisionBadge').textContent=f.error||'Esperando datos';for(const id of ['Obi','Cvd','Mom','Ema','Lag']){$('ind'+id+'Val').textContent='--';$('ind'+id+'Bar').style.width='0%';}}
+      if(activePos){if(f.positionFresh && (quotes[activePos.direction]?.bid??-1)>=0)updateActivePosition();else{resetPositionUI();$('posDistanceText').textContent='Esperando precio de venta';$('openPnlCardVal').textContent='--';$('openPnlCardSub').textContent='Sin cotización vigente';$('posTag').textContent='POSICIÓN ABIERTA · SIN COTIZACIÓN VIGENTE';$('livePriceDisplay').textContent='--¢';}}else{resetPositionUI();$('posTag').textContent='SIN POSICIÓN · ESCANEANDO';$('openPnlCardVal').textContent='$0.00';$('openPnlCardSub').textContent=(f.entryStatus||f.error||'Esperando señal del cerebro');$('livePriceDisplay').textContent='--¢';}
       if(f.notice&&f.notice!==window.lastNotice){window.lastNotice=f.notice;showToast(f.notice);}
     }
     // =========================================================
@@ -1070,9 +1044,12 @@ HTML_APP = r"""<!DOCTYPE html>
     function setBotState(state){sendCommand(state==='EN LÍNEA'?'start':'pause');}
     function toggleAccountMode(){showToast('Solo PAPER');}
     function saveConfig(){sendCommand('config',{assignedCapital:Number($('cfgCapital').value),metaBalance:Number($('cfgMeta').value),stakePct:Number($('cfgStakePct').value),maxEntriesPerRound:Number($('cfgMaxEntries').value),maxEntryPriceCents:Number($('cfgMaxPrice').value),takeProfitCents:Number($('cfgTakeProfit').value),stopLossPct:Number($('cfgStopLoss').value)});}
+    let checkRequested=null;
     function connectPolymarket() {
-      sendCommand('poll');
-      showToast('Verificando feed público oficial Polymarket');
+      if(!bootToken || pendingCommand || commandQueue.length){showToast('Esperando al servidor');return;}
+      sendCommand('verify');
+      checkRequested=pendingCommand.id;
+      $('connHelperText').textContent='Consultando el estado del servidor…';
     }
 
     // =========================================================
@@ -1456,7 +1433,7 @@ class PaperEngine:
                     b=self.get('https://clob.polymarket.com/book',token_id=token);quotes[d]=dict(ask=min([float(x['price'])*100 for x in b['asks']] or [100]),bid=max([float(x['price'])*100 for x in b['bids']] or [-1]),asks=b['asks'],bids=b['bids'])
                 with self.lock:
                     if int(time.time())//300*300!=start:continue
-                    self.quotes=quotes;self.polyAt=time.time();self.cycle(start)
+                    self.rollover(start);self.quotes=quotes;self.polyAt=time.time();self.cycle(start)
             except Exception as e:
                 with self.lock:self.error=str(e)[:100];self.signal=None;self.polyAt=0
             time.sleep(.5)
@@ -1465,6 +1442,9 @@ class PaperEngine:
         if p and p['round']<start:
             s['pendingPositions'].append(p);s['activePos']=None;changed=True
         if s['roundNumber']!=start:
+            self.signal=None
+            self.polyAt=0
+            self.error='Esperando datos de la nueva ronda'
             s.update(roundNumber=start,entriesThisRound=0,locked=None);self.obi_filtered=None;self.obi_at=0;changed=True
         if changed:self.save()
     def official_result(self, p):
@@ -1538,18 +1518,26 @@ class PaperEngine:
         trend=ema(5)-ema(9);dist=o['value']-f['target'];remaining=max(1,start+300-now);directional=.05*clamp(obi*2)+.30*flow+.25*clamp(mom/20)+.05*clamp(trend/30)+.35*clamp(dist/(10+math.sqrt(remaining)*2));direction='UP' if directional>=0 else 'DOWN';confidence=math.floor(50+50*abs(directional)+.5)
         if not s['locked']:s['locked']=direction;self.save()
         d=s['locked'];score=confidence if d==direction else 100-confidence;price=self.quotes[d]['ask']
-        lag_note = '' if btc_fresh else f' · BTC {btc_age:.1f}s'
-        self.signal=dict(direction=d,score=score,label=f'{d} · SCORE {score}% · ACTUAL {direction} {confidence}% · ASK {price:.1f}¢{lag_note}',ind=[['Obi',f'{50+50*obi:.1f}% BIDS',obi],['Cvd',f'${cvd:.0f}',flow],['Mom',f'{mom:.2f}$ / 15s',clamp(mom/20)],['Ema','ALCISTA' if trend>=0 else 'BAJISTA',clamp(trend/30)],['Lag',f'{dist:.2f}$ · {btc_age:.1f}s',clamp(dist/(10+math.sqrt(remaining)*2))]])
+        lag_note = '' if btc_fresh else ' · BTC atrasado'
+        self.signal=dict(direction=d,score=score,label=f'{d} · SCORE {score}% · ACTUAL {direction} {confidence}% · ASK {price:.1f}¢{lag_note}',ind=[['Obi',f'{50+50*obi:.1f}% BIDS',obi],['Cvd',f'${cvd:.0f}',flow],['Mom',f'{mom:.2f}$ / 15s',clamp(mom/20)],['Ema','ALCISTA' if trend>=0 else 'BAJISTA',clamp(trend/30)],['Lag',f'{dist:.2f}$',clamp(dist/(10+math.sqrt(remaining)*2))]])
         # Compras solo con BTC vigente (<12s); el radar / % no se apaga
         if btc_fresh:
             self.error=''
             self.try_entry(start, now)
         else:
-            self.error=f'BTC oficial con {btc_age:.1f}s de antigüedad · sin nuevas compras'
+            self.error='BTC atrasado · sin nuevas compras'
             self.entryStatus=self.error
     @staticmethod
     def depth_at(levels,price):
         return sum(float(x['size']) for x in levels if abs(float(x['price'])*100-price)<1e-6)
+    def goal_progress(self):
+        # El efectivo y el capital asignado pueden cambiar sin cerrar operaciones.
+        target = round(self.state['metaBalance'] * 100)
+        earned = sum(round(r['net'] * 100) for r in self.state['history'])
+        left = max(0, target - earned)
+        pct = 100 if not left else min(99.99, max(0, round(100 * earned / target, 2)))
+        return dict(remaining=left / 100, percent=pct, reached=not left)
+
     def try_entry(self,start,now):
         s=self.state; d=s['locked']; remaining=start+300-now
         price=self.quotes.get(d,{}).get('ask',100)
@@ -1559,7 +1547,7 @@ class PaperEngine:
         elif self.storageError: status=self.storageError
         elif not s['botRunning']: status='Bot pausado · pulsa INICIAR'
         elif s['entriesThisRound']>=s['maxEntriesPerRound']: status='Máximo de entradas de esta ronda alcanzado'
-        elif s['accountCash']>=s['metaBalance']: status='Meta de saldo alcanzada'
+        elif self.goal_progress()['reached']: status='Meta de ganancias alcanzada'
         elif self.signal is None or d not in ('UP','DOWN'): status='Esperando señal del cerebro'
         elif not self.market or self.market['slug']!='btc-updown-5m-'+str(start) or now-self.polyAt>=5: status='Esperando cotización vigente'
         elif remaining<=2: status='Ronda por finalizar'
@@ -1583,10 +1571,12 @@ class PaperEngine:
         with self.lock:
             if c.get('id') in self.seen:self.ack=c.get('id');return
             self.seen.append(c.get('id'));a=c.get('action');s=self.state
-            if a in ('start','pause'):s['botRunning']=a=='start';self.save();self.notice=self.storageError or ('Bot iniciado' if a=='start' else 'Bot pausado')
+            if a=='verify':
+                self.notice=''
+            elif a in ('start','pause'):s['botRunning']=a=='start';self.save();self.notice=self.storageError or ('Bot iniciado' if a=='start' else 'Bot pausado')
             elif a=='close':
                 p=s['activePos'];s['botRunning']=False
-                if p and self.market and p['slug']==self.market['slug'] and time.time()-self.polyAt<5 and self.quotes[p['direction']]['bid']>=0 and self.depth_at(self.quotes[p['direction']]['bids'],self.quotes[p['direction']]['bid'])>=p['contracts']:self.close(self.quotes[p['direction']]['bid'],'MANUAL')
+                if p and p['round']==int(time.time())//300*300 and self.market and p['slug']==self.market['slug'] and time.time()-self.polyAt<5 and self.quotes[p['direction']]['bid']>=0 and self.depth_at(self.quotes[p['direction']]['bids'],self.quotes[p['direction']]['bid'])>=p['contracts']:self.close(self.quotes[p['direction']]['bid'],'MANUAL')
                 else:self.save();self.notice='Bot pausado; sin cierre ejecutado'
             elif a=='config' and not s['activePos'] and not s['botRunning']:
                 v=c.get('config',{});bounds=dict(assignedCapital=(1,1e9),metaBalance=(1,1e9),stakePct=(.01,100),maxEntriesPerRound=(1,100),maxEntryPriceCents=(1,99),takeProfitCents=(1,100),stopLossPct=(0,100))
@@ -1594,7 +1584,9 @@ class PaperEngine:
                     if v['assignedCapital']!=s['assignedCapital'] and s['pendingPositions']:
                         self.notice='Capital no modificable mientras haya liquidaciones pendientes';self.ack=c.get('id');return
                     if v['assignedCapital']!=s['assignedCapital']:s['accountCash']=v['assignedCapital']
+                    v['metaBalance']=round(v['metaBalance'],2)
                     s.update({k:v[k] for k in bounds});self.save();self.notice='Ajustes guardados '+self.clock('%H:%M:%S')
+                else:self.notice='Ajustes inválidos. Revisa los valores.'
             else:self.notice='Pausa el bot y cierra la posición antes de cambiar ajustes' if a=='config' else 'Orden no disponible'
             self.ack=c.get('id')
     def pressure_up(self):
@@ -1604,6 +1596,7 @@ class PaperEngine:
         return round(100*buy/(buy+sell)) if buy+sell>0 else None
     def snapshot(self):
         with self.lock:
+            self.rollover(int(time.time())//300*300)
             f=self.feed.snapshot();o=f['oracle'];now_ts=time.time();p=self.state['activePos'];lag=None;btc_val=None;fresh=False
             if o and o.get('timestamp') is not None and o.get('value') is not None:
                 lag=round(now_ts-o['timestamp']/1000,2)
@@ -1611,10 +1604,12 @@ class PaperEngine:
                 fresh=bool(-2<=lag<12 and o['timestamp']/1000>=int(now_ts)//300*300)
             # Siempre mostrar último precio oficial + antigüedad real; no ocultar si está atrasado
             if btc_val is not None:
-                source=('Polymarket '+str(lag)+'s') if fresh else ('Polymarket '+str(lag)+'s · sin compras')
+                source='Polymarket' if fresh else 'Polymarket · dato atrasado'
             else:
                 source='Sin datos oficiales'
-            return dict(bootToken=self.bootToken,pressureUp=self.pressure_up(),ack=self.ack,state=copy.deepcopy(self.state),signal=self.signal,entryStatus=(self.error if not self.polyAt else self.entryStatus),error=self.error,storageError=self.storageError,notice=self.notice,btc=btc_val,btcFresh=fresh,source=source,btcLag=lag,target=f['target'] if f['start']==int(now_ts)//300*300 else None,quotes=copy.deepcopy(self.quotes),positionFresh=bool(p and self.market and p['slug']==self.market['slug'] and time.time()-self.polyAt<5))
+            books_ok = bool(self.market and self.market['slug'] == 'btc-updown-5m-'+str(int(now_ts)//300*300)
+                            and 0 <= now_ts-self.polyAt < 5 and all(k in self.quotes for k in ('UP','DOWN')))
+            return dict(goal=self.goal_progress(),booksOk=books_ok,coinbaseOk=bool(0<=now_ts-self.bookAt<5 and 0<=now_ts-self.tradeAt<5),bootToken=self.bootToken,pressureUp=self.pressure_up(),ack=self.ack,state=copy.deepcopy(self.state),signal=self.signal,entryStatus=(self.error if not self.polyAt else self.entryStatus),error=self.error,storageError=self.storageError,notice=self.notice,btc=btc_val,btcFresh=fresh,source=source,btcLag=lag,target=f['target'] if f['start']==int(now_ts)//300*300 else None,quotes=copy.deepcopy(self.quotes),positionFresh=bool(p and books_ok and p['slug']==self.market['slug']))
 
 @st.cache_resource
 def get_engine():return PaperEngine(get_feed())
