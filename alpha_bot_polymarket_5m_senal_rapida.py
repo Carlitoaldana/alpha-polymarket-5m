@@ -869,6 +869,17 @@ HTML_APP = r"""<!DOCTYPE html>
       for(const k of oracleSamples.keys())if(k<Date.now()-900000)oracleSamples.delete(k);
     }
     let serverFeedError='Conectando servidor';
+    let browserOracleSocket=null;
+    function connectOracleBackup(){
+      if(browserOracleSocket && browserOracleSocket.readyState<2)return;
+      const ws=new WebSocket('wss://ws-live-data.polymarket.com');browserOracleSocket=ws;
+      let ping;
+      ws.onopen=()=>{ws.send(JSON.stringify({action:'subscribe',subscriptions:[{topic:'crypto_prices_chainlink',type:'*',filters:JSON.stringify({symbol:'btc/usd'})}]}));ping=setInterval(()=>{if(ws.readyState===1)ws.send('PING')},5000)};
+      ws.onmessage=e=>{try{const m=JSON.parse(e.data);if(m.topic==='crypto_prices_chainlink')ingestOracle(m.payload)}catch(err){}};
+      ws.onerror=()=>ws.close();ws.onclose=()=>{clearInterval(ping);};
+    }
+    setInterval(()=>{if(Date.now()-oracleAt>10000)connectOracleBackup()},5000);
+
     window.addEventListener('message', e=>{
       if(e.source!==window.parent || e.data?.type!=='streamlit:render')return;
       const f=e.data.args?.feed;if(!f)return;
@@ -878,7 +889,10 @@ HTML_APP = r"""<!DOCTYPE html>
     });
     function componentMessage(type,extra={}){window.parent.postMessage({isStreamlitMessage:true,type,...extra},'*')}
     componentMessage('streamlit:componentReady',{apiVersion:1});
-    componentMessage('streamlit:setFrameHeight',{height:1380});
+    let lastFrameHeight=0;
+    function resizeFrame(){const content=document.querySelector('body > .max-w-6xl');const h=Math.ceil((content?content.getBoundingClientRect().bottom+window.scrollY:document.body.scrollHeight)+32);if(h!==lastFrameHeight){lastFrameHeight=h;componentMessage('streamlit:setFrameHeight',{height:h});}}
+    new ResizeObserver(resizeFrame).observe(document.querySelector('body > .max-w-6xl')||document.body);
+    window.addEventListener('resize',resizeFrame);setInterval(resizeFrame,1000);resizeFrame();
     let requestSequence=0;
     setInterval(()=>componentMessage('streamlit:setComponentValue',{value:++requestSequence,dataType:'json'}),1500);
     let seedBusy=false, lastSeed=0, lastTargetRequest=0;
@@ -900,10 +914,10 @@ HTML_APP = r"""<!DOCTYPE html>
     function runBrainCycle(){const now=Date.now();trades=trades.filter(x=>x.t>now-30000);samples=samples.filter(x=>x.t>now-60000);
       const fresh=market&&market.start===Math.floor(now/300000)*300&&now-polyAt<5000&&now-bookAt<5000&&now-tradeAt<5000&&now-oracleAt<5000&&target?.start===market.start*1000&&samples.length>1&&samples[0].t<now-10000&&candle.length>=9;
       $('feedDot').style.background=now-polyAt<5000?'#00e5a0':'#ff4d5a';
-      $('btcLivePrice').textContent=oraclePrice===null?(btcSpot>0?'$'+btcSpot.toFixed(2)+' · Coinbase':'SIN DATOS BTC'):'$'+oraclePrice.toFixed(2);$('btcTargetSub').textContent=target?.start===market?.start*1000?'TARGET $'+target.p.toFixed(2)+' · '+(oraclePrice===null?'--':(oraclePrice-target.p).toFixed(2))+'$':'TARGET: '+(serverFeedError||'esperando apertura oficial');
+      $('btcLivePrice').textContent=now-oracleAt>=5000?(btcSpot>0?'$'+btcSpot.toFixed(2)+' · Coinbase':'SIN DATOS BTC'):'$'+oraclePrice.toFixed(2);$('btcTargetSub').textContent=target?.start===market?.start*1000?'TARGET $'+target.p.toFixed(2)+' · '+(now-oracleAt<5000?(oraclePrice-target.p).toFixed(2)+'$':now-tradeAt<5000?(btcSpot-target.p).toFixed(2)+'$ aprox. Coinbase':'--$'):'TARGET: '+(serverFeedError||'esperando apertura oficial');
       if(quotes.UP&&quotes.DOWN){polyUpCents=quotes.UP.ask;polyDownCents=quotes.DOWN.ask;$('radarPolyPrice').textContent=`POLY ASK: UP ${polyUpCents.toFixed(1)}¢ / DN ${polyDownCents.toFixed(1)}¢`}
       if(activePos&&activePos.slug===market?.slug&&now-polyAt<5000)updateActivePosition();
-      if(!fresh){$('signalDir').textContent='ESPERA';$('signalPercent').textContent='--';$('brainDecisionBadge').textContent='FALTAN: '+[now-polyAt>=5000?'POLY':null,now-bookAt>=5000?'LIBRO':null,now-tradeAt>=5000?'TRADES':null,now-oracleAt>=5000?'CHAINLINK':null,target?.start!==market?.start*1000?'TARGET':null,candle.length<9?'EMA':null,samples.length<2||samples[0]?.t>=now-10000?'MOMENTUM':null].filter(Boolean).join(' / ');return}
+      if(!fresh){$('signalDir').textContent='ESPERA';$('signalPercent').textContent='--';$('brainDecisionBadge').textContent='FALTAN: '+[now-polyAt>=5000?'POLY':null,now-bookAt>=5000?'LIBRO':null,now-tradeAt>=5000?'TRADES':null,now-oracleAt>=5000?'CHAINLINK ('+(serverFeedError||'sin tick reciente')+')':null,target?.start!==market?.start*1000?'TARGET':null,candle.length<9?'EMA':null,samples.length<2||samples[0]?.t>=now-10000?'MOMENTUM':null].filter(Boolean).join(' / ');return}
       const sum=(map,desc)=>[...map].sort((a,b)=>desc?b[0]-a[0]:a[0]-b[0]).slice(0,10).reduce((v,[p,q])=>v+p*q,0);const buy=sum(bids,true),sell=sum(asks,false);const obi=(buy-sell)/Math.max(1,buy+sell);const cvd=trades.reduce((v,x)=>v+x.v,0),vol=trades.reduce((v,x)=>v+Math.abs(x.v),0);const flow=cvd/Math.max(1,vol);const past=samples.find(x=>x.t>=now-15000)||samples[0];const mom=btcSpot-past.p;const ema=n=>candle.reduce((v,x)=>v+(x.p-v)*2/(n+1),candle[0].p);const trend=ema(5)-ema(9);const dist=oraclePrice-target.p;const remaining=Math.max(1,300-(now/1000-market.start));const directional=.30*clamp(obi*2)+.25*flow+.20*clamp(mom/20)+.10*clamp(trend/30)+.15*clamp(dist/(10+Math.sqrt(remaining)*2));const direction=directional>=0?'UP':'DOWN';const confidence=Math.round(50+50*Math.abs(directional));
       $('indObiVal').textContent=(50+50*obi).toFixed(1)+'% BIDS';$('indCvdVal').textContent='$'+Math.round(cvd);$('indMomVal').textContent=mom.toFixed(2)+'$ / 15s';$('indEmaVal').textContent=trend>=0?'ALCISTA':'BAJISTA';$('indLagVal').textContent=dist.toFixed(2)+'$';for(const [id,v] of [['Obi',obi],['Cvd',flow],['Mom',clamp(mom/20)],['Ema',clamp(trend/30)],['Lag',clamp(dist/30)]])$('ind'+id+'Bar').style.width=(50+50*v)+'%';
       if(!locked)locked=direction;applySignalUI(locked||direction,locked&&locked!==direction?100-confidence:confidence);
@@ -1262,9 +1276,13 @@ class OfficialFeed:
             try:
                 import websocket
                 ws = websocket.create_connection('wss://ws-live-data.polymarket.com', timeout=5)
-                ws.send(json.dumps({'action':'subscribe','subscriptions':[{'topic':'crypto_prices_chainlink','type':'*','filters':json.dumps({'symbol':'btc/usd'})}]}))
+                ws.send(json.dumps({'action':'subscribe','subscriptions':[{'topic':'crypto_prices_chainlink','type':'*','filters':''}]}))
                 last_ping = time.monotonic()
+                connected_at = time.monotonic()
                 while True:
+                    with self.lock:
+                        recent = self.oracle is not None and time.time()*1000-self.oracle['timestamp']<15000
+                    if not recent and time.monotonic()-connected_at>25: raise ConnectionError('sin ticks BTC recientes')
                     if time.monotonic() - last_ping >= 5:
                         ws.send('PING')
                         last_ping = time.monotonic()
