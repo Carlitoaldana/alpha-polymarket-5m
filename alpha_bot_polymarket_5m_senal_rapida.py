@@ -895,6 +895,23 @@ HTML_APP = r"""<!DOCTYPE html>
       if(!initialized){initialized=true;for(const [id,value] of Object.entries({cfgCapital:assignedCapital,cfgMeta:metaBalance,cfgStakePct:stakePct,cfgMaxEntries:maxEntriesPerRound,cfgMaxPrice:maxEntryPriceCents,cfgTakeProfit:takeProfitCents,cfgStopLoss:stopLossPct}))$(id).value=value;renderRoundHistory();}
       $('historyStorageStatus').textContent=f.storageError||'Guardado en servidor';$('statusText').textContent=botRunning?'EN LÍNEA':'PAUSADO';$('accountCashVal').textContent='$'+accountCash.toFixed(2);const goalPct=metaBalance>assignedCapital?Math.max(0,Math.min(100,(accountCash-assignedCapital)/(metaBalance-assignedCapital)*100)):(accountCash>=metaBalance?100:0);$('goalProgressPct').textContent=goalPct.toFixed(2)+'%';$('goalProgressTarget').textContent='Meta $'+metaBalance.toFixed(2);$('goalProgressBar').style.width=goalPct+'%';$('goalProgressTrack').setAttribute('aria-valuenow',goalPct.toFixed(2));$('goalProgressRemaining').textContent=accountCash>=metaBalance?'Meta alcanzada':'Faltan $'+Math.max(0,metaBalance-accountCash).toFixed(2);$('cfgCashDisplay').textContent='$'+accountCash.toFixed(2);$('activeStakeSummary').textContent=stakePct+'%';$('activeMaxEntries').textContent=maxEntriesPerRound;
       $('roundIdBadge').textContent='BTC-5M '+roundLabel(roundNumber);$('feedLatency').textContent=f.error||'Servidor activo';$('feedDot').style.background=f.error?'#ff4d5a':'#00e5a0';$('btcLivePrice').textContent=f.btc?'$'+f.btc.toFixed(2)+' · '+f.source:'SIN DATOS BTC';$('btcTargetSub').style.color=f.target&&f.btc<f.target?'#ff4d5a':'#00e5a0';$('btcTargetSub').textContent=f.target?'TARGET $'+f.target.toFixed(2)+' · '+(f.btc?(f.btc-f.target).toFixed(2)+'$':'--'):'Esperando apertura oficial';
+      // Pestaña Conexión: antigüedad real del precio (timestamp original Polymarket)
+      const lagTxt = (f.btcLag!=null && f.btcLag!==undefined) ? (Number(f.btcLag).toFixed(1)+'s') : '--';
+      const liveTxt = f.btc ? ('$'+Number(f.btc).toFixed(2)) : 'SIN DATOS';
+      const tgtTxt = f.target ? ('$'+Number(f.target).toFixed(2)) : '—';
+      const banner = document.getElementById('connStatusBanner');
+      if(banner){
+        banner.innerHTML = '<strong>FEED PÚBLICO OFICIAL</strong>'
+          + '<div class="font-mono-tech text-xs text-[#cbd5e1] mt-1">Target (fijo): <span class="text-[#f1f5f9]">'+tgtTxt+'</span> · BTC: <span class="text-[#f1f5f9]">'+liveTxt+'</span> · Antigüedad real: <span class="'+(f.btc?'text-[#00e5a0]':'text-[#ff4d5a]')+'">'+lagTxt+'</span></div>'
+          + '<div class="font-mono-tech text-[10px] text-[#94a3b8] mt-1">Timestamp original de price-history (sin sustituir por hora de recepción). Compras solo con datos &lt;12s.</div>';
+      }
+      const helper = document.getElementById('connHelperText');
+      if(helper){
+        helper.textContent = f.btc
+          ? ('BTC oficial vigente · lag '+lagTxt+' · source '+(f.source||'Polymarket'))
+          : ('Sin BTC vigente (lag '+(lagTxt)+'). No se permiten compras con datos obsoletos.');
+      }
+
       quotes=f.quotes||{};
       if(!activePos)$('openPnlCardSub').textContent=(f.entryStatus||f.error||'Esperando señal del cerebro');
       applyPressureUI(f.pressureUp);
@@ -1096,10 +1113,11 @@ import requests
 
 class OfficialFeed:
     """
-    Mismas fuentes públicas que la web de Polymarket (sin login ni formularios):
-    - Target: GET /api/crypto/crypto-price → openPrice (Price to Beat)
-    - BTC en vivo: GET /api/crypto/price-history → último value (Current Price del gráfico)
-    Parámetros alineados con la UI: variant=fiveminute, twapEnabled=true, twapLookbackSeconds=60
+    Fuentes públicas de la web Polymarket (sin login):
+    - Target: GET /api/crypto/crypto-price?variant=fiveminute → openPrice (fijo toda la ronda)
+    - BTC:    GET /api/crypto/price-history?variant=fiveminute → último value
+    Se conserva el timestamp original de la serie. Solo se actualiza el oracle
+    cuando series_ts o value cambian de verdad (precio realmente actualizado).
     """
     def __init__(self):
         self.lock = threading.Lock()
@@ -1122,7 +1140,10 @@ class OfficialFeed:
         s = requests.Session()
         s.headers.update({
             'Accept': 'application/json',
-            'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+            'User-Agent': (
+                'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) '
+                'AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
+            ),
             'Origin': 'https://polymarket.com',
             'Referer': 'https://polymarket.com/',
             'Cache-Control': 'no-cache',
@@ -1130,115 +1151,152 @@ class OfficialFeed:
         return s
 
     @staticmethod
-    def _iso(ts):
+    def _round_start(now=None):
+        t = int(now if now is not None else time.time())
+        return t - (t % 300)
+
+    @staticmethod
+    def _iso_z(ts):
+        return datetime.datetime.fromtimestamp(ts, datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+
+    @staticmethod
+    def _iso_ms(ts):
         return datetime.datetime.fromtimestamp(ts, datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%S.000Z')
 
     def target_loop(self):
         session = self._session()
         while True:
             now = time.time()
-            start = int(now) // 300 * 300
+            start = self._round_start(now)
             with self.lock:
                 if self.start != start:
                     self.start = start
                     self.target = None
                     self.target_error = 'Buscando apertura oficial'
-                    self._log(f'Nueva ronda start={start}')
-            if now < start + 1.0:
-                time.sleep(0.2)
+                    self._log(f'Ronda {start} ({self._iso_z(start)}) — target reiniciado')
+                have = self.target is not None
+            if have:
+                time.sleep(1.0)
                 continue
-            with self.lock:
-                if self.target is not None and self.start == start:
-                    time.sleep(0.5)
-                    continue
+            if now < start + 2:
+                time.sleep(0.25)
+                continue
             try:
                 params = {
                     'symbol': 'BTC',
-                    'eventStartTime': self._iso(start),
+                    'eventStartTime': self._iso_z(start),
                     'variant': 'fiveminute',
-                    'endDate': self._iso(start + 300),
+                    'endDate': self._iso_z(start + 300),
                     'twapEnabled': 'true',
                     'twapLookbackSeconds': '60',
                 }
-                r = session.get('https://polymarket.com/api/crypto/crypto-price', params=params, timeout=8)
+                r = session.get(
+                    'https://polymarket.com/api/crypto/crypto-price',
+                    params=params,
+                    timeout=8,
+                )
                 if r.status_code != 200:
-                    raise ValueError(f'HTTP {r.status_code}: {r.text[:160]}')
+                    raise ValueError(f'HTTP {r.status_code}: {r.text[:140]}')
                 payload = r.json()
-                if payload.get('completed') is True or payload.get('closePrice') is not None:
-                    raise ValueError('ronda cerrada en respuesta')
-                if payload.get('openPrice') is None:
-                    raise ValueError(f'sin openPrice: {payload}')
-                value = float(payload['openPrice'])
-                if not (1000 < value < 10_000_000):
-                    raise ValueError(f'openPrice inválido: {value}')
-                time.sleep(0.3)
+                if not isinstance(payload, dict):
+                    raise ValueError(f'respuesta inválida: {payload!r}')
+                if payload.get('completed') is True:
+                    raise ValueError('respuesta completed=true')
+                op = payload.get('openPrice')
+                if op is None:
+                    raise ValueError(f'sin openPrice aún: {payload}')
+                value = float(op)
+                if not (1000.0 < value < 10_000_000.0):
+                    raise ValueError(f'openPrice fuera de rango: {value}')
+                time.sleep(0.4)
                 r2 = session.get(r.url, timeout=8)
                 r2.raise_for_status()
                 v2 = float(r2.json()['openPrice'])
                 if abs(v2 - value) > 0.05:
                     raise ValueError(f'openPrice inestable {value} vs {v2}')
                 with self.lock:
-                    if self.start == start and int(time.time()) // 300 * 300 == start:
+                    if self.start == start and self._round_start() == start:
                         self.target = value
                         self.target_error = ''
-                        self._log(f'TARGET oficial openPrice={value}')
+                        self._log(f'TARGET fijo openPrice={value} ronda={start}')
             except Exception as exc:
                 msg = f'Apertura: {exc}'
                 with self.lock:
                     if self.start == start and self.target is None:
                         self.target_error = msg[:160]
-                if time.time() - self._last_log > 8:
+                if time.time() - self._last_log > 10:
                     self._log(msg)
                     self._last_log = time.time()
+                time.sleep(1.5)
+                continue
             time.sleep(1.0)
 
     def oracle_loop(self):
-        """Poll del mismo endpoint público price-history que usa la UI de Polymarket."""
         session = self._session()
         while True:
             try:
                 now = time.time()
-                start = int(now) // 300 * 300
+                start = self._round_start(now)
                 params = {
                     'symbol': 'BTC',
-                    'eventStartTime': self._iso(start),
+                    'eventStartTime': self._iso_ms(start),
                     'variant': 'fiveminute',
-                    'endDate': self._iso(start + 300),
+                    'endDate': self._iso_z(start + 300),
                     'twapEnabled': 'true',
                     'historySeed': 'true',
                     'twapLookbackSeconds': '60',
                 }
-                r = session.get('https://polymarket.com/api/crypto/price-history', params=params, timeout=8)
+                r = session.get(
+                    'https://polymarket.com/api/crypto/price-history',
+                    params=params,
+                    timeout=8,
+                )
                 if r.status_code != 200:
-                    raise ValueError(f'HTTP {r.status_code}: {r.text[:160]}')
+                    raise ValueError(f'HTTP {r.status_code}: {r.text[:140]}')
                 series = r.json()
                 if not isinstance(series, list) or not series:
                     raise ValueError('price-history vacío')
                 last = series[-1]
-                if not isinstance(last, dict) or last.get('value') is None:
-                    raise ValueError(f'punto inválido: {last}')
+                if not isinstance(last, dict) or last.get('value') is None or last.get('timestamp') is None:
+                    raise ValueError(f'punto inválido: {last!r}')
                 value = float(last['value'])
-                ts = last.get('timestamp')
-                if ts is None:
-                    ts = time.time() * 1000
-                else:
-                    ts = float(ts)
-                    if ts < 1e12:
-                        ts *= 1000
-                if not (1000 < value < 10_000_000):
+                series_ts = float(last['timestamp'])
+                if series_ts < 1e12:
+                    series_ts *= 1000.0
+                if not (1000.0 < value < 10_000_000.0):
                     raise ValueError(f'value fuera de rango: {value}')
-                # No aceptar puntos de otra ronda (timestamp antes del start)
-                if ts < start * 1000 - 5000:
-                    raise ValueError('punto de ronda anterior')
+                # Solo punto de la ronda actual (o con margen de arranque)
+                if series_ts < (start - 5) * 1000:
+                    raise ValueError(f'timestamp de otra ronda: {series_ts}')
+                recv_ms = time.time() * 1000.0
+                lag_s = (recv_ms - series_ts) / 1000.0
                 with self.lock:
-                    if self.oracle is None or ts >= self.oracle['timestamp']:
-                        self.oracle = {'symbol': 'btc/usd', 'timestamp': ts, 'value': value}
+                    prev = self.oracle
+                    # Actualizar solo si el feed oficial avanzó de verdad
+                    if (
+                        prev is None
+                        or series_ts > prev.get('timestamp', 0)
+                        or abs(value - float(prev.get('value', 0))) > 1e-9
+                    ):
+                        self.oracle = {
+                            'symbol': 'btc/usd',
+                            'timestamp': series_ts,       # original de Polymarket
+                            'received_at': recv_ms,       # recepción local (informativo)
+                            'value': value,
+                            'lag_s': lag_s,
+                        }
                         self.ws_error = ''
+                        if time.time() - self._last_log > 15:
+                            self._log(f'BTC oficial value={value} series_ts={series_ts} lag={lag_s:.2f}s')
+                            self._last_log = time.time()
             except Exception as exc:
                 msg = f'PriceHistory: {exc}'
                 with self.lock:
-                    self.ws_error = msg[:160]
-                if time.time() - self._last_log > 8:
+                    o = self.oracle
+                    stale = o is None or (time.time() * 1000.0 - o.get('timestamp', 0) > 20000)
+                    if stale:
+                        self.ws_error = msg[:160]
+                if time.time() - self._last_log > 10:
                     self._log(msg)
                     self._last_log = time.time()
             time.sleep(1.0)
@@ -1405,14 +1463,14 @@ class PaperEngine:
                 pos['currentCents']=cur
                 if cur>=pos['targetCents'] and self.depth_at(self.quotes[pos['direction']]['bids'],cur)>=pos['contracts']:self.close(cur,'TP')
                 elif pos['stopPct']>0 and cur<=pos['stopCents'] and self.depth_at(self.quotes[pos['direction']]['bids'],cur)>=pos['contracts']:self.close(cur,'SL')
-        o=f['oracle'];fresh=bool(o and -2<=now-o['timestamp']/1000<5 and o['timestamp']/1000>=start)
+        o=f['oracle'];fresh=bool(o and -2<=now-o['timestamp']/1000<12 and o['timestamp']/1000>=start)
         if not (fresh and now-self.bookAt<5 and now-self.tradeAt<5 and f['start']==start and f['target'] and len(self.samples)>1 and self.samples[0][0]<now-10 and len(self.candle)>=9):self.error=f['error'] or 'Esperando datos oficiales vigentes';self.entryStatus=self.error;return
         clamp=lambda x:max(-1,min(1,x));buy=sum(p*self.bids[p] for p in sorted(self.bids,reverse=True)[:10]);sell=sum(p*self.asks[p] for p in sorted(self.asks)[:10]);obi_raw=(buy-sell)/max(1,buy+sell);alpha=1-math.exp(-max(0,now-self.obi_at)/3);self.obi_filtered=obi_raw if self.obi_filtered is None or now-self.obi_at>10 else self.obi_filtered+alpha*(obi_raw-self.obi_filtered);self.obi_at=now;obi=self.obi_filtered;cvd=sum(v for t,v in self.trades if t>now-30);flow=cvd/max(1,sum(abs(v) for t,v in self.trades if t>now-30));past=next((p for t,p in self.samples if t>=now-15),self.samples[0][1]);mom=self.btc-past
         def ema(n):
             vals=[v for k,v in sorted(self.candle.items())];v=vals[0]
             for x in vals:v+=(x-v)*2/(n+1)
             return v
-        trend=ema(5)-ema(9);o=f['oracle'];fresh=o and now-o['timestamp']/1000<5;dist=o['value']-f['target'];remaining=max(1,start+300-now);directional=.05*clamp(obi*2)+.30*flow+.25*clamp(mom/20)+.05*clamp(trend/30)+.35*clamp(dist/(10+math.sqrt(remaining)*2));direction='UP' if directional>=0 else 'DOWN';confidence=math.floor(50+50*abs(directional)+.5)
+        trend=ema(5)-ema(9);o=f['oracle'];fresh=o and now-o['timestamp']/1000<12;dist=o['value']-f['target'];remaining=max(1,start+300-now);directional=.05*clamp(obi*2)+.30*flow+.25*clamp(mom/20)+.05*clamp(trend/30)+.35*clamp(dist/(10+math.sqrt(remaining)*2));direction='UP' if directional>=0 else 'DOWN';confidence=math.floor(50+50*abs(directional)+.5)
         if not s['locked']:s['locked']=direction;self.save()
         d=s['locked'];score=confidence if d==direction else 100-confidence;price=self.quotes[d]['ask'];self.signal=dict(direction=d,score=score,label=f'{d} · SCORE {score}% · ACTUAL {direction} {confidence}% · ASK {price:.1f}¢',ind=[['Obi',f'{50+50*obi:.1f}% BIDS',obi],['Cvd',f'${cvd:.0f}',flow],['Mom',f'{mom:.2f}$ / 15s',clamp(mom/20)],['Ema','ALCISTA' if trend>=0 else 'BAJISTA',clamp(trend/30)],['Lag',f'{dist:.2f}$'+('' if fresh else ' aprox. Coinbase'),clamp(dist/(10+math.sqrt(remaining)*2))]])
         self.try_entry(start, now)
@@ -1473,7 +1531,10 @@ class PaperEngine:
         return round(100*buy/(buy+sell)) if buy+sell>0 else None
     def snapshot(self):
         with self.lock:
-            f=self.feed.snapshot();o=f['oracle'];fresh=o and -2<=time.time()-o['timestamp']/1000<5 and o['timestamp']/1000>=int(time.time())//300*300;p=self.state['activePos'];return dict(bootToken=self.bootToken,pressureUp=self.pressure_up(),ack=self.ack,state=copy.deepcopy(self.state),signal=self.signal,entryStatus=(self.error if not self.polyAt else self.entryStatus),error=self.error,storageError=self.storageError,notice=self.notice,btc=o['value'] if fresh else None,source='Chainlink' if fresh else 'Sin datos oficiales',target=f['target'] if f['start']==int(time.time())//300*300 else None,quotes=copy.deepcopy(self.quotes),positionFresh=bool(p and self.market and p['slug']==self.market['slug'] and time.time()-self.polyAt<5))
+            f=self.feed.snapshot();o=f['oracle'];now_ts=time.time();fresh=o and -2<=now_ts-o['timestamp']/1000<12 and o['timestamp']/1000>=int(now_ts)//300*300;p=self.state['activePos'];lag=None
+            if o and o.get('timestamp'):
+                lag=round(now_ts-o['timestamp']/1000,2)
+            return dict(bootToken=self.bootToken,pressureUp=self.pressure_up(),ack=self.ack,state=copy.deepcopy(self.state),signal=self.signal,entryStatus=(self.error if not self.polyAt else self.entryStatus),error=self.error,storageError=self.storageError,notice=self.notice,btc=o['value'] if fresh else None,source=('Polymarket '+str(lag)+'s') if fresh else 'Sin datos oficiales',btcLag=lag,target=f['target'] if f['start']==int(now_ts)//300*300 else None,quotes=copy.deepcopy(self.quotes),positionFresh=bool(p and self.market and p['slug']==self.market['slug'] and time.time()-self.polyAt<5))
 
 @st.cache_resource
 def get_engine():return PaperEngine(get_feed())
