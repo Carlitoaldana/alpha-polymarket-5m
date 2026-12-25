@@ -1113,11 +1113,17 @@ import requests
 
 class OfficialFeed:
     """
-    Fuentes públicas de la web Polymarket (sin login):
-    - Target: GET /api/crypto/crypto-price?variant=fiveminute → openPrice (fijo toda la ronda)
-    - BTC:    GET /api/crypto/price-history?variant=fiveminute → último value
-    Se conserva el timestamp original de la serie. Solo se actualiza el oracle
-    cuando series_ts o value cambian de verdad (precio realmente actualizado).
+    Fuentes oficiales de liquidación (coinciden con WEB polymarket.com, NO con la app móvil):
+
+    Target (Price to Beat), fijo toda la ronda:
+      1) Gamma eventMetadata.priceToBeat  → canónico
+      2) Fallback: GET /api/crypto/crypto-price variant=fiveminute twapLookbackSeconds=60 → openPrice
+
+    BTC en vivo (Current Price del gráfico web):
+      GET /api/crypto/price-history variant=fiveminute → último value (timestamp original de la serie)
+
+    Mercado: slug btc-updown-5m-{start} con start = floor(unix/300)*300
+    La app móvil a veces muestra otro Target; la liquidación usa el de Gamma/web.
     """
     def __init__(self):
         self.lock = threading.Lock()
@@ -1126,6 +1132,8 @@ class OfficialFeed:
         self.target = None
         self.target_error = 'Buscando apertura oficial'
         self.ws_error = 'Conectando precio oficial'
+        self.market_id = None
+        self.slug = None
         self._last_log = 0
         threading.Thread(target=self.target_loop, daemon=True, name='pm-target').start()
         threading.Thread(target=self.oracle_loop, daemon=True, name='pm-oracle').start()
@@ -1163,6 +1171,58 @@ class OfficialFeed:
     def _iso_ms(ts):
         return datetime.datetime.fromtimestamp(ts, datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%S.000Z')
 
+    def _fetch_gamma_target(self, session, start):
+        slug = f'btc-updown-5m-{start}'
+        r = session.get(
+            'https://gamma-api.polymarket.com/events',
+            params={'slug': slug},
+            timeout=8,
+        )
+        if r.status_code != 200:
+            raise ValueError(f'Gamma HTTP {r.status_code}: {r.text[:120]}')
+        data = r.json()
+        if not isinstance(data, list) or not data:
+            raise ValueError(f'Gamma vacío para {slug}')
+        ev = data[0]
+        meta = ev.get('eventMetadata') or {}
+        ptb = meta.get('priceToBeat')
+        if ptb is None:
+            raise ValueError(f'sin eventMetadata.priceToBeat aún: {meta}')
+        value = float(ptb)
+        if not (1000.0 < value < 10_000_000.0):
+            raise ValueError(f'priceToBeat fuera de rango: {value}')
+        markets = ev.get('markets') or []
+        mid = None
+        if markets:
+            mid = markets[0].get('id') or markets[0].get('conditionId')
+        return value, slug, mid
+
+    def _fetch_crypto_price_open(self, session, start):
+        params = {
+            'symbol': 'BTC',
+            'eventStartTime': self._iso_z(start),
+            'variant': 'fiveminute',
+            'endDate': self._iso_z(start + 300),
+            'twapEnabled': 'true',
+            'twapLookbackSeconds': '60',
+        }
+        r = session.get(
+            'https://polymarket.com/api/crypto/crypto-price',
+            params=params,
+            timeout=8,
+        )
+        if r.status_code != 200:
+            raise ValueError(f'crypto-price HTTP {r.status_code}: {r.text[:120]}')
+        payload = r.json()
+        if not isinstance(payload, dict) or payload.get('openPrice') is None:
+            raise ValueError(f'sin openPrice: {payload}')
+        if payload.get('completed') is True:
+            raise ValueError('crypto-price completed=true')
+        value = float(payload['openPrice'])
+        if not (1000.0 < value < 10_000_000.0):
+            raise ValueError(f'openPrice fuera de rango: {value}')
+        return value
+
     def target_loop(self):
         session = self._session()
         while True:
@@ -1173,62 +1233,56 @@ class OfficialFeed:
                     self.start = start
                     self.target = None
                     self.target_error = 'Buscando apertura oficial'
+                    self.market_id = None
+                    self.slug = None
                     self._log(f'Ronda {start} ({self._iso_z(start)}) — target reiniciado')
                 have = self.target is not None
             if have:
                 time.sleep(1.0)
                 continue
-            if now < start + 2:
-                time.sleep(0.25)
+            if now < start + 1.5:
+                time.sleep(0.2)
                 continue
             try:
-                params = {
-                    'symbol': 'BTC',
-                    'eventStartTime': self._iso_z(start),
-                    'variant': 'fiveminute',
-                    'endDate': self._iso_z(start + 300),
-                    'twapEnabled': 'true',
-                    'twapLookbackSeconds': '60',
-                }
-                r = session.get(
-                    'https://polymarket.com/api/crypto/crypto-price',
-                    params=params,
-                    timeout=8,
-                )
-                if r.status_code != 200:
-                    raise ValueError(f'HTTP {r.status_code}: {r.text[:140]}')
-                payload = r.json()
-                if not isinstance(payload, dict):
-                    raise ValueError(f'respuesta inválida: {payload!r}')
-                if payload.get('completed') is True:
-                    raise ValueError('respuesta completed=true')
-                op = payload.get('openPrice')
-                if op is None:
-                    raise ValueError(f'sin openPrice aún: {payload}')
-                value = float(op)
-                if not (1000.0 < value < 10_000_000.0):
-                    raise ValueError(f'openPrice fuera de rango: {value}')
-                time.sleep(0.4)
-                r2 = session.get(r.url, timeout=8)
-                r2.raise_for_status()
-                v2 = float(r2.json()['openPrice'])
-                if abs(v2 - value) > 0.05:
-                    raise ValueError(f'openPrice inestable {value} vs {v2}')
+                # 1) Fuente canónica de liquidación: Gamma priceToBeat (igual que web)
+                value, slug, mid = self._fetch_gamma_target(session, start)
+                # 2) Cross-check opcional con crypto-price (misma ronda)
+                try:
+                    open_px = self._fetch_crypto_price_open(session, start)
+                    if abs(open_px - value) > 1.0:
+                        self._log(
+                            f'AVISO: Gamma priceToBeat={value} vs crypto-price open={open_px} '
+                            f'(diff={open_px-value:.2f}); se usa Gamma'
+                        )
+                except Exception as cross_exc:
+                    self._log(f'cross-check crypto-price: {cross_exc}')
                 with self.lock:
                     if self.start == start and self._round_start() == start:
                         self.target = value
                         self.target_error = ''
-                        self._log(f'TARGET fijo openPrice={value} ronda={start}')
+                        self.slug = slug
+                        self.market_id = mid
+                        self._log(f'TARGET fijo Gamma priceToBeat={value} slug={slug} market={mid}')
             except Exception as exc:
-                msg = f'Apertura: {exc}'
-                with self.lock:
-                    if self.start == start and self.target is None:
-                        self.target_error = msg[:160]
-                if time.time() - self._last_log > 10:
-                    self._log(msg)
-                    self._last_log = time.time()
-                time.sleep(1.5)
-                continue
+                # Fallback solo crypto-price si Gamma aún no publicó priceToBeat
+                try:
+                    value = self._fetch_crypto_price_open(session, start)
+                    with self.lock:
+                        if self.start == start and self._round_start() == start and self.target is None:
+                            self.target = value
+                            self.target_error = ''
+                            self.slug = f'btc-updown-5m-{start}'
+                            self._log(f'TARGET fijo crypto-price openPrice={value} (fallback)')
+                except Exception as exc2:
+                    msg = f'Apertura: {exc} | fallback: {exc2}'
+                    with self.lock:
+                        if self.start == start and self.target is None:
+                            self.target_error = msg[:160]
+                    if time.time() - self._last_log > 10:
+                        self._log(msg)
+                        self._last_log = time.time()
+                    time.sleep(1.5)
+                    continue
             time.sleep(1.0)
 
     def oracle_loop(self):
@@ -1265,14 +1319,12 @@ class OfficialFeed:
                     series_ts *= 1000.0
                 if not (1000.0 < value < 10_000_000.0):
                     raise ValueError(f'value fuera de rango: {value}')
-                # Solo punto de la ronda actual (o con margen de arranque)
                 if series_ts < (start - 5) * 1000:
                     raise ValueError(f'timestamp de otra ronda: {series_ts}')
                 recv_ms = time.time() * 1000.0
                 lag_s = (recv_ms - series_ts) / 1000.0
                 with self.lock:
                     prev = self.oracle
-                    # Actualizar solo si el feed oficial avanzó de verdad
                     if (
                         prev is None
                         or series_ts > prev.get('timestamp', 0)
@@ -1280,8 +1332,8 @@ class OfficialFeed:
                     ):
                         self.oracle = {
                             'symbol': 'btc/usd',
-                            'timestamp': series_ts,       # original de Polymarket
-                            'received_at': recv_ms,       # recepción local (informativo)
+                            'timestamp': series_ts,
+                            'received_at': recv_ms,
                             'value': value,
                             'lag_s': lag_s,
                         }
@@ -1308,6 +1360,8 @@ class OfficialFeed:
                 'target': self.target,
                 'oracle': self.oracle,
                 'error': self.target_error or self.ws_error,
+                'slug': self.slug,
+                'market_id': self.market_id,
             }
 
 @st.cache_resource
