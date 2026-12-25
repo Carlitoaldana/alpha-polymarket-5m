@@ -860,10 +860,18 @@ HTML_APP = r"""<!DOCTYPE html>
     new ResizeObserver(resizeFrame).observe(document.querySelector('body > .max-w-6xl')||document.body);
     window.addEventListener('resize',resizeFrame);setInterval(resizeFrame,1000);resizeFrame();
     let requestSequence=0;
-    function sendCommand(action,config={}){componentMessage('streamlit:setComponentValue',{value:{id:Date.now()+'-'+Math.random(),action,config},dataType:'json'});}
+    const commandQueue=[]; let lastSend=0;
+    function transmit(value){lastSend=Date.now();componentMessage('streamlit:setComponentValue',{value,dataType:'json'});}
+    function sendCommand(action,config={}){
+      if(action!=='poll'){commandQueue.push({id:Date.now()+'-'+Math.random(),action,config});showToast('Enviando '+action+'…');}
+      if(!pendingCommand && commandQueue.length){pendingCommand=commandQueue.shift();transmit(pendingCommand);}
+      else if(pendingCommand){if(Date.now()-lastSend>=1500)transmit(pendingCommand);}
+      else transmit({id:Date.now()+'-'+Math.random(),action:'poll'});
+    }
     setInterval(()=>sendCommand('poll'),1000);
     function pollLiveBtcPrice(){sendCommand('poll')}
     function renderServer(f){
+      if(pendingCommand && f.ack===pendingCommand.id){pendingCommand=null;showToast(f.notice||'Orden recibida');if(commandQueue.length)sendCommand('poll');}
       const v=f.state; const old=JSON.stringify(roundHistoryData);roundHistoryData.splice(0,roundHistoryData.length,...v.history);if(old!==JSON.stringify(v.history))renderRoundHistory();
       ({accountCash,assignedCapital,metaBalance,stakePct,maxEntriesPerRound,maxEntryPriceCents,takeProfitCents,stopLossPct,activePos,roundNumber,botRunning}=v);
       if(!initialized){initialized=true;for(const [id,value] of Object.entries({cfgCapital:assignedCapital,cfgMeta:metaBalance,cfgStakePct:stakePct,cfgMaxEntries:maxEntriesPerRound,cfgMaxPrice:maxEntryPriceCents,cfgTakeProfit:takeProfitCents,cfgStopLoss:stopLossPct}))$(id).value=value;renderRoundHistory();}
@@ -877,6 +885,7 @@ HTML_APP = r"""<!DOCTYPE html>
     // =========================================================
     // EJECUCIÓN Y GESTIÓN DE TRADES EN SIMULACIÓN
     // =========================================================
+    function setSignalMode(mode){showToast("Cerebro automático activo");}
     function forceManualEntry(direction) {
       if (activePos) {
         showToast('⚠ Ya hay una operación abierta en esta ronda');
@@ -1166,7 +1175,7 @@ from collections import deque
 
 class PaperEngine:
     def __init__(self, feed):
-        self.feed=feed; self.lock=threading.RLock(); self.trades=deque(); self.samples=deque(); self.bids={}; self.asks={}; self.candle={}; self.bookAt=self.tradeAt=self.polyAt=0; self.btc=0; self.quotes={}; self.market=None; self.signal=None; self.error='Conectando'; self.notice=''; self.storageError=''; self.seen=deque(maxlen=1000); self.obi_filtered=None; self.obi_at=0
+        self.feed=feed; self.lock=threading.RLock(); self.trades=deque(); self.samples=deque(); self.bids={}; self.asks={}; self.candle={}; self.bookAt=self.tradeAt=self.polyAt=0; self.btc=0; self.quotes={}; self.market=None; self.signal=None; self.error='Conectando'; self.notice=''; self.storageError=''; self.seen=deque(maxlen=1000); self.obi_filtered=None; self.obi_at=0; self.ack=None
         self.state=dict(history=[],accountCash=5000.,assignedCapital=5000.,metaBalance=5500.,stakePct=5,maxEntriesPerRound=1,maxEntryPriceCents=55,takeProfitCents=80,stopLossPct=25,activePos=None,roundNumber=0,botRunning=True,entriesThisRound=0,locked=None)
         path=pathlib.Path(os.getenv('JC_DATA_DIR','data')) ; path.mkdir(parents=True,exist_ok=True)
         self.db=sqlite3.connect(path/'jc_edge_54.sqlite3',check_same_thread=False); self.db.execute('CREATE TABLE IF NOT EXISTS state (id INTEGER PRIMARY KEY, payload TEXT NOT NULL)'); row=self.db.execute('SELECT payload FROM state WHERE id=1').fetchone()
@@ -1270,24 +1279,29 @@ class PaperEngine:
     def command(self,c):
         if not isinstance(c,dict) or c.get('action')=='poll':return
         with self.lock:
-            if c.get('id') in self.seen:return
+            if c.get('id') in self.seen:self.ack=c.get('id');return
             self.seen.append(c.get('id'));a=c.get('action');s=self.state
-            if a in ('start','pause'):s['botRunning']=a=='start';self.save()
+            if a in ('start','pause'):s['botRunning']=a=='start';self.save();self.notice=self.storageError or ('Bot iniciado' if a=='start' else 'Bot pausado')
             elif a=='close':
                 p=s['activePos'];s['botRunning']=False
                 if p and self.market and p['slug']==self.market['slug'] and time.time()-self.polyAt<5 and self.quotes[p['direction']]['bid']>=0:self.close(self.quotes[p['direction']]['bid'],'MANUAL')
-                else:self.save()
+                else:self.save();self.notice='Bot pausado; sin cierre ejecutado'
             elif a=='config' and not s['activePos']:
                 v=c.get('config',{});bounds=dict(assignedCapital=(1,1e9),metaBalance=(1,1e9),stakePct=(.01,100),maxEntriesPerRound=(1,100),maxEntryPriceCents=(1,99),takeProfitCents=(1,100),stopLossPct=(0,100))
                 if all(isinstance(v.get(k),(int,float)) and lo<=v[k]<=hi for k,(lo,hi) in bounds.items()):
                     if v['assignedCapital']!=s['assignedCapital']:s['accountCash']=v['assignedCapital']
                     s.update({k:v[k] for k in bounds});self.save();self.notice='Ajustes guardados '+self.clock('%H:%M:%S')
+            else:self.notice='Orden no disponible'
+            self.ack=c.get('id')
     def snapshot(self):
         with self.lock:
-            f=self.feed.snapshot();o=f['oracle'];fresh=o and time.time()-o['timestamp']/1000<5;p=self.state['activePos'];return dict(state=copy.deepcopy(self.state),signal=self.signal,error=self.error,storageError=self.storageError,notice=self.notice,btc=o['value'] if fresh else self.btc,source='Chainlink' if fresh else 'Coinbase',target=f['target'],quotes=copy.deepcopy(self.quotes),positionFresh=bool(p and self.market and p['slug']==self.market['slug'] and time.time()-self.polyAt<5))
+            f=self.feed.snapshot();o=f['oracle'];fresh=o and time.time()-o['timestamp']/1000<5;p=self.state['activePos'];return dict(ack=self.ack,state=copy.deepcopy(self.state),signal=self.signal,error=self.error,storageError=self.storageError,notice=self.notice,btc=o['value'] if fresh else self.btc,source='Chainlink' if fresh else 'Coinbase',target=f['target'],quotes=copy.deepcopy(self.quotes),positionFresh=bool(p and self.market and p['slug']==self.market['slug'] and time.time()-self.polyAt<5))
 
 @st.cache_resource
 def get_engine():return PaperEngine(get_feed())
 engine=get_engine()
 command=get_component()(feed=engine.snapshot(),key='jc_edge_live_paper',default=0)
 engine.command(command)
+if isinstance(command,dict) and command.get("action")!="poll" and st.session_state.get("jc_last_command")!=command.get("id"):
+    st.session_state["jc_last_command"]=command.get("id")
+    st.rerun()
