@@ -237,37 +237,6 @@ HTML_APP = r"""<!DOCTYPE html>
       box-shadow: 0 0 0 2px rgba(245, 166, 35, 0.18);
     }
 
-    /* Custom Toggle Checkbox */
-    .hud-check {
-      appearance: none;
-      -webkit-appearance: none;
-      width: 24px;
-      height: 24px;
-      border-radius: 6px;
-      border: 1.5px solid #334155;
-      background: #090d12;
-      cursor: pointer;
-      display: inline-grid;
-      place-content: center;
-      transition: all 0.2s ease;
-    }
-    .hud-check::before {
-      content: "✓";
-      font-size: 14px;
-      font-weight: 800;
-      color: #07090b;
-      transform: scale(0);
-      transition: transform 0.15s ease;
-    }
-    .hud-check:checked {
-      background: #00e5a0;
-      border-color: #00e5a0;
-      box-shadow: 0 0 12px rgba(0, 229, 160, 0.4);
-    }
-    .hud-check:checked::before {
-      transform: scale(1);
-    }
-
     /* Animations */
     @keyframes spinCW { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
     @keyframes spinCCW { from { transform: rotate(360deg); } to { transform: rotate(0deg); } }
@@ -949,6 +918,22 @@ HTML_APP = r"""<!DOCTYPE html>
               <option value="50">50%</option>
             </select>
           </div>
+
+          <!-- Máximo de entradas por ronda -->
+          <div class="py-3.5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
+            <div class="text-sm font-semibold text-[#f1f5f9]">Máximo de entradas por ronda</div>
+            <input id="cfgMaxEntries" type="number" value="1" min="1" max="5" class="hud-input w-full sm:w-44 text-right" />
+          </div>
+        </div>
+      </div>
+
+      <!-- Card 2: PRECIOS Y PROTECCIÓN -->
+      <div class="hud-panel p-4 sm:p-6">
+        <h2 class="font-mono-tech text-sm font-bold tracking-[0.16em] text-[#ffb830] uppercase pb-3 mb-4 border-b border-[#1d2730]">
+          PRECIOS Y PROTECCIÓN
+        </h2>
+
+        <div class="flex flex-col divide-y divide-[#1d2730]/80">
           <!-- Precio mínimo de compra -->
           <div class="py-3.5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
             <div class="text-sm font-semibold text-[#f1f5f9]">Precio mínimo de compra (¢)</div>
@@ -1034,6 +1019,33 @@ HTML_APP = r"""<!DOCTYPE html>
               <option value="70">70%</option>
             </select>
           </div>
+        </div>
+
+        <button type="button" onclick="saveConfig()" class="tac-btn btn-iniciar w-full mt-5 py-3.5 text-sm">
+          GUARDAR Y APLICAR AJUSTES
+        </button>
+      </div>
+    </section>
+
+    <!-- =========================================================
+         TAB 3: CONEXIÓN (RESTAURADA)
+         ========================================================= -->
+    <section id="tabPanel-conexion" class="hidden flex-col gap-4">
+      <div class="hud-panel hud-panel-gold p-4 sm:p-6">
+        <h2 class="font-mono-tech text-sm font-bold tracking-[0.16em] text-[#ffb830] uppercase pb-3 mb-4 border-b border-[#1d2730]">
+          CONEXIÓN POLYMARKET CLOB API
+        </h2>
+
+        <div id="connStatusBanner" class="p-3.5 rounded-lg border border-[#f5a623]/40 bg-[#f5a623]/10 text-[#f1f5f9] text-sm mb-5">
+          <strong>INICIAR activa las operaciones de prueba.</strong>
+          <div class="font-mono-tech text-xs text-[#cbd5e1] mt-1">Cuenta de prueba · órdenes reales deshabilitadas</div>
+        </div>
+
+        <div class="flex flex-col gap-4">
+          <div class="flex flex-col sm:flex-row sm:items-center gap-2 sm:gap-4">
+            <label for="apiKeyInput" class="sm:w-36 font-mono-tech text-xs font-bold text-[#cbd5e1] shrink-0">API Key ID</label>
+            <input id="apiKeyInput" type="text" placeholder="API Key ID de Polymarket" class="hud-input w-full" />
+          </div>
 
           <div class="flex flex-col sm:flex-row sm:items-start gap-2 sm:gap-4">
             <label for="apiSecretInput" class="sm:w-36 font-mono-tech text-xs font-bold text-[#cbd5e1] shrink-0 sm:pt-2">Clave privada / Secret</label>
@@ -1066,7 +1078,6 @@ HTML_APP = r"""<!DOCTYPE html>
     // =========================================================
     let isRealMode = false;
     let botRunning = true;
-    let currentRoundNum = 408;
     let roundSecondsLeft = 167; // 02:47
     let autoTimer = null;
 
@@ -1080,6 +1091,57 @@ HTML_APP = r"""<!DOCTYPE html>
     const cx = 180;
     const cy = 180;
 
+    // Historical Rounds Data
+    const roundHistoryData = [
+      { hora: '01:25', ronda: 'BTC-5M #408', senal: 'UP',   entrada: '44¢', resultado: 'GANADA',  inversion: '$50.00', pnl: '+$41.00' },
+      { hora: '01:20', ronda: 'BTC-5M #407', senal: 'DOWN', entrada: '45¢', resultado: 'GANADA',  inversion: '$50.00', pnl: '+$38.50' },
+      { hora: '01:15', ronda: 'BTC-5M #406', senal: 'UP',   entrada: '43¢', resultado: 'PERDIDA', inversion: '$50.00', pnl: '-$50.00' },
+      { hora: '01:10', ronda: 'BTC-5M #405', senal: 'UP',   entrada: '45¢', resultado: 'GANADA',  inversion: '$50.00', pnl: '+$40.00' },
+      { hora: '01:05', ronda: 'BTC-5M #404', senal: 'DOWN', entrada: '44¢', resultado: 'GANADA',  inversion: '$50.00', pnl: '+$39.00' },
+      { hora: '01:00', ronda: 'BTC-5M #403', senal: 'UP',   entrada: '45¢', resultado: 'GANADA',  inversion: '$50.00', pnl: '+$42.00' },
+      { hora: '00:55', ronda: 'BTC-5M #402', senal: 'DOWN', entrada: '42¢', resultado: 'PERDIDA', inversion: '$50.00', pnl: '-$50.00' },
+      { hora: '00:50', ronda: 'BTC-5M #401', senal: 'UP',   entrada: '45¢', resultado: 'GANADA',  inversion: '$50.00', pnl: '+$45.50' }
+    ];
+
+    // =========================================================
+    // RENDER ROUND HISTORY
+    // =========================================================
+    function renderRoundHistory() {
+      const tbody = document.getElementById('roundHistoryBody');
+      if (!tbody) return;
+
+      tbody.innerHTML = roundHistoryData.map(r => {
+        const isUp = r.senal === 'UP';
+        const isWin = r.resultado === 'GANADA';
+        return `
+          <tr class="hover:bg-white/[0.02] transition-colors">
+            <td class="py-2.5 px-3 text-[#cbd5e1]">${r.hora}</td>
+            <td class="py-2.5 px-3 font-semibold text-[#f1f5f9]">${r.ronda}</td>
+            <td class="py-2.5 px-3">
+              <span class="px-2 py-0.5 rounded text-[10px] font-bold ${isUp ? 'bg-[#00e5a0]/15 text-[#00e5a0] border border-[#00e5a0]/35' : 'bg-[#ff4d5a]/15 text-[#ff4d5a] border border-[#ff4d5a]/35'}">
+                ${isUp ? '▲ UP' : '▼ DOWN'}
+              </span>
+            </td>
+            <td class="py-2.5 px-3 text-[#cbd5e1]">${r.entrada}</td>
+            <td class="py-2.5 px-3 font-bold ${isWin ? 'text-[#00e5a0]' : 'text-[#ff4d5a]'}">${r.resultado}</td>
+            <td class="py-2.5 px-3 text-right text-[#cbd5e1]">${r.inversion}</td>
+            <td class="py-2.5 px-3 text-right font-bold ${isWin ? 'text-[#00e5a0]' : 'text-[#ff4d5a]'}">${r.pnl}</td>
+          </tr>
+        `;
+      }).join('');
+
+      const wins = roundHistoryData.filter(r => r.resultado === 'GANADA').length;
+      const total = roundHistoryData.length;
+      const wr = total > 0 ? Math.round((wins / total) * 100) : 0;
+
+      const totalEl = document.getElementById('histTotalCount');
+      const winEl = document.getElementById('histWinCount');
+      const wrEl = document.getElementById('histWinRate');
+      if (totalEl) totalEl.textContent = total;
+      if (winEl) winEl.textContent = wins;
+      if (wrEl) wrEl.textContent = `${wr}%`;
+    }
+
     // =========================================================
     // TABS
     // =========================================================
@@ -1087,6 +1149,7 @@ HTML_APP = r"""<!DOCTYPE html>
       ['radar', 'config', 'conexion'].forEach(id => {
         const panel = document.getElementById(`tabPanel-${id}`);
         const btn = document.getElementById(`tabBtn-${id}`);
+        if (!panel || !btn) return;
         if (id === tab) {
           panel.classList.remove('hidden');
           panel.classList.add('flex');
@@ -1402,7 +1465,6 @@ HTML_APP = r"""<!DOCTYPE html>
       const step = (Math.random() - 0.5) * 6 + bias;
       posCurrent = posCurrent + step;
 
-      // Keep marker bouncing organically between stop + 2 and target - 2
       if (posCurrent >= posTarget - 1) posCurrent = posTarget - 2 - Math.random() * 4;
       if (posCurrent <= posStop + 1) posCurrent = posStop + 2 + Math.random() * 4;
 
