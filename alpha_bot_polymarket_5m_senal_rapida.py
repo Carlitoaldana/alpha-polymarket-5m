@@ -374,7 +374,7 @@ HTML_APP = r"""<!DOCTYPE html>
       <div class="flex flex-col items-start md:items-end gap-1.5 font-mono-tech text-[11px] text-[#cbd5e1]">
         <div class="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-[#0d1217] border border-[#1d2730]">
           <span id="feedDot" class="w-2 h-2 rounded-full bg-[#00e5a0] pulse-dot"></span>
-          <span id="feedStatusText">ENLACE POLYMARKET OK · <span id="feedLatency" class="text-[#00e5a0] font-bold">18 ms</span></span>
+          <span id="feedStatusText">POLYMARKET · <span id="feedLatency" class="text-[#00e5a0] font-bold">--</span></span>
         </div>
         <div class="text-[10px] text-[#94a3b8] tracking-wider px-1">
           SESIÓN: <span id="headerSessionClock" class="text-[#e2e8f0]">MIAMI · --:--:--</span>
@@ -419,12 +419,8 @@ HTML_APP = r"""<!DOCTYPE html>
 
           <div class="hud-panel p-4 flex flex-col justify-center">
             <div class="hud-title mb-1">BTC SPOT EN VIVO</div>
-            <div id="btcLivePrice" class="font-mono-tech text-2xl sm:text-3xl font-extrabold text-[#f1f5f9] leading-none tracking-wider">
-              $96,420
-            </div>
-            <div id="btcTargetSub" class="font-mono-tech text-[10px] text-[#00e5a0] mt-1">
-              TARGET RONDA: $96,420
-            </div>
+            <div id="btcLivePrice" class="font-mono-tech text-2xl sm:text-3xl font-extrabold text-[#f1f5f9] leading-none tracking-wider">--</div>
+            <div id="btcTargetSub" class="font-mono-tech text-[10px] text-[#00e5a0] mt-1">--</div>
           </div>
 
           <div class="hud-panel p-4 flex flex-col justify-center">
@@ -477,19 +473,15 @@ HTML_APP = r"""<!DOCTYPE html>
               </div>
 
               <div id="signalPill" class="core-dir-pill mt-1.5">
-                <span id="signalDir">▲ UP</span>
+                <span id="signalDir">--</span>
               </div>
 
-              <div id="signalPercent" class="font-mono-tech text-5xl sm:text-[3.4rem] font-extrabold leading-none tracking-tight mt-1.5" style="color:#f8fafc; text-shadow: 0 0 22px rgba(0,229,160,0.65);">
-                74%
-              </div>
+              <div id="signalPercent" class="font-mono-tech text-5xl sm:text-[3.4rem] font-extrabold leading-none tracking-tight mt-1.5" style="color:#f8fafc; text-shadow: 0 0 22px rgba(0,229,160,0.65);">--</div>
 
               <div id="radarMetaText" class="font-mono-tech text-[9px] sm:text-[10px] text-[#cbd5e1] mt-1.5 tracking-[0.06em]">
                 META $5,500 · <span class="text-[#ffb830] font-bold">UMBRAL 72%</span>
               </div>
-              <div id="radarPolyPrice" class="font-mono-tech text-[9px] sm:text-[10px] text-[#94a3b8] tracking-[0.08em]">
-                POLY: UP 45¢ / DN 55¢
-              </div>
+              <div id="radarPolyPrice" class="font-mono-tech text-[9px] sm:text-[10px] text-[#94a3b8] tracking-[0.08em]">--</div>
 
               <div id="roundTimer" class="font-mono-tech text-lg sm:text-xl font-extrabold tracking-[0.16em] mt-1.5 px-2.5 py-0.5 rounded bg-black/45 border border-white/10" style="color:#00e5a0;">
                 05:00
@@ -505,9 +497,9 @@ HTML_APP = r"""<!DOCTYPE html>
 
           <div class="w-full max-w-[340px] mt-3.5 px-1">
             <div class="flex items-center justify-between font-mono-tech text-[11px] font-bold tracking-wider mb-1.5">
-              <span id="pressureUpLabel" class="text-[#00e5a0]">74% UP</span>
+              <span id="pressureUpLabel" class="text-[#00e5a0]">--</span>
               <span class="text-[9px] text-[#64748b] tracking-[0.16em]">PRESIÓN 5M</span>
-              <span id="pressureDownLabel" class="text-[#ff4d5a]">26% DOWN</span>
+              <span id="pressureDownLabel" class="text-[#ff4d5a]">--</span>
             </div>
             <div class="pressure-track">
               <div id="pressureUpBar" class="pressure-up" style="width: 74%;"></div>
@@ -559,35 +551,35 @@ HTML_APP = r"""<!DOCTYPE html>
         <div class="grid grid-cols-2 lg:grid-cols-5 gap-2.5 font-mono-tech text-xs">
           <!-- 1. OBI -->
           <div class="p-3 rounded-lg bg-[#090d12] border border-[#1d2730]">
-            <div class="flex justify-between text-[10px] text-[#94a3b8]"><span>OBI (30%)</span><span id="indObiVal" class="text-[#00e5a0] font-bold">62% BIDS</span></div>
+            <div class="flex justify-between text-[10px] text-[#94a3b8]"><span>OBI (30%)</span><span id="indObiVal" class="text-[#00e5a0] font-bold">--</span></div>
             <div class="w-full h-1.5 rounded-full bg-[#13191e] mt-2 overflow-hidden">
               <div id="indObiBar" class="h-full bg-[#00e5a0] transition-all duration-300" style="width: 62%;"></div>
             </div>
           </div>
           <!-- 2. CVD -->
           <div class="p-3 rounded-lg bg-[#090d12] border border-[#1d2730]">
-            <div class="flex justify-between text-[10px] text-[#94a3b8]"><span>CVD 30s (25%)</span><span id="indCvdVal" class="text-[#00e5a0] font-bold">+$180K</span></div>
+            <div class="flex justify-between text-[10px] text-[#94a3b8]"><span>CVD 30s (25%)</span><span id="indCvdVal" class="text-[#00e5a0] font-bold">--</span></div>
             <div class="w-full h-1.5 rounded-full bg-[#13191e] mt-2 overflow-hidden">
               <div id="indCvdBar" class="h-full bg-[#00e5a0] transition-all duration-300" style="width: 68%;"></div>
             </div>
           </div>
           <!-- 3. Momentum -->
           <div class="p-3 rounded-lg bg-[#090d12] border border-[#1d2730]">
-            <div class="flex justify-between text-[10px] text-[#94a3b8]"><span>VELOCIDAD (20%)</span><span id="indMomVal" class="text-[#00e5a0] font-bold">+14$/s</span></div>
+            <div class="flex justify-between text-[10px] text-[#94a3b8]"><span>VELOCIDAD (20%)</span><span id="indMomVal" class="text-[#00e5a0] font-bold">--</span></div>
             <div class="w-full h-1.5 rounded-full bg-[#13191e] mt-2 overflow-hidden">
               <div id="indMomBar" class="h-full bg-[#00e5a0] transition-all duration-300" style="width: 64%;"></div>
             </div>
           </div>
           <!-- 4. Lag Polymarket -->
           <div class="p-3 rounded-lg bg-[#090d12] border border-[#1d2730]">
-            <div class="flex justify-between text-[10px] text-[#94a3b8]"><span>LAG POLY (15%)</span><span id="indLagVal" class="text-[#ffb830] font-bold">+3.2¢</span></div>
+            <div class="flex justify-between text-[10px] text-[#94a3b8]"><span>TARGET / TIEMPO (15%)</span><span id="indLagVal" class="text-[#ffb830] font-bold">--</span></div>
             <div class="w-full h-1.5 rounded-full bg-[#13191e] mt-2 overflow-hidden">
               <div id="indLagBar" class="h-full bg-[#ffb830] transition-all duration-300" style="width: 70%;"></div>
             </div>
           </div>
           <!-- 5. EMA 5/9 -->
           <div class="p-3 rounded-lg bg-[#090d12] border border-[#1d2730] col-span-2 lg:col-span-1">
-            <div class="flex justify-between text-[10px] text-[#94a3b8]"><span>EMA 5/9 (10%)</span><span id="indEmaVal" class="text-[#00e5a0] font-bold">ALCISTA</span></div>
+            <div class="flex justify-between text-[10px] text-[#94a3b8]"><span>EMA 5/9 (10%)</span><span id="indEmaVal" class="text-[#00e5a0] font-bold">--</span></div>
             <div class="w-full h-1.5 rounded-full bg-[#13191e] mt-2 overflow-hidden">
               <div id="indEmaBar" class="h-full bg-[#00e5a0] transition-all duration-300" style="width: 75%;"></div>
             </div>
@@ -836,11 +828,11 @@ HTML_APP = r"""<!DOCTYPE html>
     let stopLossPct = 25;
 
     // Datos de mercado en vivo (Binance Spot con fallback suave)
-    let btcSpot = 96420.0;
-    let roundTargetBtc = 96420.0;
-    let lastBtcSpot = 96420.0;
-    let emaFast = 96420.0;
-    let emaSlow = 96420.0;
+    let btcSpot = 0;
+    let roundTargetBtc = 0;
+    let lastBtcSpot = 0;
+    let emaFast = 0;
+    let emaSlow = 0;
     let cvdWindow = 0;
     let polyUpCents = 50;
     let polyDownCents = 50;
@@ -855,122 +847,45 @@ HTML_APP = r"""<!DOCTYPE html>
     // =========================================================
     // FEED PÚBLICO REAL: BINANCE BTC/USDT (SIN API KEYS)
     // =========================================================
-    async function pollLiveBtcPrice() {
-      const t0 = performance.now();
-      try {
-        const res = await fetch('https://api.binance.com/api/v3/ticker/price?symbol=BTCUSDT');
-        if (!res.ok) throw new Error('HTTP error');
-        const data = await res.json();
-        const price = parseFloat(data.price);
-        if (!isNaN(price) && price > 0) {
-          lastBtcSpot = btcSpot;
-          btcSpot = price;
-          if (roundTargetBtc === 96420.0) {
-            roundTargetBtc = price;
-            emaFast = price;
-            emaSlow = price;
-          }
-          const lat = Math.round(performance.now() - t0);
-          document.getElementById('feedLatency').textContent = `${lat} ms`;
-          document.getElementById('feedDot').className = 'w-2 h-2 rounded-full bg-[#00e5a0] pulse-dot';
-        }
-      } catch (e) {
-        // Fallback suave si el navegador bloquea CORS en iframe
-        const drift = (Math.random() - 0.49) * 28;
-        lastBtcSpot = btcSpot;
-        btcSpot = Math.max(10000, btcSpot + drift);
-        document.getElementById('feedLatency').textContent = `SIM`;
-      }
-      runBrainCycle();
+    const $ = id => document.getElementById(id);
+    const clamp = x => Math.max(-1,Math.min(1,x));
+    let trades=[], samples=[], bids=new Map(), asks=new Map(), bookAt=0, tradeAt=0, oracleAt=0, oraclePrice=null, target=null, market=null, quotes={}, polyAt=0, locked=null, busy=false, emaAt=0, candle=[];
+    const parse = x => typeof x==='string'?JSON.parse(x):x;
+    function socket(url,onopen,onmessage){
+      const ws=new WebSocket(url); let heartbeat;
+      ws.onopen=()=>{onopen(ws); heartbeat=setInterval(()=>{if(url.includes('polymarket'))ws.send('PING')},5000)};
+      ws.onmessage=e=>{try{onmessage(JSON.parse(e.data))}catch(err){}};
+      ws.onclose=()=>{clearInterval(heartbeat);setTimeout(()=>socket(url,onopen,onmessage),2000)};
+      ws.onerror=()=>ws.close();
     }
-
-    // =========================================================
-    // CEREBRO DE 5 INDICADORES RÁPIDOS (ORDER FLOW 5M)
-    // =========================================================
-    function runBrainCycle() {
-      // 1. Velocidad / Micro-Momentum
-      const deltaUsd = btcSpot - lastBtcSpot;
-      const momNorm = Math.max(-1, Math.min(1, deltaUsd / 35)); // -1 a 1
-
-      // 2. EMA 5 / 9 rápida
-      emaFast = emaFast * 0.65 + btcSpot * 0.35;
-      emaSlow = emaSlow * 0.85 + btcSpot * 0.15;
-      const emaBull = emaFast >= emaSlow;
-
-      // 3. CVD 30s simulado/acoplado al movimiento real
-      cvdWindow = cvdWindow * 0.72 + deltaUsd * 12000 + (Math.random() - 0.5) * 45000;
-      const cvdNorm = Math.max(-1, Math.min(1, cvdWindow / 220000));
-
-      // 4. Order Book Imbalance (OBI)
-      const obiBidPct = Math.round(Math.max(25, Math.min(78, 50 + momNorm * 16 + cvdNorm * 12)));
-      const obiScore = (obiBidPct - 50) / 25; // -1 a 1
-
-      // 5. Precio del contrato Polymarket acoplado al Target de la ronda
-      const diffFromTarget = btcSpot - roundTargetBtc;
-      const fairUp = Math.max(10, Math.min(90, Math.round(50 + diffFromTarget * 0.35)));
-      // Lag de 1-3¢ (lo que aprovecha el bot)
-      polyUpCents = Math.max(8, Math.min(92, Math.round(fairUp - momNorm * 2.5)));
-      polyDownCents = 100 - polyUpCents;
-      const lagCents = Math.abs(fairUp - polyUpCents);
-
-      // Cálculo de score ponderado (0% a 100%)
-      let upPoints = 0;
-      upPoints += (obiBidPct >= 50 ? 30 * (obiBidPct / 75) : 30 * (1 - (50 - obiBidPct) / 25) * 0.35);
-      upPoints += (cvdWindow >= 0 ? 25 * Math.min(1, 0.5 + cvdNorm * 0.5) : 5);
-      upPoints += (deltaUsd >= 0 ? 20 * Math.min(1, 0.5 + momNorm * 0.5) : 4);
-      upPoints += (lagCents >= 1 ? 15 : 8);
-      upPoints += (emaBull ? 10 : 2);
-
-      const upPct = Math.round(Math.max(15, Math.min(94, upPoints)));
-      const direction = upPct >= 50 ? 'UP' : 'DOWN';
-      const confidence = direction === 'UP' ? upPct : (100 - upPct);
-
-      // Actualizar UI de los 5 indicadores
-      document.getElementById('indObiVal').textContent = `${obiBidPct}% BIDS`;
-      document.getElementById('indObiBar').style.width = `${obiBidPct}%`;
-      document.getElementById('indObiBar').className = `h-full transition-all duration-300 ${obiBidPct >= 50 ? 'bg-[#00e5a0]' : 'bg-[#ff4d5a]'}`;
-
-      const cvdK = Math.round(cvdWindow / 1000);
-      document.getElementById('indCvdVal').textContent = `${cvdK >= 0 ? '+' : ''}$${cvdK}K`;
-      document.getElementById('indCvdVal').className = `font-bold ${cvdK >= 0 ? 'text-[#00e5a0]' : 'text-[#ff4d5a]'}`;
-      document.getElementById('indCvdBar').style.width = `${Math.max(10, Math.min(100, 50 + cvdNorm * 45))}%`;
-      document.getElementById('indCvdBar').className = `h-full transition-all duration-300 ${cvdK >= 0 ? 'bg-[#00e5a0]' : 'bg-[#ff4d5a]'}`;
-
-      document.getElementById('indMomVal').textContent = `${deltaUsd >= 0 ? '+' : ''}${deltaUsd.toFixed(1)}$`;
-      document.getElementById('indMomBar').style.width = `${Math.max(10, Math.min(100, 50 + momNorm * 45))}%`;
-      document.getElementById('indMomBar').className = `h-full transition-all duration-300 ${deltaUsd >= 0 ? 'bg-[#00e5a0]' : 'bg-[#ff4d5a]'}`;
-
-      document.getElementById('indLagVal').textContent = `+${lagCents.toFixed(1)}¢`;
-      document.getElementById('indLagBar').style.width = `${Math.min(100, lagCents * 28)}%`;
-
-      document.getElementById('indEmaVal').textContent = emaBull ? 'ALCISTA' : 'BAJISTA';
-      document.getElementById('indEmaVal').className = `font-bold ${emaBull ? 'text-[#00e5a0]' : 'text-[#ff4d5a]'}`;
-      document.getElementById('indEmaBar').style.width = emaBull ? '78%' : '26%';
-      document.getElementById('indEmaBar').className = `h-full transition-all duration-300 ${emaBull ? 'bg-[#00e5a0]' : 'bg-[#ff4d5a]'}`;
-
-      // Actualizar precios BTC y Polymarket
-      document.getElementById('btcLivePrice').textContent = `$${btcSpot.toLocaleString('en-US', { maximumFractionDigits: 1 })}`;
-      const targetDiff = btcSpot - roundTargetBtc;
-      document.getElementById('btcTargetSub').textContent = `TARGET: $${roundTargetBtc.toLocaleString('en-US', { maximumFractionDigits: 0 })} (${targetDiff >= 0 ? '+' : ''}${targetDiff.toFixed(1)}$)`;
-      document.getElementById('radarPolyPrice').textContent = `POLY: UP ${polyUpCents}¢ / DN ${polyDownCents}¢`;
-
-      applySignalUI(direction, confidence);
-
-      // Si hay posición abierta, actualizar su PnL en vivo y evaluar TP/SL
-      if (activePos) {
-        updateActivePosition();
-      } else if (botRunning && entriesThisRound < maxEntriesPerRound && accountCash < metaBalance) {
-        const entryPrice = direction === 'UP' ? polyUpCents : polyDownCents;
-        const badge = document.getElementById('brainDecisionBadge');
-        if (confidence >= signalThreshold && entryPrice <= maxEntryPriceCents) {
-          badge.textContent = `DISPARO ${direction} (${confidence}%)`;
-          openSimulatedPosition(direction, entryPrice);
-        } else if (confidence >= signalThreshold) {
-          badge.textContent = `ESPERANDO PRECIO ≤ ${maxEntryPriceCents}¢`;
-        } else {
-          badge.textContent = `ESCANEO (${confidence}% < ${signalThreshold}%)`;
-        }
-      }
+    socket('wss://ws-feed.exchange.coinbase.com',ws=>{bids.clear();asks.clear();bookAt=0;ws.send(JSON.stringify({type:'subscribe',product_ids:['BTC-USD'],channels:['level2_batch','matches']}))},m=>{
+      if(m.type==='snapshot'){bids=new Map(m.bids.map(([p,q])=>[+p,+q]));asks=new Map(m.asks.map(([p,q])=>[+p,+q]));bookAt=Date.now()}
+      if(m.type==='l2update'){for(const [side,p,q] of m.changes){const book=side==='buy'?bids:asks; +q?book.set(+p,+q):book.delete(+p)}bookAt=Date.now()}
+      if(m.type==='match'){const t=Date.parse(m.time); if(!Number.isFinite(t))return; trades.push({t,v:+m.price*+m.size*(m.side==='sell'?1:-1)});btcSpot=+m.price;tradeAt=t;samples.push({t,p:btcSpot});const minute=Math.floor(t/60000);if(candle.length&&candle.at(-1).minute===minute)candle.at(-1).p=btcSpot;else candle.push({minute,p:btcSpot});candle=candle.slice(-40)}
+    });
+    socket('wss://ws-live-data.polymarket.com',ws=>ws.send(JSON.stringify({action:'subscribe',subscriptions:[{topic:'crypto_prices_chainlink',type:'*',filters:JSON.stringify({symbol:'btc/usd'})}]})),m=>{
+      if(m.topic!=='crypto_prices_chainlink')return;const p=m.payload;if(!p||p.symbol!=='btc/usd')return;const t=+p.timestamp; if(!Number.isFinite(t)||!Number.isFinite(+p.value))return;oracleAt=t;oraclePrice=+p.value;
+      const start=Math.floor(t/300000)*300000;if(t===start)target={start,p:oraclePrice};
+    });
+    async function get(url){const r=await fetch(url,{cache:'no-store',signal:AbortSignal.timeout(5000)});if(!r.ok)throw Error('HTTP '+r.status);return r.json()}
+    async function pollLiveBtcPrice(){if(busy)return;busy=true;try{
+      const start=Math.floor(Date.now()/300000)*300;const slug='btc-updown-5m-'+start;
+      if(!market||market.slug!==slug){const rows=await get('https://gamma-api.polymarket.com/markets?slug='+slug);const m=rows[0];if(!m||!m.acceptingOrders)throw Error('Mercado no disponible');const names=parse(m.outcomes),ids=parse(m.clobTokenIds);market={slug,start,ids:{UP:ids[names.findIndex(x=>x.toLowerCase()==='up')],DOWN:ids[names.findIndex(x=>x.toLowerCase()==='down')]}};quotes={};polyAt=0;entriesThisRound=0;locked=null;roundNumber=start; $('roundIdBadge').textContent='BTC-5M '+new Date(start*1000).toLocaleTimeString();}
+      const t0=performance.now();const result=await Promise.all(['UP','DOWN'].map(async d=>{const b=await get('https://clob.polymarket.com/book?token_id='+encodeURIComponent(market.ids[d]));return [d,{ask:Math.min(...b.asks.map(x=>+x.price))*100,bid:Math.max(...b.bids.map(x=>+x.price))*100,asks:b.asks,bids:b.bids}]}));quotes=Object.fromEntries(result);polyAt=Date.now();$('feedLatency').textContent=Math.round(performance.now()-t0)+' ms';
+      if(activePos&&activePos.slug!==slug){const old=(await get('https://gamma-api.polymarket.com/markets?slug='+activePos.slug))[0];if(old?.closed){const names=parse(old.outcomes),prices=parse(old.outcomePrices);const price=+prices[names.findIndex(x=>x.toUpperCase()===activePos.direction)];if(price===0||price===1)closeActivePosition(price===1?'EXPIRE_WIN':'EXPIRE_LOSS')}}
+    }catch(e){polyAt=0;$('feedLatency').textContent='SIN DATOS'}finally{busy=false;runBrainCycle()}}
+    function runBrainCycle(){const now=Date.now();trades=trades.filter(x=>x.t>now-30000);samples=samples.filter(x=>x.t>now-60000);
+      const fresh=market&&market.start===Math.floor(now/300000)*300&&now-polyAt<5000&&now-bookAt<5000&&now-tradeAt<5000&&now-oracleAt<5000&&target?.start===market.start*1000&&samples.length>1&&samples[0].t<now-10000&&candle.length>=9;
+      $('feedDot').style.background=now-polyAt<5000?'#00e5a0':'#ff4d5a';
+      $('btcLivePrice').textContent=oraclePrice===null?'--':'$'+oraclePrice.toFixed(2);$('btcTargetSub').textContent=target?.start===market?.start*1000?'TARGET $'+target.p.toFixed(2)+' · '+(oraclePrice-target.p).toFixed(2)+'$':'TARGET: esperando apertura Chainlink';
+      if(quotes.UP&&quotes.DOWN){polyUpCents=quotes.UP.ask;polyDownCents=quotes.DOWN.ask;$('radarPolyPrice').textContent=`POLY ASK: UP ${polyUpCents.toFixed(1)}¢ / DN ${polyDownCents.toFixed(1)}¢`}
+      if(activePos&&activePos.slug===market?.slug&&now-polyAt<5000)updateActivePosition();
+      if(!fresh){$('signalDir').textContent='ESPERA';$('signalPercent').textContent='--';$('brainDecisionBadge').textContent='ESPERANDO DATOS REALES / TARGET / EMA';return}
+      const sum=(map,desc)=>[...map].sort((a,b)=>desc?b[0]-a[0]:a[0]-b[0]).slice(0,10).reduce((v,[p,q])=>v+p*q,0);const buy=sum(bids,true),sell=sum(asks,false);const obi=(buy-sell)/Math.max(1,buy+sell);const cvd=trades.reduce((v,x)=>v+x.v,0),vol=trades.reduce((v,x)=>v+Math.abs(x.v),0);const flow=cvd/Math.max(1,vol);const past=samples.find(x=>x.t>=now-15000)||samples[0];const mom=btcSpot-past.p;const ema=n=>candle.reduce((v,x)=>v+(x.p-v)*2/(n+1),candle[0].p);const trend=ema(5)-ema(9);const dist=oraclePrice-target.p;const remaining=Math.max(1,300-(now/1000-market.start));const directional=.30*clamp(obi*2)+.25*flow+.20*clamp(mom/20)+.10*clamp(trend/30)+.15*clamp(dist/(10+Math.sqrt(remaining)*2));const direction=directional>=0?'UP':'DOWN';const confidence=Math.round(50+50*Math.abs(directional));
+      $('indObiVal').textContent=(50+50*obi).toFixed(1)+'% BIDS';$('indCvdVal').textContent='$'+Math.round(cvd);$('indMomVal').textContent=mom.toFixed(2)+'$ / 15s';$('indEmaVal').textContent=trend>=0?'ALCISTA':'BAJISTA';$('indLagVal').textContent=dist.toFixed(2)+'$';for(const [id,v] of [['Obi',obi],['Cvd',flow],['Mom',clamp(mom/20)],['Ema',clamp(trend/30)],['Lag',clamp(dist/30)]])$('ind'+id+'Bar').style.width=(50+50*v)+'%';
+      if(confidence>=signalThreshold&&!locked)locked=direction;applySignalUI(locked||direction,locked&&locked!==direction?100-confidence:confidence);
+      const d=locked||direction,price=quotes[d].ask; $('brainDecisionBadge').textContent=`${d} · SCORE ${confidence}% · ASK ${price.toFixed(1)}¢`;
+      if(!activePos&&botRunning&&locked===direction&&confidence>=signalThreshold&&entriesThisRound<maxEntriesPerRound&&accountCash<metaBalance&&price>0&&price<=maxEntryPriceCents&&price<takeProfitCents&&remaining>2)openSimulatedPosition(d,price);
     }
 
     // =========================================================
@@ -981,11 +896,11 @@ HTML_APP = r"""<!DOCTYPE html>
         showToast('⚠ Ya hay una operación abierta en esta ronda');
         return;
       }
-      const entryPrice = direction === 'UP' ? polyUpCents : polyDownCents;
-      openSimulatedPosition(direction, entryPrice);
+      showToast('Prueba manual deshabilitada: solo cerebro automático');
     }
 
     function openSimulatedPosition(direction, entryCents) {
+      if(!market || Date.now()-polyAt>5000 || !Number.isFinite(entryCents) || entryCents<=0 || entryCents>=takeProfitCents || entryCents>maxEntryPriceCents)return;
       const stakeUsd = Number(((accountCash * stakePct) / 100).toFixed(2));
       if (stakeUsd <= 0 || stakeUsd > accountCash) return;
 
@@ -993,7 +908,7 @@ HTML_APP = r"""<!DOCTYPE html>
       const stopCents = stopLossPct > 0 ? Math.max(5, Math.round(entryCents * (1 - stopLossPct / 100))) : 1;
 
       activePos = {
-        direction,
+        direction, slug:market.slug,
         entryCents,
         stopCents,
         targetCents: takeProfitCents,
@@ -1009,7 +924,7 @@ HTML_APP = r"""<!DOCTYPE html>
 
     function updateActivePosition() {
       if (!activePos) return;
-      const cur = activePos.direction === 'UP' ? polyUpCents : polyDownCents;
+      const cur = quotes[activePos.direction]?.bid; if(!Number.isFinite(cur)||cur<0)return;
       activePos.currentCents = cur;
 
       const valueUsd = activePos.contracts * (cur / 100);
@@ -1052,6 +967,8 @@ HTML_APP = r"""<!DOCTYPE html>
         if (reason === 'MANUAL') showToast('Sin operación abierta para cerrar');
         return;
       }
+      if(reason==='MANUAL' && (Date.now()-polyAt>5000||activePos.slug!==market?.slug||!Number.isFinite(quotes[activePos.direction]?.bid)))return showToast('Sin precio de salida válido');
+      if(reason==='MANUAL')activePos.currentCents=quotes[activePos.direction].bid;
       const exitCents = reason === 'EXPIRE_WIN' ? 100 : (reason === 'EXPIRE_LOSS' ? 0 : activePos.currentCents);
       const finalValue = activePos.contracts * (exitCents / 100);
       const pnlUsd = Number((finalValue - activePos.stakeUsd).toFixed(2));
@@ -1198,10 +1115,7 @@ HTML_APP = r"""<!DOCTYPE html>
     }
 
     function toggleAccountMode() {
-      isRealMode = !isRealMode;
-      document.getElementById('headerModePill').textContent = isRealMode ? 'REAL' : 'PAPER';
-      document.getElementById('accountLabel').textContent = isRealMode ? 'REAL · POLY-LIVE' : 'PAPER · SIM-001';
-      showToast(isRealMode ? 'Modo REAL (requiere st.secrets)' : 'Modo PAPER activo');
+      showToast('Solo PAPER: órdenes reales deshabilitadas');
     }
 
     function saveConfig() {
@@ -1223,7 +1137,7 @@ HTML_APP = r"""<!DOCTYPE html>
     }
 
     function connectPolymarket() {
-      showToast('✓ Feed en vivo conectado · Modo PAPER listo');
+      pollLiveBtcPrice(); showToast('Consultando conexión pública');
     }
 
     // =========================================================
@@ -1234,21 +1148,7 @@ HTML_APP = r"""<!DOCTYPE html>
       document.getElementById('nyClock').textContent = now.toLocaleTimeString('es-US', { timeZone: 'America/New_York', hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' });
       document.getElementById('headerSessionClock').textContent = `MIAMI · ${now.toLocaleTimeString('es-US', { timeZone: 'America/New_York', hour12: true, hour: 'numeric', minute: '2-digit', second: '2-digit' })}`;
 
-      if (roundSecondsLeft > 0) {
-        roundSecondsLeft--;
-      } else {
-        // Cierre automático de la ronda al terminar los 5 minutos
-        if (activePos) {
-          const btcUpWon = btcSpot >= roundTargetBtc;
-          const userWon = (activePos.direction === 'UP' && btcUpWon) || (activePos.direction === 'DOWN' && !btcUpWon);
-          closeActivePosition(userWon ? 'EXPIRE_WIN' : 'EXPIRE_LOSS');
-        }
-        roundNumber++;
-        roundTargetBtc = btcSpot;
-        entriesThisRound = 0;
-        roundSecondsLeft = 300;
-        document.getElementById('roundIdBadge').textContent = `BTC-5M #${roundNumber}`;
-      }
+      roundSecondsLeft=Math.max(0,300-Math.floor(Date.now()/1000)%300);
       const mm = String(Math.floor(roundSecondsLeft / 60)).padStart(2, '0');
       const ss = String(roundSecondsLeft % 60).padStart(2, '0');
       document.getElementById('roundTimer').textContent = `${mm}:${ss}`;
@@ -1270,7 +1170,8 @@ HTML_APP = r"""<!DOCTYPE html>
     tickClocks();
     pollLiveBtcPrice();
     setInterval(tickClocks, 1000);
-    setInterval(pollLiveBtcPrice, 2000);
+    setInterval(pollLiveBtcPrice, 1500);
+    setInterval(runBrainCycle, 500);
   </script>
 </body>
 </html>"""
