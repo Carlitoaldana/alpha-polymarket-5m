@@ -870,10 +870,24 @@ HTML_APP = r"""<!DOCTYPE html>
       ({accountCash,assignedCapital,metaBalance,stakePct,maxEntriesPerRound,maxEntryPriceCents,takeProfitCents,stopLossPct,activePos,roundNumber,botRunning}=v);
       if(!initialized){initialized=true;for(const [id,value] of Object.entries({cfgCapital:assignedCapital,cfgMeta:metaBalance,cfgStakePct:stakePct,cfgMaxEntries:maxEntriesPerRound,cfgMaxPrice:maxEntryPriceCents,cfgTakeProfit:takeProfitCents,cfgStopLoss:stopLossPct}))$(id).value=value;renderRoundHistory();}
       $('historyStorageStatus').textContent=f.storageError||'Guardado en servidor';$('statusText').textContent=botRunning?'EN LÍNEA':'PAUSADO';$('accountCashVal').textContent='$'+accountCash.toFixed(2);const goalPct=f.goal.percent;$('goalProgressPct').textContent=goalPct.toFixed(2)+'%';$('goalProgressTarget').textContent='Meta $'+metaBalance.toFixed(2);$('goalProgressBar').style.width=goalPct+'%';$('goalProgressTrack').setAttribute('aria-valuenow',goalPct.toFixed(2));$('goalProgressRemaining').textContent=f.goal.reached?'Meta alcanzada':'Faltan $'+f.goal.remaining.toFixed(2);$('cfgCashDisplay').textContent='$'+accountCash.toFixed(2);$('activeStakeSummary').textContent=stakePct+'%';$('activeMaxEntries').textContent=maxEntriesPerRound;
-      $('roundIdBadge').textContent='BTC-5M '+roundLabel(roundNumber);$('feedLatency').textContent=f.error||'Servidor activo';$('feedDot').style.background=f.error?'#ff4d5a':'#00e5a0';$('btcLivePrice').textContent=f.btc?'$'+f.btc.toFixed(2)+' · '+f.source:'SIN DATOS BTC';$('btcTargetSub').style.color=f.target&&f.btc<f.target?'#ff4d5a':'#00e5a0';$('btcTargetSub').textContent=f.target?'TARGET $'+f.target.toFixed(2)+' · '+(f.btc?(f.btc-f.target).toFixed(2)+'$':'--'):'Esperando apertura oficial';
+      $('roundIdBadge').textContent='BTC-5M '+roundLabel(roundNumber);$('feedLatency').textContent=f.error||'Servidor activo';$('feedDot').style.background=f.error?'#ff4d5a':'#00e5a0'; 
+      // El spot de referencia jamás se compara con la apertura oficial.
+      const useSpot=Number.isFinite(f.spot);
+      const live=useSpot?f.spot:(f.btcFresh?f.btc:null);
+      $('btcLivePrice').textContent=live==null?'ESPERANDO BTC':'$'+live.toFixed(2)+' · '+(useSpot?'Coinbase':'Polymarket');
+      const officialText=f.btcFresh?'Polymarket $'+f.btc.toFixed(2):(f.btc?'Polymarket atrasado':'Esperando Polymarket');
+      const diff=f.btcFresh && f.target ? f.btc-f.target : null;
+      $('btcTargetSub').style.color=diff==null?'#ffb830':diff<0?'#ff4d5a':'#00e5a0';
+      $('btcTargetSub').textContent=officialText+' · '+(f.target?'TARGET $'+f.target.toFixed(2):'Esperando apertura')+
+        (diff==null?'':(' · '+(diff>=0?'+':'')+diff.toFixed(2)+'$'));
+      if(!f.btcFresh){
+        $('feedLatency').textContent=officialText+' · sin nuevas compras';
+        $('feedDot').style.background='#ffb830';
+      }
       const checks = [
         ['Apertura', f.target != null, f.target],
-        ['BTC Polymarket', f.btcFresh, f.btc],
+        ['BTC oficial Polymarket', f.btcFresh, f.btc],
+        ['Spot de referencia Coinbase', useSpot, f.spot],
         ['Libros UP y DOWN', f.booksOk],
         ['Libro y operaciones Coinbase', f.coinbaseOk]
       ];
@@ -1273,14 +1287,30 @@ class OfficialFeed:
                 r = session.get(
                     'https://polymarket.com/api/crypto/price-history',
                     params=params,
-                    timeout=6,
+                    timeout=(3, 3),
                 )
+                if r.status_code == 429:
+                    time.sleep(min(30,max(2,float(r.headers.get('Retry-After', 5)))))
+                    continue
                 if r.status_code != 200:
                     raise ValueError(f'HTTP {r.status_code}: {r.text[:140]}')
                 series = r.json()
                 if not isinstance(series, list) or not series:
                     raise ValueError('price-history vacío')
-                last = series[-1]
+                # Evitar retrocesos incluso si la serie llega desordenada.
+                def point_time(point):
+                    try:
+                        t = float(point['timestamp'])
+                        t = t * 1000 if t < 1e12 else t
+                        if start*1000 <= t < (start+300)*1000 and t <= now_ms+2000 and 1000 < float(point['value']) < 10_000_000:
+                            return t
+                    except (ValueError, KeyError, TypeError, OverflowError):
+                        pass
+                    return -1
+                now_ms = time.time()*1000
+                last = max(series, key=point_time)
+                if point_time(last) < 0:
+                    raise ValueError('Sin muestra válida de la ronda')
                 if not isinstance(last, dict) or last.get('value') is None or last.get('timestamp') is None:
                     raise ValueError(f'punto inválido: {last!r}')
                 value = float(last['value'])
@@ -1599,17 +1629,21 @@ class PaperEngine:
             self.rollover(int(time.time())//300*300)
             f=self.feed.snapshot();o=f['oracle'];now_ts=time.time();p=self.state['activePos'];lag=None;btc_val=None;fresh=False
             if o and o.get('timestamp') is not None and o.get('value') is not None:
-                lag=round(now_ts-o['timestamp']/1000,2)
+                lag=now_ts-o['timestamp']/1000
                 btc_val=float(o['value'])
                 fresh=bool(-2<=lag<12 and o['timestamp']/1000>=int(now_ts)//300*300)
-            # Siempre mostrar último precio oficial + antigüedad real; no ocultar si está atrasado
+            # Referencia visual independiente del oráculo, con hora original del trade.
+            spot = None
+            if (int(now_ts)//300*300 <= self.tradeAt <= now_ts + 1
+                    and now_ts-self.tradeAt < 3 and 1000 < self.btc < 10_000_000):
+                spot = self.btc
             if btc_val is not None:
                 source='Polymarket' if fresh else 'Polymarket · dato atrasado'
             else:
                 source='Sin datos oficiales'
             books_ok = bool(self.market and self.market['slug'] == 'btc-updown-5m-'+str(int(now_ts)//300*300)
                             and 0 <= now_ts-self.polyAt < 5 and all(k in self.quotes for k in ('UP','DOWN')))
-            return dict(goal=self.goal_progress(),booksOk=books_ok,coinbaseOk=bool(0<=now_ts-self.bookAt<5 and 0<=now_ts-self.tradeAt<5),bootToken=self.bootToken,pressureUp=self.pressure_up(),ack=self.ack,state=copy.deepcopy(self.state),signal=self.signal,entryStatus=(self.error if not self.polyAt else self.entryStatus),error=self.error,storageError=self.storageError,notice=self.notice,btc=btc_val,btcFresh=fresh,source=source,btcLag=lag,target=f['target'] if f['start']==int(now_ts)//300*300 else None,quotes=copy.deepcopy(self.quotes),positionFresh=bool(p and books_ok and p['slug']==self.market['slug']))
+            return dict(spot=spot,goal=self.goal_progress(),booksOk=books_ok,coinbaseOk=bool(0<=now_ts-self.bookAt<5 and 0<=now_ts-self.tradeAt<5),bootToken=self.bootToken,pressureUp=self.pressure_up(),ack=self.ack,state=copy.deepcopy(self.state),signal=self.signal,entryStatus=(self.error if not self.polyAt else self.entryStatus),error=self.error,storageError=self.storageError,notice=self.notice,btc=btc_val,btcFresh=fresh,source=source,btcLag=lag,target=f['target'] if f['start']==int(now_ts)//300*300 else None,quotes=copy.deepcopy(self.quotes),positionFresh=bool(p and books_ok and p['slug']==self.market['slug']))
 
 @st.cache_resource
 def get_engine():return PaperEngine(get_feed())
