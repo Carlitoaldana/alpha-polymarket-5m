@@ -899,11 +899,12 @@ HTML_APP = r"""<!DOCTYPE html>
       const lagTxt = (f.btcLag!=null && f.btcLag!==undefined) ? (Number(f.btcLag).toFixed(1)+'s') : '--';
       const liveTxt = f.btc ? ('$'+Number(f.btc).toFixed(2)) : 'SIN DATOS';
       const tgtTxt = f.target ? ('$'+Number(f.target).toFixed(2)) : '—';
+      const lagOk = f.btc && f.btcLag!=null && Number(f.btcLag)<12;
       const banner = document.getElementById('connStatusBanner');
       if(banner){
         banner.innerHTML = '<strong>FEED PÚBLICO OFICIAL</strong>'
-          + '<div class="font-mono-tech text-xs text-[#cbd5e1] mt-1">Target (fijo): <span class="text-[#f1f5f9]">'+tgtTxt+'</span> · BTC: <span class="text-[#f1f5f9]">'+liveTxt+'</span> · Antigüedad real: <span class="'+(f.btc?'text-[#00e5a0]':'text-[#ff4d5a]')+'">'+lagTxt+'</span></div>'
-          + '<div class="font-mono-tech text-[10px] text-[#94a3b8] mt-1">Timestamp original de price-history (sin sustituir por hora de recepción). Compras solo con datos &lt;12s.</div>';
+          + '<div class="font-mono-tech text-xs text-[#cbd5e1] mt-1">Target (fijo): <span class="text-[#f1f5f9]">'+tgtTxt+'</span> · BTC: <span class="text-[#f1f5f9]">'+liveTxt+'</span> · Antigüedad real: <span class="'+(lagOk?'text-[#00e5a0]':'text-[#f5a623]')+'">'+lagTxt+'</span>'+(lagOk?'':' · sin nuevas compras')+'</div>'
+          + '<div class="font-mono-tech text-[10px] text-[#94a3b8] mt-1">Timestamp original de price-history. Se muestra el último precio aunque esté atrasado; compras solo con datos &lt;12s.</div>';
       }
       const helper = document.getElementById('connHelperText');
       if(helper){
@@ -1299,11 +1300,12 @@ class OfficialFeed:
                     'twapEnabled': 'true',
                     'historySeed': 'true',
                     'twapLookbackSeconds': '60',
+                    '_': int(now * 1000),
                 }
                 r = session.get(
                     'https://polymarket.com/api/crypto/price-history',
                     params=params,
-                    timeout=8,
+                    timeout=6,
                 )
                 if r.status_code != 200:
                     raise ValueError(f'HTTP {r.status_code}: {r.text[:140]}')
@@ -1325,10 +1327,10 @@ class OfficialFeed:
                 lag_s = (recv_ms - series_ts) / 1000.0
                 with self.lock:
                     prev = self.oracle
+                    # Conservar siempre el último punto oficial; actualizar si hay tick nuevo
                     if (
                         prev is None
-                        or series_ts > prev.get('timestamp', 0)
-                        or abs(value - float(prev.get('value', 0))) > 1e-9
+                        or series_ts >= prev.get('timestamp', 0)
                     ):
                         self.oracle = {
                             'symbol': 'btc/usd',
@@ -1338,20 +1340,19 @@ class OfficialFeed:
                             'lag_s': lag_s,
                         }
                         self.ws_error = ''
-                        if time.time() - self._last_log > 15:
+                        if time.time() - self._last_log > 20:
                             self._log(f'BTC oficial value={value} series_ts={series_ts} lag={lag_s:.2f}s')
                             self._last_log = time.time()
             except Exception as exc:
                 msg = f'PriceHistory: {exc}'
+                # NO borrar self.oracle: se mantiene el último precio con su timestamp original
                 with self.lock:
-                    o = self.oracle
-                    stale = o is None or (time.time() * 1000.0 - o.get('timestamp', 0) > 20000)
-                    if stale:
+                    if self.oracle is None:
                         self.ws_error = msg[:160]
-                if time.time() - self._last_log > 10:
+                if time.time() - self._last_log > 12:
                     self._log(msg)
                     self._last_log = time.time()
-            time.sleep(1.0)
+            time.sleep(0.5)
 
     def snapshot(self):
         with self.lock:
@@ -1517,17 +1518,37 @@ class PaperEngine:
                 pos['currentCents']=cur
                 if cur>=pos['targetCents'] and self.depth_at(self.quotes[pos['direction']]['bids'],cur)>=pos['contracts']:self.close(cur,'TP')
                 elif pos['stopPct']>0 and cur<=pos['stopCents'] and self.depth_at(self.quotes[pos['direction']]['bids'],cur)>=pos['contracts']:self.close(cur,'SL')
-        o=f['oracle'];fresh=bool(o and -2<=now-o['timestamp']/1000<12 and o['timestamp']/1000>=start)
-        if not (fresh and now-self.bookAt<5 and now-self.tradeAt<5 and f['start']==start and f['target'] and len(self.samples)>1 and self.samples[0][0]<now-10 and len(self.candle)>=9):self.error=f['error'] or 'Esperando datos oficiales vigentes';self.entryStatus=self.error;return
+        o=f['oracle']
+        # Libro de órdenes / muestras: independientes del lag del BTC para no apagar el radar
+        book_ok = now-self.bookAt<5 and now-self.tradeAt<5 and f['start']==start and f['target'] and len(self.samples)>1 and self.samples[0][0]<now-10 and len(self.candle)>=9
+        if not book_ok:
+            self.error=f['error'] or 'Esperando libro / muestras del mercado'
+            self.entryStatus=self.error
+            return
+        if not o:
+            self.error=f['error'] or 'Esperando precio oficial BTC'
+            self.entryStatus=self.error
+            return
+        # Señal del cerebro siempre que haya libro + último oracle (aunque el lag sea alto)
+        btc_age = now - o['timestamp']/1000
+        btc_fresh = -2 <= btc_age < 12 and o['timestamp']/1000 >= start
         clamp=lambda x:max(-1,min(1,x));buy=sum(p*self.bids[p] for p in sorted(self.bids,reverse=True)[:10]);sell=sum(p*self.asks[p] for p in sorted(self.asks)[:10]);obi_raw=(buy-sell)/max(1,buy+sell);alpha=1-math.exp(-max(0,now-self.obi_at)/3);self.obi_filtered=obi_raw if self.obi_filtered is None or now-self.obi_at>10 else self.obi_filtered+alpha*(obi_raw-self.obi_filtered);self.obi_at=now;obi=self.obi_filtered;cvd=sum(v for t,v in self.trades if t>now-30);flow=cvd/max(1,sum(abs(v) for t,v in self.trades if t>now-30));past=next((p for t,p in self.samples if t>=now-15),self.samples[0][1]);mom=self.btc-past
         def ema(n):
             vals=[v for k,v in sorted(self.candle.items())];v=vals[0]
             for x in vals:v+=(x-v)*2/(n+1)
             return v
-        trend=ema(5)-ema(9);o=f['oracle'];fresh=o and now-o['timestamp']/1000<12;dist=o['value']-f['target'];remaining=max(1,start+300-now);directional=.05*clamp(obi*2)+.30*flow+.25*clamp(mom/20)+.05*clamp(trend/30)+.35*clamp(dist/(10+math.sqrt(remaining)*2));direction='UP' if directional>=0 else 'DOWN';confidence=math.floor(50+50*abs(directional)+.5)
+        trend=ema(5)-ema(9);dist=o['value']-f['target'];remaining=max(1,start+300-now);directional=.05*clamp(obi*2)+.30*flow+.25*clamp(mom/20)+.05*clamp(trend/30)+.35*clamp(dist/(10+math.sqrt(remaining)*2));direction='UP' if directional>=0 else 'DOWN';confidence=math.floor(50+50*abs(directional)+.5)
         if not s['locked']:s['locked']=direction;self.save()
-        d=s['locked'];score=confidence if d==direction else 100-confidence;price=self.quotes[d]['ask'];self.signal=dict(direction=d,score=score,label=f'{d} · SCORE {score}% · ACTUAL {direction} {confidence}% · ASK {price:.1f}¢',ind=[['Obi',f'{50+50*obi:.1f}% BIDS',obi],['Cvd',f'${cvd:.0f}',flow],['Mom',f'{mom:.2f}$ / 15s',clamp(mom/20)],['Ema','ALCISTA' if trend>=0 else 'BAJISTA',clamp(trend/30)],['Lag',f'{dist:.2f}$'+('' if fresh else ' aprox. Coinbase'),clamp(dist/(10+math.sqrt(remaining)*2))]])
-        self.try_entry(start, now)
+        d=s['locked'];score=confidence if d==direction else 100-confidence;price=self.quotes[d]['ask']
+        lag_note = '' if btc_fresh else f' · BTC {btc_age:.1f}s'
+        self.signal=dict(direction=d,score=score,label=f'{d} · SCORE {score}% · ACTUAL {direction} {confidence}% · ASK {price:.1f}¢{lag_note}',ind=[['Obi',f'{50+50*obi:.1f}% BIDS',obi],['Cvd',f'${cvd:.0f}',flow],['Mom',f'{mom:.2f}$ / 15s',clamp(mom/20)],['Ema','ALCISTA' if trend>=0 else 'BAJISTA',clamp(trend/30)],['Lag',f'{dist:.2f}$ · {btc_age:.1f}s',clamp(dist/(10+math.sqrt(remaining)*2))]])
+        # Compras solo con BTC vigente (<12s); el radar / % no se apaga
+        if btc_fresh:
+            self.error=''
+            self.try_entry(start, now)
+        else:
+            self.error=f'BTC oficial con {btc_age:.1f}s de antigüedad · sin nuevas compras'
+            self.entryStatus=self.error
     @staticmethod
     def depth_at(levels,price):
         return sum(float(x['size']) for x in levels if abs(float(x['price'])*100-price)<1e-6)
@@ -1585,10 +1606,17 @@ class PaperEngine:
         return round(100*buy/(buy+sell)) if buy+sell>0 else None
     def snapshot(self):
         with self.lock:
-            f=self.feed.snapshot();o=f['oracle'];now_ts=time.time();fresh=o and -2<=now_ts-o['timestamp']/1000<12 and o['timestamp']/1000>=int(now_ts)//300*300;p=self.state['activePos'];lag=None
-            if o and o.get('timestamp'):
+            f=self.feed.snapshot();o=f['oracle'];now_ts=time.time();p=self.state['activePos'];lag=None;btc_val=None;fresh=False
+            if o and o.get('timestamp') is not None and o.get('value') is not None:
                 lag=round(now_ts-o['timestamp']/1000,2)
-            return dict(bootToken=self.bootToken,pressureUp=self.pressure_up(),ack=self.ack,state=copy.deepcopy(self.state),signal=self.signal,entryStatus=(self.error if not self.polyAt else self.entryStatus),error=self.error,storageError=self.storageError,notice=self.notice,btc=o['value'] if fresh else None,source=('Polymarket '+str(lag)+'s') if fresh else 'Sin datos oficiales',btcLag=lag,target=f['target'] if f['start']==int(now_ts)//300*300 else None,quotes=copy.deepcopy(self.quotes),positionFresh=bool(p and self.market and p['slug']==self.market['slug'] and time.time()-self.polyAt<5))
+                btc_val=float(o['value'])
+                fresh=bool(-2<=lag<12 and o['timestamp']/1000>=int(now_ts)//300*300)
+            # Siempre mostrar último precio oficial + antigüedad real; no ocultar si está atrasado
+            if btc_val is not None:
+                source=('Polymarket '+str(lag)+'s') if fresh else ('Polymarket '+str(lag)+'s · sin compras')
+            else:
+                source='Sin datos oficiales'
+            return dict(bootToken=self.bootToken,pressureUp=self.pressure_up(),ack=self.ack,state=copy.deepcopy(self.state),signal=self.signal,entryStatus=(self.error if not self.polyAt else self.entryStatus),error=self.error,storageError=self.storageError,notice=self.notice,btc=btc_val,btcFresh=fresh,source=source,btcLag=lag,target=f['target'] if f['start']==int(now_ts)//300*300 else None,quotes=copy.deepcopy(self.quotes),positionFresh=bool(p and self.market and p['slug']==self.market['slug'] and time.time()-self.polyAt<5))
 
 @st.cache_resource
 def get_engine():return PaperEngine(get_feed())
