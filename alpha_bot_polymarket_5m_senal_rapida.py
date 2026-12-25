@@ -1096,16 +1096,29 @@ class OfficialFeed:
                 if self.start != start:
                     self.start, self.target = start, None
                     self.target_error = 'Buscando apertura oficial'
-                needed = self.target is None
+                needed = self.target is None and time.time() >= start + 3
             if needed:
                 try:
                     iso = lambda t: datetime.datetime.fromtimestamp(t, datetime.timezone.utc).isoformat(timespec='milliseconds').replace('+00:00','Z')
                     r = session.get('https://polymarket.com/api/crypto/crypto-price', params={'symbol':'BTC','eventStartTime':iso(start),'variant':'fiveminute','endDate':iso(start+300)}, headers={'Accept':'application/json','User-Agent':'Mozilla/5.0'}, timeout=8)
                     r.raise_for_status()
                     payload = r.json()
+                    if payload.get('completed') is True or payload.get('closePrice') is not None:
+                        raise ValueError('respuesta de ronda cerrada')
                     value = float(payload['openPrice'])
+                    # No aceptar una apertura contradictoria con el cierre oficial anterior.
+                    previous = session.get('https://polymarket.com/api/crypto/crypto-price', params={'symbol':'BTC','eventStartTime':iso(start-300),'variant':'fiveminute','endDate':iso(start)}, headers={'Accept':'application/json','User-Agent':'Mozilla/5.0'}, timeout=8)
+                    previous.raise_for_status()
+                    prior = previous.json().get('closePrice')
+                    if prior is not None and abs(float(prior)-value)>0.01: raise ValueError('Target no coincide con cierre anterior')
                     if payload.get('eventStartTime') and datetime.datetime.fromisoformat(payload['eventStartTime'].replace('Z','+00:00')).timestamp()!=start: raise ValueError('apertura de otra ronda')
                     if not 0 < value < 10000000: raise ValueError('apertura inválida')
+                    time.sleep(0.5)
+                    check = session.get(r.url, headers={'Accept':'application/json','User-Agent':'Mozilla/5.0','Cache-Control':'no-cache'}, timeout=8)
+                    check.raise_for_status()
+                    verified = check.json()
+                    if verified.get('completed') is True or verified.get('closePrice') is not None or abs(float(verified['openPrice'])-value)>0.005:
+                        raise ValueError('Apertura todavía no confirmada')
                     with self.lock:
                         if self.start == start and int(time.time())//300*300 == start:
                             self.target, self.target_error = value, ''
@@ -1140,26 +1153,28 @@ class OfficialFeed:
             ws = None
             try:
                 import websocket
-                ws = websocket.create_connection('wss://ws-live-data.polymarket.com', timeout=5)
-                ws.send(json.dumps({'action':'subscribe','subscriptions':[{'topic':'crypto_prices_chainlink','type':'*','filters':json.dumps({'symbol':'btc/usd'})}]}))
+                ws = websocket.create_connection('wss://ws-live-data.polymarket.com', timeout=2, origin='https://polymarket.com')
+                ws.send(json.dumps({'action':'subscribe','subscriptions':[{'topic':'crypto_prices_chainlink','type':'*','filters':''}]}))
                 last_ping = time.monotonic()
                 connected_at = time.monotonic()
                 while True:
                     with self.lock:
                         recent = self.oracle is not None and time.time()*1000-self.oracle['timestamp']<15000
                     if not recent and time.monotonic()-connected_at>25: raise ConnectionError('sin ticks BTC recientes')
-                    if time.monotonic() - last_ping >= 5:
+                    if time.monotonic() - last_ping >= 4:
                         ws.send('PING')
                         last_ping = time.monotonic()
                     try:
                         msg = ws.recv()
                     except websocket.WebSocketTimeoutException:
                         continue
-                    if not msg: raise ConnectionError('socket cerrado')
+                    if not msg: continue
                     try: data = json.loads(msg)
                     except (ValueError, TypeError): continue
-                    if isinstance(data, dict) and data.get('topic') == 'crypto_prices_chainlink':
-                        self.ingest(data.get('payload'))
+                    for frame in data if isinstance(data,list) else [data]:
+                        if not isinstance(frame,dict): continue
+                        if frame.get('topic') == 'crypto_prices_chainlink':
+                            self.ingest(frame.get('payload'))
             except Exception as exc:
                 with self.lock: self.ws_error = 'Chainlink: '+str(exc)[:100]
             finally:
