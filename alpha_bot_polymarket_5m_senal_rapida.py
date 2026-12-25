@@ -1045,7 +1045,7 @@ HTML_APP = r"""<!DOCTYPE html>
     // =========================================================
     function tickClocks() {
       const now = new Date();
-      document.getElementById('nyClock').textContent = now.toLocaleTimeString('es-US', { timeZone: 'America/New_York', hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' });
+      document.getElementById('nyClock').textContent = now.toLocaleTimeString('en-US', { timeZone: 'America/New_York', hour12: true, hour: 'numeric', minute: '2-digit', second: '2-digit' });
       document.getElementById('headerSessionClock').textContent = `MIAMI · ${now.toLocaleTimeString('es-US', { timeZone: 'America/New_York', hour12: true, hour: 'numeric', minute: '2-digit', second: '2-digit' })}`;
 
       roundSecondsLeft=Math.max(0,300-Math.floor(Date.now()/1000)%300);
@@ -1102,14 +1102,19 @@ class OfficialFeed:
                     iso = lambda t: datetime.datetime.fromtimestamp(t, datetime.timezone.utc).isoformat(timespec='milliseconds').replace('+00:00','Z')
                     r = session.get('https://polymarket.com/api/crypto/crypto-price', params={'symbol':'BTC','eventStartTime':iso(start),'variant':'fiveminute','endDate':iso(start+300)}, headers={'Accept':'application/json','User-Agent':'Mozilla/5.0'}, timeout=8)
                     r.raise_for_status()
-                    value = float(r.json()['openPrice'])
+                    payload = r.json()
+                    value = float(payload['openPrice'])
+                    if payload.get('eventStartTime') and datetime.datetime.fromisoformat(payload['eventStartTime'].replace('Z','+00:00')).timestamp()!=start: raise ValueError('apertura de otra ronda')
                     if not 0 < value < 10000000: raise ValueError('apertura inválida')
                     with self.lock:
                         if self.start == start and int(time.time())//300*300 == start:
                             self.target, self.target_error = value, ''
                 except Exception as exc:
-                    with self.lock: self.target_error = 'Apertura: '+str(exc)[:110]
-            time.sleep(3)
+                    with self.lock:
+                        if self.start == start and int(time.time())//300*300 == start and self.target is None:
+                            self.target_error = 'Apertura: '+str(exc)[:110]
+            # Reintentar solo mientras falta la apertura; vigilar el cambio de ronda.
+            time.sleep(min(3 if needed else 0.25, max(0.01, start+300-time.time())))
 
     def ingest(self, p, symbol=None):
         if isinstance(p,list):
@@ -1123,7 +1128,7 @@ class OfficialFeed:
         try:
             t=float(p['timestamp']); v=float(p['value'])
             if t<1e12: t*=1000
-            if not 0<v<10000000: return
+            if not 0<v<10000000 or t>time.time()*1000+2000: return
             with self.lock:
                 if self.oracle is None or t>=self.oracle['timestamp']:
                     self.oracle={'symbol':'btc/usd','timestamp':t,'value':v}
@@ -1188,7 +1193,7 @@ class PaperEngine:
         self.feed=feed; self.lock=threading.RLock(); self.trades=deque(); self.samples=deque(); self.bids={}; self.asks={}; self.candle={}; self.bookAt=self.tradeAt=self.polyAt=0; self.btc=0; self.quotes={}; self.market=None; self.signal=None; self.entryStatus='Conectando'; self.error='Conectando'; self.notice=''; self.storageError=''; self.seen=deque(maxlen=1000); self.obi_filtered=None; self.obi_at=0; self.ack=None
         self.state=dict(history=[],accountCash=200.,assignedCapital=200.,metaBalance=300.,stakePct=5,maxEntriesPerRound=1,maxEntryPriceCents=55,takeProfitCents=80,stopLossPct=25,activePos=None,roundNumber=0,botRunning=False,entriesThisRound=0,locked=None,pendingPositions=[])
         path=pathlib.Path(os.getenv('JC_DATA_DIR','data')) ; path.mkdir(parents=True,exist_ok=True)
-        self.db=sqlite3.connect(path/'jc_edge_54.sqlite3',check_same_thread=False); self.db.execute('CREATE TABLE IF NOT EXISTS state (id INTEGER PRIMARY KEY, payload TEXT NOT NULL)'); row=self.db.execute('SELECT payload FROM state WHERE id=1').fetchone()
+        self.db=sqlite3.connect(path/'jc_edge_56_verified.sqlite3',check_same_thread=False); self.db.execute('CREATE TABLE IF NOT EXISTS state (id INTEGER PRIMARY KEY, payload TEXT NOT NULL)'); row=self.db.execute('SELECT payload FROM state WHERE id=1').fetchone()
         if row:self.state.update(json.loads(row[0]))
         self.bootToken=secrets.token_hex(16)
         self.state["botRunning"]=False
@@ -1257,7 +1262,7 @@ class PaperEngine:
                     with self.lock:self.market=dict(slug=slug,ids=ids);self.polyAt=0
                 quotes={}
                 for d,token in self.market['ids'].items():
-                    b=self.get('https://clob.polymarket.com/book',token_id=token);quotes[d]=dict(ask=min([float(x['price'])*100 for x in b['asks']] or [100]),bid=max([float(x['price'])*100 for x in b['bids']] or [-1]))
+                    b=self.get('https://clob.polymarket.com/book',token_id=token);quotes[d]=dict(ask=min([float(x['price'])*100 for x in b['asks']] or [100]),bid=max([float(x['price'])*100 for x in b['bids']] or [-1]),asks=b['asks'],bids=b['bids'])
                 with self.lock:
                     if int(time.time())//300*300!=start:continue
                     self.quotes=quotes;self.polyAt=time.time();self.cycle(start)
@@ -1318,18 +1323,22 @@ class PaperEngine:
             cur=self.quotes[pos['direction']]['bid']
             if cur>=0:
                 pos['currentCents']=cur
-                if cur>=pos['targetCents']:self.close(cur,'TP')
-                elif pos['stopPct']>0 and cur<=pos['stopCents']:self.close(cur,'SL')
-        if not (now-self.bookAt<5 and now-self.tradeAt<5 and f['start']==start and f['target'] and len(self.samples)>1 and self.samples[0][0]<now-10 and len(self.candle)>=9):self.error='Esperando datos del cerebro';self.try_entry(start,now);return
+                if cur>=pos['targetCents'] and self.depth_at(self.quotes[pos['direction']]['bids'],cur)>=pos['contracts']:self.close(cur,'TP')
+                elif pos['stopPct']>0 and cur<=pos['stopCents'] and self.depth_at(self.quotes[pos['direction']]['bids'],cur)>=pos['contracts']:self.close(cur,'SL')
+        o=f['oracle'];fresh=bool(o and -2<=now-o['timestamp']/1000<5 and o['timestamp']/1000>=start)
+        if not (fresh and now-self.bookAt<5 and now-self.tradeAt<5 and f['start']==start and f['target'] and len(self.samples)>1 and self.samples[0][0]<now-10 and len(self.candle)>=9):self.error=f['error'] or 'Esperando datos oficiales vigentes';self.entryStatus=self.error;return
         clamp=lambda x:max(-1,min(1,x));buy=sum(p*self.bids[p] for p in sorted(self.bids,reverse=True)[:10]);sell=sum(p*self.asks[p] for p in sorted(self.asks)[:10]);obi_raw=(buy-sell)/max(1,buy+sell);alpha=1-math.exp(-max(0,now-self.obi_at)/3);self.obi_filtered=obi_raw if self.obi_filtered is None or now-self.obi_at>10 else self.obi_filtered+alpha*(obi_raw-self.obi_filtered);self.obi_at=now;obi=self.obi_filtered;cvd=sum(v for t,v in self.trades if t>now-30);flow=cvd/max(1,sum(abs(v) for t,v in self.trades if t>now-30));past=next((p for t,p in self.samples if t>=now-15),self.samples[0][1]);mom=self.btc-past
         def ema(n):
             vals=[v for k,v in sorted(self.candle.items())];v=vals[0]
             for x in vals:v+=(x-v)*2/(n+1)
             return v
-        trend=ema(5)-ema(9);o=f['oracle'];fresh=o and now-o['timestamp']/1000<5;dist=(o['value'] if fresh else self.btc)-f['target'];remaining=max(1,start+300-now);directional=.05*clamp(obi*2)+.30*flow+.25*clamp(mom/20)+.05*clamp(trend/30)+.35*clamp(dist/(10+math.sqrt(remaining)*2));direction='UP' if directional>=0 else 'DOWN';confidence=math.floor(50+50*abs(directional)+.5)
+        trend=ema(5)-ema(9);o=f['oracle'];fresh=o and now-o['timestamp']/1000<5;dist=o['value']-f['target'];remaining=max(1,start+300-now);directional=.05*clamp(obi*2)+.30*flow+.25*clamp(mom/20)+.05*clamp(trend/30)+.35*clamp(dist/(10+math.sqrt(remaining)*2));direction='UP' if directional>=0 else 'DOWN';confidence=math.floor(50+50*abs(directional)+.5)
         if not s['locked']:s['locked']=direction;self.save()
         d=s['locked'];score=confidence if d==direction else 100-confidence;price=self.quotes[d]['ask'];self.signal=dict(direction=d,score=score,label=f'{d} · SCORE {score}% · ACTUAL {direction} {confidence}% · ASK {price:.1f}¢',ind=[['Obi',f'{50+50*obi:.1f}% BIDS',obi],['Cvd',f'${cvd:.0f}',flow],['Mom',f'{mom:.2f}$ / 15s',clamp(mom/20)],['Ema','ALCISTA' if trend>=0 else 'BAJISTA',clamp(trend/30)],['Lag',f'{dist:.2f}$'+('' if fresh else ' aprox. Coinbase'),clamp(dist/(10+math.sqrt(remaining)*2))]])
         self.try_entry(start, now)
+    @staticmethod
+    def depth_at(levels,price):
+        return sum(float(x['size']) for x in levels if abs(float(x['price'])*100-price)<1e-6)
     def try_entry(self,start,now):
         s=self.state; d=s['locked']; remaining=start+300-now
         price=self.quotes.get(d,{}).get('ask',100)
@@ -1340,12 +1349,13 @@ class PaperEngine:
         elif not s['botRunning']: status='Bot pausado · pulsa INICIAR'
         elif s['entriesThisRound']>=s['maxEntriesPerRound']: status='Máximo de entradas de esta ronda alcanzado'
         elif s['accountCash']>=s['metaBalance']: status='Meta de saldo alcanzada'
-        elif d not in ('UP','DOWN'): status='Esperando señal del cerebro'
+        elif self.signal is None or d not in ('UP','DOWN'): status='Esperando señal del cerebro'
         elif not self.market or self.market['slug']!='btc-updown-5m-'+str(start) or now-self.polyAt>=5: status='Esperando cotización vigente'
         elif remaining<=2: status='Ronda por finalizar'
         elif not 0<price<100: status='Sin oferta de compra disponible'
         elif price>s['maxEntryPriceCents']: status='Esperando precio de entrada'
         elif price>=s['takeProfitCents']: status='Precio igual o superior al Take Profit'
+        elif self.depth_at(self.quotes[d]['asks'],price)<stake/(price/100): status='Liquidez insuficiente al precio de entrada'
         elif not 0<stake<=available: status='Saldo insuficiente para la apuesta'
         else:
             s['activePos']=dict(direction=d,slug=self.market['slug'],round=start,stopPct=s['stopLossPct'],entryCents=price,stopCents=price*(1-s['stopLossPct']/100) if s['stopLossPct'] else 0,targetCents=s['takeProfitCents'],stakeUsd=stake,contracts=stake/(price/100),currentCents=price,openTime=self.clock('%H:%M'));s['entriesThisRound']+=1;self.save()
@@ -1365,7 +1375,7 @@ class PaperEngine:
             if a in ('start','pause'):s['botRunning']=a=='start';self.save();self.notice=self.storageError or ('Bot iniciado' if a=='start' else 'Bot pausado')
             elif a=='close':
                 p=s['activePos'];s['botRunning']=False
-                if p and self.market and p['slug']==self.market['slug'] and time.time()-self.polyAt<5 and self.quotes[p['direction']]['bid']>=0:self.close(self.quotes[p['direction']]['bid'],'MANUAL')
+                if p and self.market and p['slug']==self.market['slug'] and time.time()-self.polyAt<5 and self.quotes[p['direction']]['bid']>=0 and self.depth_at(self.quotes[p['direction']]['bids'],self.quotes[p['direction']]['bid'])>=p['contracts']:self.close(self.quotes[p['direction']]['bid'],'MANUAL')
                 else:self.save();self.notice='Bot pausado; sin cierre ejecutado'
             elif a=='config' and not s['activePos'] and not s['botRunning']:
                 v=c.get('config',{});bounds=dict(assignedCapital=(1,1e9),metaBalance=(1,1e9),stakePct=(.01,100),maxEntriesPerRound=(1,100),maxEntryPriceCents=(1,99),takeProfitCents=(1,100),stopLossPct=(0,100))
@@ -1383,7 +1393,7 @@ class PaperEngine:
         return round(100*buy/(buy+sell)) if buy+sell>0 else None
     def snapshot(self):
         with self.lock:
-            f=self.feed.snapshot();o=f['oracle'];fresh=o and time.time()-o['timestamp']/1000<5;p=self.state['activePos'];return dict(bootToken=self.bootToken,pressureUp=self.pressure_up(),ack=self.ack,state=copy.deepcopy(self.state),signal=self.signal,entryStatus=(self.error if not self.polyAt else self.entryStatus),error=self.error,storageError=self.storageError,notice=self.notice,btc=o['value'] if fresh else self.btc,source='Chainlink' if fresh else 'Coinbase',target=f['target'],quotes=copy.deepcopy(self.quotes),positionFresh=bool(p and self.market and p['slug']==self.market['slug'] and time.time()-self.polyAt<5))
+            f=self.feed.snapshot();o=f['oracle'];fresh=o and -2<=time.time()-o['timestamp']/1000<5 and o['timestamp']/1000>=int(time.time())//300*300;p=self.state['activePos'];return dict(bootToken=self.bootToken,pressureUp=self.pressure_up(),ack=self.ack,state=copy.deepcopy(self.state),signal=self.signal,entryStatus=(self.error if not self.polyAt else self.entryStatus),error=self.error,storageError=self.storageError,notice=self.notice,btc=o['value'] if fresh else None,source='Chainlink' if fresh else 'Sin datos oficiales',target=f['target'] if f['start']==int(time.time())//300*300 else None,quotes=copy.deepcopy(self.quotes),positionFresh=bool(p and self.market and p['slug']==self.market['slug'] and time.time()-self.polyAt<5))
 
 @st.cache_resource
 def get_engine():return PaperEngine(get_feed())
