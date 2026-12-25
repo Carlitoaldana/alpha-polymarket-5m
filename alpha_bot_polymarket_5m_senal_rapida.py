@@ -1185,6 +1185,8 @@ class OfficialFeed:
         if not isinstance(data, list) or not data:
             raise ValueError(f'Gamma vacío para {slug}')
         ev = data[0]
+        if ev.get('slug') != slug:
+            raise ValueError('Gamma devolvió otra ronda')
         meta = ev.get('eventMetadata') or {}
         ptb = meta.get('priceToBeat')
         if ptb is None:
@@ -1247,16 +1249,6 @@ class OfficialFeed:
             try:
                 # 1) Fuente canónica de liquidación: Gamma priceToBeat (igual que web)
                 value, slug, mid = self._fetch_gamma_target(session, start)
-                # 2) Cross-check opcional con crypto-price (misma ronda)
-                try:
-                    open_px = self._fetch_crypto_price_open(session, start)
-                    if abs(open_px - value) > 1.0:
-                        self._log(
-                            f'AVISO: Gamma priceToBeat={value} vs crypto-price open={open_px} '
-                            f'(diff={open_px-value:.2f}); se usa Gamma'
-                        )
-                except Exception as cross_exc:
-                    self._log(f'cross-check crypto-price: {cross_exc}')
                 with self.lock:
                     if self.start == start and self._round_start() == start:
                         self.target = value
@@ -1278,7 +1270,7 @@ class OfficialFeed:
                     msg = f'Apertura: {exc} | fallback: {exc2}'
                     with self.lock:
                         if self.start == start and self.target is None:
-                            self.target_error = msg[:160]
+                            self.target_error = 'Esperando apertura oficial'
                     if time.time() - self._last_log > 10:
                         self._log(msg)
                         self._last_log = time.time()
@@ -1300,7 +1292,6 @@ class OfficialFeed:
                     'twapEnabled': 'true',
                     'historySeed': 'true',
                     'twapLookbackSeconds': '60',
-                    '_': int(now * 1000),
                 }
                 r = session.get(
                     'https://polymarket.com/api/crypto/price-history',
@@ -1321,16 +1312,18 @@ class OfficialFeed:
                     series_ts *= 1000.0
                 if not (1000.0 < value < 10_000_000.0):
                     raise ValueError(f'value fuera de rango: {value}')
-                if series_ts < (start - 5) * 1000:
+                if not start * 1000 <= series_ts < (start + 300) * 1000:
                     raise ValueError(f'timestamp de otra ronda: {series_ts}')
                 recv_ms = time.time() * 1000.0
                 lag_s = (recv_ms - series_ts) / 1000.0
+                if lag_s < -2 or self._round_start(recv_ms / 1000) != start:
+                    continue
                 with self.lock:
                     prev = self.oracle
                     # Conservar siempre el último punto oficial; actualizar si hay tick nuevo
                     if (
                         prev is None
-                        or series_ts >= prev.get('timestamp', 0)
+                        or series_ts > prev.get('timestamp', 0)
                     ):
                         self.oracle = {
                             'symbol': 'btc/usd',
@@ -1356,13 +1349,18 @@ class OfficialFeed:
 
     def snapshot(self):
         with self.lock:
+            current = self._round_start()
+            same_round = self.start == current
+            tick = self.oracle
+            if tick and self._round_start(tick['timestamp'] / 1000) != current:
+                tick = None
             return {
-                'start': self.start,
-                'target': self.target,
-                'oracle': self.oracle,
-                'error': self.target_error or self.ws_error,
-                'slug': self.slug,
-                'market_id': self.market_id,
+                'start': current,
+                'target': self.target if same_round else None,
+                'oracle': tick,
+                'error': (self.target_error or self.ws_error) if same_round else 'Esperando apertura oficial',
+                'slug': self.slug if same_round else None,
+                'market_id': self.market_id if same_round else None,
             }
 
 @st.cache_resource
