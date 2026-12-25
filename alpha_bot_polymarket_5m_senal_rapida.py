@@ -865,14 +865,22 @@ HTML_APP = r"""<!DOCTYPE html>
       if(t>=oracleAt){oracleAt=t;oraclePrice=v;}
       oracleSamples.set(t,v);
       const start=Math.floor(t/300000)*300000;
-      if(t===start)target={start,p:v};
+      // Target oficial recibido del servidor; no inferir de ticks.
       for(const k of oracleSamples.keys())if(k<Date.now()-900000)oracleSamples.delete(k);
     }
-    socket('wss://ws-live-data.polymarket.com',ws=>ws.send(JSON.stringify({action:'subscribe',subscriptions:[{topic:'crypto_prices_chainlink',type:'*',filters:''}]})),m=>{
-      if(m.topic!=='crypto_prices_chainlink')return;
-      const p=m.payload;if(!p)return;
-      if(Array.isArray(p))p.forEach(ingestOracle);else ingestOracle(p);
+    let serverFeedError='Conectando servidor';
+    window.addEventListener('message', e=>{
+      if(e.source!==window.parent || e.data?.type!=='streamlit:render')return;
+      const f=e.data.args?.feed;if(!f)return;
+      serverFeedError=f.error||'';
+      if(f.oracle)ingestOracle(f.oracle);
+      if(f.target && f.start===Math.floor(Date.now()/300000)*300)target={start:f.start*1000,p:f.target};
     });
+    function componentMessage(type,extra={}){window.parent.postMessage({isStreamlitMessage:true,type,...extra},'*')}
+    componentMessage('streamlit:componentReady',{apiVersion:1});
+    componentMessage('streamlit:setFrameHeight',{height:1380});
+    let requestSequence=0;
+    setInterval(()=>componentMessage('streamlit:setComponentValue',{value:++requestSequence,dataType:'json'}),1500);
     let seedBusy=false, lastSeed=0, lastTargetRequest=0;
     async function seedCandles(){
       if(seedBusy||Date.now()-lastSeed<30000||candle.length>=9)return;
@@ -882,25 +890,17 @@ HTML_APP = r"""<!DOCTYPE html>
       for(const c of candle)merged.set(c.minute,c);candle=[...merged.values()].sort((a,b)=>a.minute-b.minute).slice(-40);
       }catch(e){}finally{seedBusy=false;}
     }
-    async function recoverTarget(start){
-      if(target?.start===start*1000||Date.now()-lastTargetRequest<10000)return;
-      lastTargetRequest=Date.now();
-      try{const q=new URLSearchParams({symbol:'BTC',eventStartTime:new Date(start*1000).toISOString(),variant:'fiveminute',endDate:new Date((start+300)*1000).toISOString()});
-      const data=await get('https://polymarket.com/api/crypto/crypto-price?'+q);
-      if(data.openPrice!=null&&Number.isFinite(Number(data.openPrice))&&Number(data.openPrice)>0&&market?.start===start)target={start:start*1000,p:Number(data.openPrice)};
-      }catch(e){}
-    }
     async function get(url){const r=await fetch(url,{cache:'no-store',signal:AbortSignal.timeout(5000)});if(!r.ok)throw Error('HTTP '+r.status);return r.json()}
     async function pollLiveBtcPrice(){if(busy)return;busy=true;try{
       const start=Math.floor(Date.now()/300000)*300;const slug='btc-updown-5m-'+start;
       if(!market||market.slug!==slug){const rows=await get('https://gamma-api.polymarket.com/markets?slug='+slug);const m=rows[0];if(!m||!m.acceptingOrders)throw Error('Mercado no disponible');const names=parse(m.outcomes),ids=parse(m.clobTokenIds);market={slug,start,ids:{UP:ids[names.findIndex(x=>x.toLowerCase()==='up')],DOWN:ids[names.findIndex(x=>x.toLowerCase()==='down')]}};quotes={};polyAt=0;entriesThisRound=0;locked=null;roundNumber=start; $('roundIdBadge').textContent='BTC-5M '+new Date(start*1000).toLocaleTimeString();}
-      seedCandles(); recoverTarget(start); const t0=performance.now();const result=await Promise.all(['UP','DOWN'].map(async d=>{const b=await get('https://clob.polymarket.com/book?token_id='+encodeURIComponent(market.ids[d]));return [d,{ask:Math.min(...b.asks.map(x=>+x.price))*100,bid:Math.max(...b.bids.map(x=>+x.price))*100,asks:b.asks,bids:b.bids}]}));quotes=Object.fromEntries(result);polyAt=Date.now();$('feedLatency').textContent=Math.round(performance.now()-t0)+' ms';
+      seedCandles(); const t0=performance.now();const result=await Promise.all(['UP','DOWN'].map(async d=>{const b=await get('https://clob.polymarket.com/book?token_id='+encodeURIComponent(market.ids[d]));return [d,{ask:Math.min(...b.asks.map(x=>+x.price))*100,bid:Math.max(...b.bids.map(x=>+x.price))*100,asks:b.asks,bids:b.bids}]}));quotes=Object.fromEntries(result);polyAt=Date.now();$('feedLatency').textContent=Math.round(performance.now()-t0)+' ms';
       if(activePos&&activePos.slug!==slug){const old=(await get('https://gamma-api.polymarket.com/markets?slug='+activePos.slug))[0];if(old?.closed){const names=parse(old.outcomes),prices=parse(old.outcomePrices);const price=+prices[names.findIndex(x=>x.toUpperCase()===activePos.direction)];if(price===0||price===1)closeActivePosition(price===1?'EXPIRE_WIN':'EXPIRE_LOSS')}}
     }catch(e){polyAt=0;$('feedLatency').textContent='SIN DATOS'}finally{busy=false;runBrainCycle()}}
     function runBrainCycle(){const now=Date.now();trades=trades.filter(x=>x.t>now-30000);samples=samples.filter(x=>x.t>now-60000);
       const fresh=market&&market.start===Math.floor(now/300000)*300&&now-polyAt<5000&&now-bookAt<5000&&now-tradeAt<5000&&now-oracleAt<5000&&target?.start===market.start*1000&&samples.length>1&&samples[0].t<now-10000&&candle.length>=9;
       $('feedDot').style.background=now-polyAt<5000?'#00e5a0':'#ff4d5a';
-      $('btcLivePrice').textContent=oraclePrice===null?(btcSpot>0?'$'+btcSpot.toFixed(2)+' · Coinbase':'SIN DATOS BTC'):'$'+oraclePrice.toFixed(2);$('btcTargetSub').textContent=target?.start===market?.start*1000?'TARGET $'+target.p.toFixed(2)+' · '+(oraclePrice===null?'--':(oraclePrice-target.p).toFixed(2))+'$':'TARGET: esperando apertura Chainlink';
+      $('btcLivePrice').textContent=oraclePrice===null?(btcSpot>0?'$'+btcSpot.toFixed(2)+' · Coinbase':'SIN DATOS BTC'):'$'+oraclePrice.toFixed(2);$('btcTargetSub').textContent=target?.start===market?.start*1000?'TARGET $'+target.p.toFixed(2)+' · '+(oraclePrice===null?'--':(oraclePrice-target.p).toFixed(2))+'$':'TARGET: '+(serverFeedError||'esperando apertura oficial');
       if(quotes.UP&&quotes.DOWN){polyUpCents=quotes.UP.ask;polyDownCents=quotes.DOWN.ask;$('radarPolyPrice').textContent=`POLY ASK: UP ${polyUpCents.toFixed(1)}¢ / DN ${polyDownCents.toFixed(1)}¢`}
       if(activePos&&activePos.slug===market?.slug&&now-polyAt<5000)updateActivePosition();
       if(!fresh){$('signalDir').textContent='ESPERA';$('signalPercent').textContent='--';$('brainDecisionBadge').textContent='FALTAN: '+[now-polyAt>=5000?'POLY':null,now-bookAt>=5000?'LIBRO':null,now-tradeAt>=5000?'TRADES':null,now-oracleAt>=5000?'CHAINLINK':null,target?.start!==market?.start*1000?'TARGET':null,candle.length<9?'EMA':null,samples.length<2||samples[0]?.t>=now-10000?'MOMENTUM':null].filter(Boolean).join(' / ');return}
@@ -1198,4 +1198,97 @@ HTML_APP = r"""<!DOCTYPE html>
 </body>
 </html>"""
 
-components.html(HTML_APP, height=1380, scrolling=True)
+# El componente conserva su estado JS mientras Streamlit entrega datos del servidor.
+import asyncio, datetime, json, pathlib, tempfile, threading, time
+import requests
+from tornado.websocket import websocket_connect
+from tornado.httpclient import HTTPRequest
+
+class OfficialFeed:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.oracle = None
+        self.start = 0
+        self.target = None
+        self.target_error = 'Buscando apertura oficial'
+        self.ws_error = 'Conectando Chainlink'
+        threading.Thread(target=self.target_loop, daemon=True).start()
+        threading.Thread(target=lambda: asyncio.run(self.oracle_loop()), daemon=True).start()
+
+    def target_loop(self):
+        session = requests.Session()
+        while True:
+            start = int(time.time()) // 300 * 300
+            with self.lock:
+                if self.start != start:
+                    self.start, self.target = start, None
+                    self.target_error = 'Buscando apertura oficial'
+                needed = self.target is None
+            if needed:
+                try:
+                    iso = lambda t: datetime.datetime.fromtimestamp(t, datetime.timezone.utc).isoformat(timespec='milliseconds').replace('+00:00','Z')
+                    r = session.get('https://polymarket.com/api/crypto/crypto-price', params={'symbol':'BTC','eventStartTime':iso(start),'variant':'fiveminute','endDate':iso(start+300)}, headers={'Accept':'application/json','User-Agent':'Mozilla/5.0'}, timeout=8)
+                    r.raise_for_status()
+                    value = float(r.json()['openPrice'])
+                    if not 0 < value < 10000000: raise ValueError('apertura inválida')
+                    with self.lock:
+                        if self.start == start and int(time.time())//300*300 == start:
+                            self.target, self.target_error = value, ''
+                except Exception as exc:
+                    with self.lock: self.target_error = 'Apertura: '+str(exc)[:110]
+            time.sleep(3)
+
+    def ingest(self, p, symbol=None):
+        if isinstance(p,list):
+            for item in p: self.ingest(item,symbol)
+            return
+        if not isinstance(p,dict): return
+        symbol=p.get('symbol',symbol)
+        if isinstance(p.get('data'),list):
+            self.ingest(p['data'],symbol); return
+        if str(symbol).lower()!='btc/usd': return
+        try:
+            t=float(p['timestamp']); v=float(p['value'])
+            if t<1e12: t*=1000
+            if not 0<v<10000000: return
+            with self.lock:
+                if self.oracle is None or t>=self.oracle['timestamp']:
+                    self.oracle={'symbol':'btc/usd','timestamp':t,'value':v}
+                    self.ws_error=''
+        except (ValueError,KeyError,TypeError): return
+
+    async def oracle_loop(self):
+        while True:
+            ws=None
+            try:
+                ws=await websocket_connect(HTTPRequest('wss://ws-live-data.polymarket.com',connect_timeout=10,request_timeout=15))
+                await ws.write_message(json.dumps({'action':'subscribe','subscriptions':[{'topic':'crypto_prices_chainlink','type':'*','filters':json.dumps({'symbol':'btc/usd'})}]}))
+                while True:
+                    try: msg=await asyncio.wait_for(ws.read_message(),timeout=5)
+                    except asyncio.TimeoutError:
+                        await ws.write_message('PING'); continue
+                    if msg is None: raise ConnectionError('socket cerrado')
+                    try: data=json.loads(msg)
+                    except (ValueError,TypeError): continue
+                    if isinstance(data,dict) and data.get('topic')=='crypto_prices_chainlink': self.ingest(data.get('payload'))
+            except Exception as exc:
+                with self.lock: self.ws_error='Chainlink: '+str(exc)[:100]
+            finally:
+                if ws is not None: ws.close()
+            await asyncio.sleep(2)
+
+    def snapshot(self):
+        with self.lock:
+            return {'start':self.start,'target':self.target,'oracle':self.oracle,'error':self.target_error or self.ws_error}
+
+@st.cache_resource
+def get_feed(): return OfficialFeed()
+
+@st.cache_resource
+def get_component():
+    folder=pathlib.Path(tempfile.mkdtemp(prefix='jc_edge_'))
+    (folder/'index.html').write_text(HTML_APP,encoding='utf-8')
+    return components.declare_component('jc_edge_live',path=str(folder))
+
+get_component()(feed=get_feed().snapshot(), key='jc_edge_live_paper', default=0)
+
