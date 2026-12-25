@@ -1230,7 +1230,15 @@ class PaperEngine:
             try:
                 start=int(time.time())//300*300;slug='btc-updown-5m-'+str(start)
                 if not self.market or self.market['slug']!=slug:
-                    m=self.get('https://gamma-api.polymarket.com/markets',slug=slug)[0]
+                    markets=self.get('https://gamma-api.polymarket.com/markets',slug=slug)
+                    if not markets:
+                        with self.lock:
+                            self.error='Mercado 5m aún no disponible'
+                            self.signal=None
+                            self.polyAt=0
+                        time.sleep(2)
+                        continue
+                    m=markets[0]
                     if not m.get('acceptingOrders'):raise ValueError('Mercado cerrado')
                     ids=dict(zip([x.upper() for x in self.parse(m['outcomes'])],self.parse(m['clobTokenIds'])))
                     with self.lock:self.market=dict(slug=slug,ids=ids);self.polyAt=0
@@ -1242,11 +1250,13 @@ class PaperEngine:
                     self.quotes=quotes;self.polyAt=time.time();self.cycle(start)
                     pos=copy.deepcopy(self.state['activePos'])
                 if pos and pos['slug']!=slug:
-                    old=self.get('https://gamma-api.polymarket.com/markets',slug=pos['slug'])[0]
-                    if old.get('closed'):
-                        prices=dict(zip([x.upper() for x in self.parse(old['outcomes'])],self.parse(old['outcomePrices'])));price=float(prices[pos['direction']])
-                        with self.lock:
-                            if price in (0,1) and self.state['activePos'] and self.state['activePos']['slug']==pos['slug']:self.close(price*100,'EXPIRE_WIN' if price else 'EXPIRE_LOSS')
+                    old_list=self.get('https://gamma-api.polymarket.com/markets',slug=pos['slug'])
+                    if old_list:
+                        old=old_list[0]
+                        if old.get('closed'):
+                            prices=dict(zip([x.upper() for x in self.parse(old['outcomes'])],self.parse(old['outcomePrices'])));price=float(prices[pos['direction']])
+                            with self.lock:
+                                if price in (0,1) and self.state['activePos'] and self.state['activePos']['slug']==pos['slug']:self.close(price*100,'EXPIRE_WIN' if price else 'EXPIRE_LOSS')
             except Exception as e:
                 with self.lock:self.error=str(e)[:100];self.signal=None;self.polyAt=0
             time.sleep(.5)
