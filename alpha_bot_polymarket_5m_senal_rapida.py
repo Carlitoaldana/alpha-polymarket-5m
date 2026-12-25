@@ -360,7 +360,7 @@ HTML_APP = r"""<!DOCTYPE html>
         <div class="flex flex-wrap items-center gap-2">
           <div id="statusBadge" class="inline-flex items-center gap-2 px-3 py-1 rounded-full border border-[#00e5a0]/70 bg-[#00e5a0]/10 text-[#00e5a0] font-mono-tech text-[11px] font-bold tracking-[0.12em]">
             <span id="statusDot" class="w-2 h-2 rounded-full bg-[#00e5a0] pulse-dot"></span>
-            <span id="statusText">EN LÍNEA</span>
+            <span id="statusText">PAUSADO</span>
           </div>
           <button id="headerModePill" type="button" onclick="toggleAccountMode()" class="mode-pill" title="Alternar entre modo PAPER y REAL">
             PAPER
@@ -479,7 +479,7 @@ HTML_APP = r"""<!DOCTYPE html>
               <div id="signalPercent" class="font-mono-tech text-5xl sm:text-[3.4rem] font-extrabold leading-none tracking-tight mt-1.5" style="color:#f8fafc; text-shadow: 0 0 22px rgba(0,229,160,0.65);">--</div>
 
               <div id="radarMetaText" class="font-mono-tech text-[9px] sm:text-[10px] text-[#cbd5e1] mt-1.5 tracking-[0.06em]">
-                META $5,500
+                META $300
               </div>
               <div id="radarPolyPrice" class="font-mono-tech text-[9px] sm:text-[10px] text-[#94a3b8] tracking-[0.08em]">--</div>
 
@@ -513,7 +513,7 @@ HTML_APP = r"""<!DOCTYPE html>
           <div class="hud-panel p-4 flex flex-col justify-center">
             <div class="hud-title mb-1">EFECTIVO DE LA CUENTA</div>
             <div id="accountCashVal" class="font-mono-tech text-2xl sm:text-3xl font-extrabold glow-emerald leading-none">
-              $5,000.00
+              $200.00
             </div>
           </div>
 
@@ -680,9 +680,9 @@ HTML_APP = r"""<!DOCTYPE html>
           <div class="py-3.5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
             <div>
               <div class="text-sm font-semibold text-[#f1f5f9]">Capital asignado al bot ($)</div>
-              <div class="font-mono-tech text-xs text-[#94a3b8] mt-0.5">Disponible: <span id="cfgCashDisplay" class="text-[#00e5a0]">$5,000.00</span></div>
+              <div class="font-mono-tech text-xs text-[#94a3b8] mt-0.5">Disponible: <span id="cfgCashDisplay" class="text-[#00e5a0]">$200.00</span></div>
             </div>
-            <input id="cfgCapital" type="number" value="5000" min="10" step="10" class="hud-input w-full sm:w-44 text-right" />
+            <input id="cfgCapital" type="number" value="200" min="1" step="0.01" class="hud-input w-full sm:w-44 text-right" />
           </div>
 
           <div class="py-3.5 flex flex-col sm:flex-row sm:items-start sm:justify-between gap-3">
@@ -690,11 +690,11 @@ HTML_APP = r"""<!DOCTYPE html>
               <div class="text-sm font-semibold text-[#f1f5f9]">Meta de saldo acumulado ($)</div>
               <div class="font-mono-tech text-[11px] text-[#94a3b8] mt-1">Al alcanzarla se detienen las entradas automáticas.</div>
             </div>
-            <input id="cfgMeta" type="number" value="5500" min="10" step="10" class="hud-input w-full sm:w-44 text-right" />
+            <input id="cfgMeta" type="number" value="300" min="10" step="10" class="hud-input w-full sm:w-44 text-right" />
           </div>
 
           <div class="py-3.5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
-            <div class="text-sm font-semibold text-[#f1f5f9]">Porcentaje del saldo por apuesta (%)</div>
+            <div class="text-sm font-semibold text-[#f1f5f9]">Porcentaje del capital asignado por apuesta (%)</div>
             <select id="cfgStakePct" class="hud-select w-full sm:w-44">
               <option value="1">1%</option><option value="2">2%</option><option value="3">3%</option>
               <option value="5" selected>5%</option><option value="10">10%</option><option value="15">15%</option>
@@ -792,14 +792,14 @@ HTML_APP = r"""<!DOCTYPE html>
     // ESTADO GLOBAL DEL SIMULADOR + CEREBRO 5M
     // =========================================================
     let isRealMode = false;
-    let botRunning = true;
+    let botRunning = false;
     let roundNumber = 409;
     let roundSecondsLeft = 300;
     let entriesThisRound = 0;
 
     // Capital y configuración
-    let accountCash = 5000.00; let assignedCapital=5000;
-    let metaBalance = 5500.00;
+    let accountCash = 200.00; let assignedCapital=200;
+    let metaBalance = 300.00;
     let stakePct = 5;
     let maxEntriesPerRound = 1;
     let maxEntryPriceCents = 55;
@@ -829,7 +829,7 @@ HTML_APP = r"""<!DOCTYPE html>
     function restorePaper(){
       try {const raw=localStorage.getItem(storageKey);if(!raw)return;const v=JSON.parse(raw);
         if(!Array.isArray(v.history)||!Number.isFinite(v.accountCash))throw Error('Registro inválido');
-        roundHistoryData.push(...v.history);accountCash=v.accountCash;assignedCapital=v.assignedCapital;metaBalance=v.metaBalance;stakePct=v.stakePct;maxEntriesPerRound=v.maxEntriesPerRound;maxEntryPriceCents=v.maxEntryPriceCents;takeProfitCents=v.takeProfitCents;stopLossPct=v.stopLossPct;activePos=v.activePos||null;entriesThisRound=v.entriesThisRound||0;roundNumber=v.roundNumber;botRunning=v.botRunning!==false;
+        roundHistoryData.push(...v.history);accountCash=v.accountCash;assignedCapital=v.assignedCapital;metaBalance=v.metaBalance;stakePct=v.stakePct;maxEntriesPerRound=v.maxEntriesPerRound;maxEntryPriceCents=v.maxEntryPriceCents;takeProfitCents=v.takeProfitCents;stopLossPct=v.stopLossPct;activePos=v.activePos||null;entriesThisRound=v.entriesThisRound||0;roundNumber=v.roundNumber;botRunning=false;
       }catch(e){$('historyStorageStatus').textContent='No se pudo recuperar el historial';return false;}return true;
     }
     const cents=v=>Number(Number(v).toFixed(2))+'¢';
@@ -859,11 +859,11 @@ HTML_APP = r"""<!DOCTYPE html>
     function resizeFrame(){const content=document.querySelector('body > .max-w-6xl');const h=Math.ceil((content?content.getBoundingClientRect().bottom+window.scrollY:document.body.scrollHeight)+32);if(h!==lastFrameHeight){lastFrameHeight=h;componentMessage('streamlit:setFrameHeight',{height:h});}}
     new ResizeObserver(resizeFrame).observe(document.querySelector('body > .max-w-6xl')||document.body);
     window.addEventListener('resize',resizeFrame);setInterval(resizeFrame,1000);resizeFrame();
-    let requestSequence=0;
+    let requestSequence=0; let bootToken=null;
     const commandQueue=[]; let lastSend=0;
     function transmit(value){lastSend=Date.now();componentMessage('streamlit:setComponentValue',{value,dataType:'json'});}
     function sendCommand(action,config={}){
-      if(action!=='poll'){commandQueue.push({id:Date.now()+'-'+Math.random(),action,config});showToast('Enviando '+action+'…');}
+      if(action!=='poll'){if(!bootToken){showToast('Esperando conexión al servidor');return;}commandQueue.push({id:Date.now()+'-'+Math.random(),action,config,bootToken});showToast('Enviando '+action+'…');}
       if(!pendingCommand && commandQueue.length){pendingCommand=commandQueue.shift();transmit(pendingCommand);}
       else if(pendingCommand){if(Date.now()-lastSend>=1500)transmit(pendingCommand);}
       else transmit({id:Date.now()+'-'+Math.random(),action:'poll'});
@@ -871,6 +871,7 @@ HTML_APP = r"""<!DOCTYPE html>
     setInterval(()=>sendCommand('poll'),1000);
     function pollLiveBtcPrice(){sendCommand('poll')}
     function renderServer(f){
+      if(bootToken!==f.bootToken){bootToken=f.bootToken;pendingCommand=null;commandQueue.length=0;initialized=false;}
       if(pendingCommand && f.ack===pendingCommand.id){pendingCommand=null;showToast(f.notice||'Orden recibida');if(commandQueue.length)sendCommand('poll');}
       const v=f.state; const old=JSON.stringify(roundHistoryData);roundHistoryData.splice(0,roundHistoryData.length,...v.history);if(old!==JSON.stringify(v.history))renderRoundHistory();
       ({accountCash,assignedCapital,metaBalance,stakePct,maxEntriesPerRound,maxEntryPriceCents,takeProfitCents,stopLossPct,activePos,roundNumber,botRunning}=v);
@@ -1177,17 +1178,20 @@ def get_component():
 
 
 
-import os, copy, math, sqlite3
+import os, copy, math, sqlite3, secrets
 from zoneinfo import ZoneInfo
 from collections import deque
 
 class PaperEngine:
     def __init__(self, feed):
         self.feed=feed; self.lock=threading.RLock(); self.trades=deque(); self.samples=deque(); self.bids={}; self.asks={}; self.candle={}; self.bookAt=self.tradeAt=self.polyAt=0; self.btc=0; self.quotes={}; self.market=None; self.signal=None; self.entryStatus='Conectando'; self.error='Conectando'; self.notice=''; self.storageError=''; self.seen=deque(maxlen=1000); self.obi_filtered=None; self.obi_at=0; self.ack=None
-        self.state=dict(history=[],accountCash=5000.,assignedCapital=5000.,metaBalance=5500.,stakePct=5,maxEntriesPerRound=1,maxEntryPriceCents=55,takeProfitCents=80,stopLossPct=25,activePos=None,roundNumber=0,botRunning=True,entriesThisRound=0,locked=None,pendingPositions=[])
+        self.state=dict(history=[],accountCash=200.,assignedCapital=200.,metaBalance=300.,stakePct=5,maxEntriesPerRound=1,maxEntryPriceCents=55,takeProfitCents=80,stopLossPct=25,activePos=None,roundNumber=0,botRunning=False,entriesThisRound=0,locked=None,pendingPositions=[])
         path=pathlib.Path(os.getenv('JC_DATA_DIR','data')) ; path.mkdir(parents=True,exist_ok=True)
         self.db=sqlite3.connect(path/'jc_edge_54.sqlite3',check_same_thread=False); self.db.execute('CREATE TABLE IF NOT EXISTS state (id INTEGER PRIMARY KEY, payload TEXT NOT NULL)'); row=self.db.execute('SELECT payload FROM state WHERE id=1').fetchone()
         if row:self.state.update(json.loads(row[0]))
+        self.bootToken=secrets.token_hex(16)
+        self.state["botRunning"]=False
+        self.save()
         threading.Thread(target=self.coinbase,daemon=True).start();threading.Thread(target=self.loop,daemon=True).start();threading.Thread(target=self.settlement_loop,daemon=True).start()
     def save(self):
         try:
@@ -1306,7 +1310,7 @@ class PaperEngine:
         s=self.state; d=s['locked']; remaining=start+300-now
         price=self.quotes.get(d,{}).get('ask',100)
         available=max(0,s['accountCash']-sum(p['stakeUsd'] for p in s['pendingPositions']))
-        stake=round(available*s['stakePct']/100,2)
+        stake=round(s['assignedCapital']*s['stakePct']/100,2)
         if s['activePos']: status='Posición abierta · esperando cierre'
         elif self.storageError: status=self.storageError
         elif not s['botRunning']: status='Bot pausado · pulsa INICIAR'
@@ -1330,7 +1334,7 @@ class PaperEngine:
     def record_close(self,p,price,reason):
         s=self.state;net=round(p['contracts']*price/100-p['stakeUsd'],2);s['accountCash']=round(s['accountCash']+net,2);s['history'].insert(0,dict(hora=p['openTime'],fecha=self.clock('%Y-%m-%d'),cierre=self.clock('%H:%M:%S'),ronda=f"BTC-5M #{p['round']}",motivo=reason,stop=round(p['stopCents'],2) if p['stopPct'] else 'OFF',objetivo=p['targetCents'],senal=p['direction'],entry=p['entryCents'],exit=price,net=net,resultado='GANADA' if net>=0 else 'PERDIDA',inversion=f"${p['stakeUsd']:.2f}",pnl=f"{'+' if net>=0 else '-'}${abs(net):.2f}"))
     def command(self,c):
-        if not isinstance(c,dict) or c.get('action')=='poll':return
+        if not isinstance(c,dict) or c.get('action')=='poll' or c.get('bootToken')!=self.bootToken:return
         with self.lock:
             if c.get('id') in self.seen:self.ack=c.get('id');return
             self.seen.append(c.get('id'));a=c.get('action');s=self.state
@@ -1339,14 +1343,14 @@ class PaperEngine:
                 p=s['activePos'];s['botRunning']=False
                 if p and self.market and p['slug']==self.market['slug'] and time.time()-self.polyAt<5 and self.quotes[p['direction']]['bid']>=0:self.close(self.quotes[p['direction']]['bid'],'MANUAL')
                 else:self.save();self.notice='Bot pausado; sin cierre ejecutado'
-            elif a=='config' and not s['activePos']:
+            elif a=='config' and not s['activePos'] and not s['botRunning']:
                 v=c.get('config',{});bounds=dict(assignedCapital=(1,1e9),metaBalance=(1,1e9),stakePct=(.01,100),maxEntriesPerRound=(1,100),maxEntryPriceCents=(1,99),takeProfitCents=(1,100),stopLossPct=(0,100))
                 if all(isinstance(v.get(k),(int,float)) and lo<=v[k]<=hi for k,(lo,hi) in bounds.items()):
                     if v['assignedCapital']!=s['assignedCapital'] and s['pendingPositions']:
                         self.notice='Capital no modificable mientras haya liquidaciones pendientes';self.ack=c.get('id');return
                     if v['assignedCapital']!=s['assignedCapital']:s['accountCash']=v['assignedCapital']
                     s.update({k:v[k] for k in bounds});self.save();self.notice='Ajustes guardados '+self.clock('%H:%M:%S')
-            else:self.notice='Orden no disponible'
+            else:self.notice='Pausa el bot y cierra la posición antes de cambiar ajustes' if a=='config' else 'Orden no disponible'
             self.ack=c.get('id')
     def pressure_up(self):
         if time.time()-self.bookAt>=5 or not self.bids or not self.asks: return None
@@ -1355,7 +1359,7 @@ class PaperEngine:
         return round(100*buy/(buy+sell)) if buy+sell>0 else None
     def snapshot(self):
         with self.lock:
-            f=self.feed.snapshot();o=f['oracle'];fresh=o and time.time()-o['timestamp']/1000<5;p=self.state['activePos'];return dict(pressureUp=self.pressure_up(),ack=self.ack,state=copy.deepcopy(self.state),signal=self.signal,entryStatus=(self.error if not self.polyAt else self.entryStatus),error=self.error,storageError=self.storageError,notice=self.notice,btc=o['value'] if fresh else self.btc,source='Chainlink' if fresh else 'Coinbase',target=f['target'],quotes=copy.deepcopy(self.quotes),positionFresh=bool(p and self.market and p['slug']==self.market['slug'] and time.time()-self.polyAt<5))
+            f=self.feed.snapshot();o=f['oracle'];fresh=o and time.time()-o['timestamp']/1000<5;p=self.state['activePos'];return dict(bootToken=self.bootToken,pressureUp=self.pressure_up(),ack=self.ack,state=copy.deepcopy(self.state),signal=self.signal,entryStatus=(self.error if not self.polyAt else self.entryStatus),error=self.error,storageError=self.storageError,notice=self.notice,btc=o['value'] if fresh else self.btc,source='Chainlink' if fresh else 'Coinbase',target=f['target'],quotes=copy.deepcopy(self.quotes),positionFresh=bool(p and self.market and p['slug']==self.market['slug'] and time.time()-self.polyAt<5))
 
 @st.cache_resource
 def get_engine():return PaperEngine(get_feed())
