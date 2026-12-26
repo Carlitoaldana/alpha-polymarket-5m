@@ -919,7 +919,10 @@ HTML_APP = r"""<!DOCTYPE html>
       quotes=f.quotes||{};
       if(!activePos)$('openPnlCardSub').textContent=(f.entryStatus||f.error||'Esperando señal del cerebro');
       applyPressureUI(f.pressureUp);
-      if(f.signal){applySignalUI(f.signal.direction,f.signal.score);$('brainDecisionBadge').textContent=f.signal.label;for(const [id,val,num] of f.signal.ind){$('ind'+id+'Val').textContent=val;$('ind'+id+'Bar').style.width=Math.min(100,Math.abs(num)*100)+'%';$('ind'+id+'Bar').style.background=num>=0?'#00e5a0':'#ff4d5a';$('ind'+id+'Val').style.color=num>=0?'#00e5a0':'#ff4d5a';}}else{drawProgressArc(0,v.locked||'UP');$('signalDir').textContent=v.locked==='UP'?'▲ UP':v.locked==='DOWN'?'▼ DOWN':'ESPERA';$('signalPercent').textContent='--';$('brainDecisionBadge').textContent=f.error||'Esperando datos';for(const id of ['Obi','Cvd','Mom','Ema','Lag']){$('ind'+id+'Val').textContent='--';$('ind'+id+'Bar').style.width='0%';}}
+      if(f.signal){
+        if(f.signal.direction && f.signal.score!=null)applySignalUI(f.signal.direction,f.signal.score);
+        else{drawProgressArc(0,'UP');$('signalDir').textContent=f.signal.direction||'ESPERA';$('signalPercent').textContent='--';}
+        $('brainDecisionBadge').textContent=f.signal.label;for(const [id,val,num] of f.signal.ind){$('ind'+id+'Val').textContent=val;$('ind'+id+'Bar').style.width=Math.min(100,Math.abs(num)*100)+'%';$('ind'+id+'Bar').style.background=num>=0?'#00e5a0':'#ff4d5a';$('ind'+id+'Val').style.color=num>=0?'#00e5a0':'#ff4d5a';}}else{drawProgressArc(0,v.locked||'UP');$('signalDir').textContent=v.locked==='UP'?'▲ UP':v.locked==='DOWN'?'▼ DOWN':'ESPERA';$('signalPercent').textContent='--';$('brainDecisionBadge').textContent=f.error||'Esperando datos';for(const id of ['Obi','Cvd','Mom','Ema','Lag']){$('ind'+id+'Val').textContent='--';$('ind'+id+'Bar').style.width='0%';}}
       if(activePos){if(f.positionFresh && f.mark)updateActivePosition(f.mark);else{resetPositionUI();$('posDistanceText').textContent='Esperando precio de venta';$('openPnlCardVal').textContent='--';$('openPnlCardSub').textContent='Sin cotización vigente';$('posTag').textContent='POSICIÓN ABIERTA · SIN COTIZACIÓN VIGENTE';$('livePriceDisplay').textContent='--¢';}}else{resetPositionUI();$('posTag').textContent='SIN POSICIÓN · ESCANEANDO';$('openPnlCardVal').textContent='$0.00';$('openPnlCardSub').textContent=(f.entryStatus||f.error||'Esperando señal del cerebro');$('livePriceDisplay').textContent='--¢';}
       if(f.notice&&f.notice!==window.lastNotice){window.lastNotice=f.notice;showToast(f.notice);}
     }
@@ -1580,7 +1583,7 @@ class PaperEngine:
                     log.warning('Liquidacion pendiente %s: %s',p.get('slug'),exc)
             time.sleep(10)
     def cycle(self,start):
-        self.rollover(start);s=self.state;now=time.time();f=self.feed.snapshot();pos=s['activePos'];self.error='';self.signal=None;self.entryStatus='Esperando señal del cerebro'
+        self.rollover(start);s=self.state;s['locked']=None;now=time.time();f=self.feed.snapshot();pos=s['activePos'];self.error='';self.signal=None;self.entryStatus='Esperando señal del cerebro'
         if pos and pos['slug']==self.market['slug']:
             self.handle_exit(pos,now)
         o=f['oracle']
@@ -1605,10 +1608,22 @@ class PaperEngine:
             for x in vals:v+=(x-v)*2/(n+1)
             return v
         trend=ema(5)-ema(9);dist=o['value']-f['target'];remaining=max(1,start+300-now);directional=.05*clamp(obi*2)+.30*flow+.25*clamp(mom/20)+.05*clamp(trend/30)+.35*clamp(dist/(10+math.sqrt(remaining)*2));direction='UP' if directional>=0 else 'DOWN';confidence=math.floor(50+50*abs(directional)+.5)
-        if not s['locked']:s['locked']=direction;self.save()
-        d=s['locked'];score=confidence if d==direction else 100-confidence;price=self.quotes[d]['ask']
-        lag_note = '' if btc_fresh else ' · BTC atrasado'
-        self.signal=dict(direction=d,score=score,label=f'{d} · SCORE {score}% · ACTUAL {direction} {confidence}% · ASK {price:.1f}¢{lag_note}',ind=[['Obi',f'{50+50*obi:.1f}% BIDS',obi],['Cvd',f'${cvd:.0f}',flow],['Mom',f'{mom:.2f}$ / 15s',clamp(mom/20)],['Ema','ALCISTA' if trend>=0 else 'BAJISTA',clamp(trend/30)],['Lag',f'{dist:.2f}$',clamp(dist/(10+math.sqrt(remaining)*2))]])
+        # Una lectura por ciclo. Nunca reutilizar el lado guardado para una entrada.
+        position=s['activePos']
+        live=direction if btc_fresh and confidence>=53 else None
+        d=position['direction'] if position else live
+        s['locked']=d
+        if self.intent and self.intent['direction']!=live:
+            self.intent=None
+        score=confidence if d==direction else 100-confidence if d else 50
+        label=(f"POSICIÓN {d} · " if position else "")
+        if not btc_fresh:
+            label+="BTC atrasado"
+        elif not live:
+            label+="ESPERA · Fuerza insuficiente"
+        else:
+            label+=f"ACTUAL {live} · SCORE {confidence}% · ASK {self.quotes[live]['ask']:.1f}¢"
+        self.signal=dict(direction=d,score=score if btc_fresh else None,label=label,ind=[['Obi',f'{50+50*obi:.1f}% BIDS',obi],['Cvd',f'${cvd:.0f}',flow],['Mom',f'{mom:.2f}$ / 15s',clamp(mom/20)],['Ema','ALCISTA' if trend>=0 else 'BAJISTA',clamp(trend/30)],['Lag',f'{dist:.2f}$',clamp(dist/(10+math.sqrt(remaining)*2))]])
         # Compras solo con BTC vigente (<12s); el radar / % no se apaga
         if btc_fresh:
             self.error=''
@@ -1680,7 +1695,7 @@ class PaperEngine:
         elif s['test500'] and len(s['history'])+len(s['pendingPositions'])>=500:status='Prueba de 500 · esperando cierres' if s['pendingPositions'] else 'Prueba completada'
         elif not s['test500'] and self.goal_progress()['reached']:status='Meta de ganancias alcanzada'
         elif s['entriesThisRound']>=s['maxEntriesPerRound']:status='Máximo de entradas de esta ronda alcanzado'
-        elif self.signal is None or d not in ('UP','DOWN'):status='Esperando señal del cerebro'
+        elif self.signal is None or d not in ('UP','DOWN'):status='Esperando dirección'
         elif not self.market or self.market['slug']!=f'btc-updown-5m-{start}' or not 0<=now-self.polyAt<5:status='Esperando cotización vigente'
         elif start+300-now<=2:status='Ronda por finalizar'
         elif not 0<price<100 or price>s['maxEntryPriceCents'] or price>=s['takeProfitCents']:status='Esperando precio de entrada'
@@ -1707,7 +1722,7 @@ class PaperEngine:
                 entryCents=avg,stopCents=avg*(1-s['stopLossPct']/100) if s['stopLossPct'] else 0,
                 targetCents=s['takeProfitCents'],stakeUsd=round(fill['gross']+fill['fee'],6),
                 contracts=fill['qty'],currentCents=q['bid'],openTime=self.clock('%H:%M:%S'),
-                rate=rate,buyFee=fill['fee'],principal=fill['gross'],signalScore=order['score'],
+                rate=rate,buyFee=fill['fee'],principal=fill['gross'],signalScore=self.signal['score'],
                 ref=order['ref'],delayMs=round(1000*(now-order['at'])),opened=now,limit=s['maxEntryPriceCents'],budget=stake)
             s['entriesThisRound']+=1;self.save()
             self.entryStatus=self.storageError or f'Compra {d} · {avg:.2f}¢'
