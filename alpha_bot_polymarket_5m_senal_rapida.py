@@ -44,19 +44,19 @@ HTML_APP = r"""<!DOCTYPE html>
 
   <style>
     :root {
-      --bg-obsidian: #07090b;
-      --bg-panel: #0d1217;
-      --border-hud: #1d2730;
-      --emerald: #00e5a0;
+      --bg-obsidian: #020608;
+      --bg-panel: #041113;
+      --border-hud: #225356;
+      --emerald: #39e6c6;
       --coral: #ff4d5a;
-      --amber: #f5a623;
-      --gold: #ffb830;
+      --amber: #0eb9dd;
+      --gold: #3ce7bf;
 
       /* Dynamic active signal tokens */
-      --sig-primary: #00e5a0;
-      --sig-secondary: #00c48c;
-      --sig-glow: rgba(0, 229, 160, 0.34);
-      --sig-sweep: rgba(0, 229, 160, 0.22);
+      --sig-primary: #39e6c6;
+      --sig-secondary: #11aecf;
+      --sig-glow: rgba(57,230,198, 0.34);
+      --sig-sweep: rgba(57,230,198, 0.22);
     }
 
     * {
@@ -69,9 +69,9 @@ HTML_APP = r"""<!DOCTYPE html>
       padding: 0;
       background-color: var(--bg-obsidian);
       background-image:
-        radial-gradient(circle at 50% 18%, rgba(0, 229, 160, 0.06) 0%, transparent 45%),
-        radial-gradient(circle at 12% 6%, rgba(245, 166, 35, 0.07) 0%, transparent 34%),
-        radial-gradient(circle at 88% 82%, rgba(0, 229, 160, 0.04) 0%, transparent 40%),
+        radial-gradient(circle at 50% 18%, rgba(57,230,198, 0.06) 0%, transparent 45%),
+        radial-gradient(circle at 12% 6%, rgba(14,185,221, 0.07) 0%, transparent 34%),
+        radial-gradient(circle at 88% 82%, rgba(57,230,198, 0.04) 0%, transparent 40%),
         repeating-linear-gradient(0deg, rgba(255,255,255,0.012) 0px, rgba(255,255,255,0.012) 1px, transparent 1px, transparent 3px),
         linear-gradient(rgba(255, 255, 255, 0.018) 1px, transparent 1px),
         linear-gradient(90deg, rgba(255, 255, 255, 0.018) 1px, transparent 1px);
@@ -88,7 +88,7 @@ HTML_APP = r"""<!DOCTYPE html>
 
     .hud-panel {
       position: relative;
-      background: linear-gradient(180deg, rgba(16, 22, 27, 0.96) 0%, rgba(10, 14, 18, 0.98) 100%);
+      background: linear-gradient(180deg, rgba(10,41,45, 0.96) 0%, rgba(4,17,19, 0.98) 100%);
       border: 1px solid var(--border-hud);
       clip-path: polygon(
         12px 0%,
@@ -106,11 +106,11 @@ HTML_APP = r"""<!DOCTYPE html>
     }
 
     .hud-panel-gold {
-      border-color: rgba(245, 166, 35, 0.45);
+      border-color: rgba(14,185,221, 0.45);
       box-shadow:
-        inset 0 1px 0 rgba(255, 184, 48, 0.14),
+        inset 0 1px 0 rgba(60,231,191, 0.14),
         0 8px 26px rgba(0, 0, 0, 0.7),
-        0 0 18px rgba(245, 166, 35, 0.08);
+        0 0 18px rgba(14,185,221, 0.08);
     }
 
     .hud-title {
@@ -122,15 +122,15 @@ HTML_APP = r"""<!DOCTYPE html>
     }
 
     .brand-title {
-      background: linear-gradient(90deg, #00e5a0 0%, #f5a623 55%, #ffb830 100%);
+      background: linear-gradient(90deg, #39e6c6 0%, #0eb9dd 55%, #3ce7bf 100%);
       -webkit-background-clip: text;
       -webkit-text-fill-color: transparent;
-      filter: drop-shadow(0 0 10px rgba(0, 229, 160, 0.25));
+      filter: drop-shadow(0 0 10px rgba(57,230,198, 0.25));
     }
 
     .glow-emerald {
-      color: #00e5a0;
-      text-shadow: 0 0 14px rgba(0, 229, 160, 0.42);
+      color: #39e6c6;
+      text-shadow: 0 0 14px rgba(57,230,198, 0.42);
     }
 
     .glow-coral {
@@ -145,19 +145,19 @@ HTML_APP = r"""<!DOCTYPE html>
       letter-spacing: 0.1em;
       padding: 0.6rem 1.05rem;
       border-radius: 10px;
-      border: 1px solid #1d2730;
-      background: #0d1217;
-      color: #94a3b8;
+      border: 1px solid #225356;
+      background: #041113;
+      color: #afc2c7;
       cursor: pointer;
       white-space: nowrap;
       transition: all 0.22s ease;
     }
     .nav-tab:hover { border-color: #334155; color: #e2e8f0; }
     .nav-tab.active {
-      border-color: #f5a623;
-      background: linear-gradient(135deg, rgba(245, 166, 35, 0.18) 0%, rgba(255, 184, 48, 0.08) 100%);
-      color: #ffb830;
-      box-shadow: 0 0 16px rgba(245, 166, 35, 0.22);
+      border-color: #0eb9dd;
+      background: linear-gradient(135deg, rgba(14,185,221, 0.18) 0%, rgba(60,231,191, 0.08) 100%);
+      color: #3ce7bf;
+      box-shadow: 0 0 16px rgba(14,185,221, 0.22);
     }
 
     .tac-btn {
@@ -170,9 +170,9 @@ HTML_APP = r"""<!DOCTYPE html>
       cursor: pointer;
     }
     .tac-btn:active { transform: scale(0.97); }
-    .btn-iniciar { background: linear-gradient(135deg, #ffb830 0%, #f5a623 100%); color: #07090b; box-shadow: 0 0 22px rgba(245, 166, 35, 0.35); }
-    .btn-pausar  { background: linear-gradient(135deg, #93c5fd 0%, #475569 100%); color: #07090b; box-shadow: 0 0 16px rgba(147, 197, 253, 0.22); }
-    .btn-cerrar  { background: linear-gradient(135deg, #ff4d5a 0%, #c92a37 100%); color: #07090b; box-shadow: 0 0 22px rgba(255, 77, 90, 0.35); }
+    .btn-iniciar { background: linear-gradient(135deg, #3ce7bf 0%, #0eb9dd 100%); color: #020608; box-shadow: 0 0 22px rgba(14,185,221, 0.35); }
+    .btn-pausar  { background: linear-gradient(135deg, #93c5fd 0%, #475569 100%); color: #020608; box-shadow: 0 0 16px rgba(147, 197, 253, 0.22); }
+    .btn-cerrar  { background: linear-gradient(135deg, #ff4d5a 0%, #c92a37 100%); color: #020608; box-shadow: 0 0 22px rgba(255, 77, 90, 0.35); }
 
     .mode-pill {
       font-family: 'JetBrains Mono', monospace;
@@ -181,21 +181,21 @@ HTML_APP = r"""<!DOCTYPE html>
       letter-spacing: 0.1em;
       padding: 4px 12px;
       border-radius: 999px;
-      border: 1px solid #f5a623;
-      background: rgba(245, 166, 35, 0.14);
-      color: #ffb830;
+      border: 1px solid #0eb9dd;
+      background: rgba(14,185,221, 0.14);
+      color: #3ce7bf;
       cursor: pointer;
       transition: all 0.25s ease;
     }
     .mode-pill.is-real {
-      border-color: #00e5a0;
-      background: rgba(0, 229, 160, 0.15);
-      color: #00e5a0;
-      box-shadow: 0 0 12px rgba(0, 229, 160, 0.28);
+      border-color: #39e6c6;
+      background: rgba(57,230,198, 0.15);
+      color: #39e6c6;
+      box-shadow: 0 0 12px rgba(57,230,198, 0.28);
     }
 
     .hud-input, .hud-select, .hud-textarea {
-      background: #090d12;
+      background: #020809;
       border: 1px solid #24303a;
       border-radius: 8px;
       color: #f1f5f9;
@@ -206,8 +206,8 @@ HTML_APP = r"""<!DOCTYPE html>
       transition: border-color 0.2s ease, box-shadow 0.2s ease;
     }
     .hud-input:focus, .hud-select:focus, .hud-textarea:focus {
-      border-color: #f5a623;
-      box-shadow: 0 0 0 2px rgba(245, 166, 35, 0.18);
+      border-color: #0eb9dd;
+      box-shadow: 0 0 0 2px rgba(14,185,221, 0.18);
     }
 
     @keyframes spinCW { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
@@ -217,7 +217,7 @@ HTML_APP = r"""<!DOCTYPE html>
     @keyframes pulseRing { 0% { r: 4; opacity: 1; } 100% { r: 10; opacity: 0; } }
     @keyframes caliperBreathe { 0%, 100% { opacity: 0.5; filter: drop-shadow(0 0 3px var(--sig-primary)); } 50% { opacity: 1; filter: drop-shadow(0 0 9px var(--sig-primary)); } }
     @keyframes coreRipple { 0% { transform: scale(0.3); opacity: 0.7; } 100% { transform: scale(1.25); opacity: 0; } }
-    @keyframes tipPulse { 0%, 100% { opacity: 0.78; filter: drop-shadow(0 0 4px #ffb830); } 50% { opacity: 1; filter: drop-shadow(0 0 12px #ffffff); } }
+    @keyframes tipPulse { 0%, 100% { opacity: 0.78; filter: drop-shadow(0 0 4px #3ce7bf); } 50% { opacity: 1; filter: drop-shadow(0 0 12px #ffffff); } }
 
     .pulse-dot { animation: pulseDot 1.5s ease-in-out infinite; }
     .pulse-ring { animation: pulseRing 1.8s ease-out infinite; }
@@ -232,7 +232,7 @@ HTML_APP = r"""<!DOCTYPE html>
       background:
         conic-gradient(from 45deg, rgba(255,255,255,0.06), rgba(0,0,0,0.6), rgba(255,255,255,0.05), rgba(0,0,0,0.7), rgba(255,255,255,0.06)),
         radial-gradient(circle at 50% 35%, #192229 0%, #090d11 70%, #050709 100%);
-      border: 1.5px solid rgba(148, 163, 184, 0.24);
+      border: 1.5px solid rgba(175,194,199, 0.24);
       box-shadow: 0 20px 55px rgba(0, 0, 0, 0.85), 0 0 38px var(--sig-glow), inset 0 2px 3px rgba(255, 255, 255, 0.16), inset 0 -4px 12px rgba(0, 0, 0, 0.9);
       pointer-events: none; transition: box-shadow 0.45s ease;
     }
@@ -240,7 +240,7 @@ HTML_APP = r"""<!DOCTYPE html>
     .caliper-ring { position: absolute; inset: -4px; pointer-events: none; animation: caliperBreathe 2.8s ease-in-out infinite; }
     .radar-sweep {
       position: absolute; inset: 11.5%; border-radius: 50%;
-      background: conic-gradient(from 0deg, transparent 0deg, transparent 255deg, rgba(0, 229, 160, 0.04) 295deg, var(--sig-sweep) 354deg, var(--sig-primary) 359.2deg, rgba(255, 255, 255, 0.85) 360deg);
+      background: conic-gradient(from 0deg, transparent 0deg, transparent 255deg, rgba(57,230,198, 0.04) 295deg, var(--sig-sweep) 354deg, var(--sig-primary) 359.2deg, rgba(255, 255, 255, 0.85) 360deg);
       opacity: 0.7; animation: spinCW 3.8s linear infinite; pointer-events: none;
       -webkit-mask-image: radial-gradient(circle, transparent 52%, black 54%, black 98%, transparent 100%);
       mask-image: radial-gradient(circle, transparent 52%, black 54%, black 98%, transparent 100%);
@@ -250,7 +250,7 @@ HTML_APP = r"""<!DOCTYPE html>
     .dial-core-glass {
       position: absolute; inset: 21.5%; border-radius: 50%;
       background: radial-gradient(circle at 50% 22%, rgba(255, 255, 255, 0.08) 0%, transparent 45%), radial-gradient(circle at 50% 50%, #0d1419 0%, #06090c 78%, #030406 100%);
-      border: 1.5px solid rgba(148, 163, 184, 0.22);
+      border: 1.5px solid rgba(175,194,199, 0.22);
       box-shadow: inset 0 2px 10px rgba(255, 255, 255, 0.1), inset 0 -10px 24px rgba(0, 0, 0, 0.92), 0 0 24px rgba(0, 0, 0, 0.8);
       overflow: hidden; pointer-events: none;
     }
@@ -265,36 +265,36 @@ HTML_APP = r"""<!DOCTYPE html>
     .core-dir-pill {
       display: inline-flex; align-items: center; gap: 4px; padding: 2px 12px; border-radius: 999px;
       font-family: 'JetBrains Mono', monospace; font-size: 0.82rem; font-weight: 800; letter-spacing: 0.12em;
-      border: 1px solid #00e5a0; background: rgba(0, 229, 160, 0.14); color: #00e5a0;
-      box-shadow: 0 0 14px rgba(0, 229, 160, 0.38); transition: all 0.35s ease;
+      border: 1px solid #39e6c6; background: rgba(57,230,198, 0.14); color: #39e6c6;
+      box-shadow: 0 0 14px rgba(57,230,198, 0.38); transition: all 0.35s ease;
     }
 
     .sig-pill {
       font-family: 'JetBrains Mono', monospace; font-size: 0.7rem; font-weight: 700; padding: 5px 14px;
-      border-radius: 999px; border: 1px solid #26343c; background: #0d1318; color: #94a3b8;
+      border-radius: 999px; border: 1px solid #26343c; background: #0d1318; color: #afc2c7;
       transition: all 0.25s ease; cursor: pointer;
     }
-    .sig-pill.active-up { background: rgba(0, 229, 160, 0.16); border-color: #00e5a0; color: #00e5a0; box-shadow: 0 0 14px rgba(0, 229, 160, 0.3); }
+    .sig-pill.active-up { background: rgba(57,230,198, 0.16); border-color: #39e6c6; color: #39e6c6; box-shadow: 0 0 14px rgba(57,230,198, 0.3); }
     .sig-pill.active-down { background: rgba(255, 77, 90, 0.16); border-color: #ff4d5a; color: #ff4d5a; box-shadow: 0 0 14px rgba(255, 77, 90, 0.3); }
-    .sig-pill.active-auto { background: rgba(245, 166, 35, 0.16); border-color: #f5a623; color: #ffb830; box-shadow: 0 0 14px rgba(245, 166, 35, 0.3); }
+    .sig-pill.active-auto { background: rgba(14,185,221, 0.16); border-color: #0eb9dd; color: #3ce7bf; box-shadow: 0 0 14px rgba(14,185,221, 0.3); }
 
-    .pressure-track { height: 10px; border-radius: 999px; background: #0d1216; border: 1px solid #1d2730; overflow: hidden; display: flex; }
-    .pressure-up { height: 100%; background: linear-gradient(90deg, #00c48c 0%, #00e5a0 100%); box-shadow: 0 0 12px rgba(0, 229, 160, 0.45); transition: width 0.55s cubic-bezier(0.22, 1, 0.36, 1); }
+    .pressure-track { height: 10px; border-radius: 999px; background: #0d1216; border: 1px solid #225356; overflow: hidden; display: flex; }
+    .pressure-up { height: 100%; background: linear-gradient(90deg, #11aecf 0%, #39e6c6 100%); box-shadow: 0 0 12px rgba(57,230,198, 0.45); transition: width 0.55s cubic-bezier(0.22, 1, 0.36, 1); }
     .pressure-down { height: 100%; background: linear-gradient(90deg, #ff4d5a 0%, #e11d48 100%); box-shadow: 0 0 12px rgba(255, 77, 90, 0.4); transition: width 0.55s cubic-bezier(0.22, 1, 0.36, 1); }
 
-    .pos-marker { box-shadow: 0 0 12px #ffb830, 0 0 20px #ffffff; transition: left 0.55s cubic-bezier(0.22, 1, 0.36, 1), box-shadow 0.45s ease, border-color 0.45s ease, background-color 0.45s ease; }
-    .pos-marker.is-winning { background: #d1fae5; border-color: #00e5a0; box-shadow: 0 0 14px #00e5a0, 0 0 26px rgba(0, 229, 160, 0.7); }
+    .pos-marker { box-shadow: 0 0 12px #3ce7bf, 0 0 20px #ffffff; transition: left 0.55s cubic-bezier(0.22, 1, 0.36, 1), box-shadow 0.45s ease, border-color 0.45s ease, background-color 0.45s ease; }
+    .pos-marker.is-winning { background: #d1fae5; border-color: #39e6c6; box-shadow: 0 0 14px #39e6c6, 0 0 26px rgba(57,230,198, 0.7); }
     .pos-marker.is-losing { background: #ffe4e6; border-color: #ff4d5a; box-shadow: 0 0 14px #ff4d5a, 0 0 26px rgba(255, 77, 90, 0.7); }
 
     .log-scroll::-webkit-scrollbar { width: 5px; height: 5px; }
     .log-scroll::-webkit-scrollbar-track { background: #080b0e; }
-    .log-scroll::-webkit-scrollbar-thumb { background: #243038; border-radius: 4px; }
+    .log-scroll::-webkit-scrollbar-thumb { background: #225356; border-radius: 4px; }
   </style>
 </head>
 <body class="p-2.5 sm:p-4 lg:p-5">
 
   <!-- Toast Notification -->
-  <div id="toast" class="fixed bottom-4 left-1/2 -translate-x-1/2 z-50 px-4 py-2 rounded-lg border border-[#f5a623]/70 bg-[#0d1217]/95 text-[#f1f5f9] font-mono-tech text-xs shadow-[0_0_24px_rgba(245,166,35,0.3)] opacity-0 pointer-events-none transition-all duration-300 text-center max-w-[92vw]"></div>
+  <div id="toast" class="fixed bottom-4 left-1/2 -translate-x-1/2 z-50 px-4 py-2 rounded-lg border border-[#0eb9dd]/70 bg-[#041113]/95 text-[#f1f5f9] font-mono-tech text-xs shadow-[0_0_24px_rgba(14,185,221,0.3)] opacity-0 pointer-events-none transition-all duration-300 text-center max-w-[92vw]"></div>
 
   <div class="max-w-6xl mx-auto flex flex-col gap-3 sm:gap-4">
 
@@ -304,13 +304,13 @@ HTML_APP = r"""<!DOCTYPE html>
     <header class="flex flex-col md:flex-row md:items-center md:justify-between gap-3 px-1">
       <div class="flex flex-col items-start gap-2">
         <div class="flex items-center gap-3">
-          <svg class="w-12 h-12 shrink-0 drop-shadow-[0_0_12px_rgba(212,162,76,0.32)]" viewBox="0 0 48 48" fill="none" aria-label="JC 5M EDGE Luxury Emblem">
+          <svg class="w-12 h-12 shrink-0 drop-shadow-[0_0_12px_rgba(17,174,207,0.32)]" viewBox="0 0 48 48" fill="none" aria-label="JC 5M EDGE Luxury Emblem">
             <defs>
               <linearGradient id="goldOuterGrad" x1="4" y1="4" x2="44" y2="44" gradientUnits="userSpaceOnUse">
-                <stop offset="0%" stop-color="#ffd97d" />
-                <stop offset="32%" stop-color="#d4a24c" />
-                <stop offset="68%" stop-color="#9a6d1f" />
-                <stop offset="100%" stop-color="#ffd97d" />
+                <stop offset="0%" stop-color="#a3f5ed" />
+                <stop offset="32%" stop-color="#11aecf" />
+                <stop offset="68%" stop-color="#116577" />
+                <stop offset="100%" stop-color="#a3f5ed" />
               </linearGradient>
               <radialGradient id="obsidianTealBg" cx="50%" cy="38%" r="65%">
                 <stop offset="0%" stop-color="#0d353e" />
@@ -318,13 +318,13 @@ HTML_APP = r"""<!DOCTYPE html>
                 <stop offset="100%" stop-color="#03080a" />
               </radialGradient>
               <linearGradient id="sweepTurqGrad" x1="24" y1="6" x2="42" y2="24" gradientUnits="userSpaceOnUse">
-                <stop offset="0%" stop-color="#1ee3cf" stop-opacity="0.85" />
-                <stop offset="100%" stop-color="#1ee3cf" stop-opacity="0" />
+                <stop offset="0%" stop-color="#32e6c1" stop-opacity="0.85" />
+                <stop offset="100%" stop-color="#32e6c1" stop-opacity="0" />
               </linearGradient>
               <linearGradient id="jcTextGrad" x1="14" y1="15" x2="34" y2="33" gradientUnits="userSpaceOnUse">
                 <stop offset="0%" stop-color="#fff4d1" />
-                <stop offset="48%" stop-color="#ffd97d" />
-                <stop offset="100%" stop-color="#c99335" />
+                <stop offset="48%" stop-color="#a3f5ed" />
+                <stop offset="100%" stop-color="#0eb9dd" />
               </linearGradient>
               <filter id="emblemGlow" x="-30%" y="-30%" width="160%" height="160%">
                 <feGaussianBlur stdDeviation="1" result="blur" />
@@ -332,20 +332,20 @@ HTML_APP = r"""<!DOCTYPE html>
               </filter>
             </defs>
             <circle cx="24" cy="24" r="22.2" stroke="url(#goldOuterGrad)" stroke-width="2.4" />
-            <circle cx="24" cy="24" r="19.6" fill="url(#obsidianTealBg)" stroke="#ffd97d" stroke-opacity="0.45" stroke-width="0.7" />
-            <g stroke="#ffd97d" stroke-opacity="0.72" stroke-width="1" stroke-linecap="round">
+            <circle cx="24" cy="24" r="19.6" fill="url(#obsidianTealBg)" stroke="#a3f5ed" stroke-opacity="0.45" stroke-width="0.7" />
+            <g stroke="#a3f5ed" stroke-opacity="0.72" stroke-width="1" stroke-linecap="round">
               <line x1="24" y1="2.2" x2="24" y2="4.4" /><line x1="24" y1="43.6" x2="24" y2="45.8" />
               <line x1="2.2" y1="24" x2="4.4" y2="24" /><line x1="43.6" y1="24" x2="45.8" y2="24" />
             </g>
-            <circle cx="24" cy="24" r="16.2" stroke="#1ee3cf" stroke-opacity="0.35" stroke-width="0.8" />
-            <circle cx="24" cy="24" r="12.2" stroke="#1ee3cf" stroke-opacity="0.22" stroke-width="0.7" stroke-dasharray="2.5 2.5" />
+            <circle cx="24" cy="24" r="16.2" stroke="#32e6c1" stroke-opacity="0.35" stroke-width="0.8" />
+            <circle cx="24" cy="24" r="12.2" stroke="#32e6c1" stroke-opacity="0.22" stroke-width="0.7" stroke-dasharray="2.5 2.5" />
             <g class="emblem-sweep-rot">
               <path d="M 24 24 L 24 7.8 A 16.2 16.2 0 0 1 39.2 18.4 Z" fill="url(#sweepTurqGrad)" opacity="0.45" />
-              <line x1="24" y1="24" x2="24" y2="7.8" stroke="#1ee3cf" stroke-width="1.2" stroke-linecap="round" filter="url(#emblemGlow)" />
+              <line x1="24" y1="24" x2="24" y2="7.8" stroke="#32e6c1" stroke-width="1.2" stroke-linecap="round" filter="url(#emblemGlow)" />
               <circle cx="24" cy="7.8" r="1.2" fill="#a7f3d0" />
             </g>
             <text x="24" y="29.4" text-anchor="middle" font-family="'Chakra Petch', sans-serif" font-weight="800" font-size="16" letter-spacing="0.6" fill="url(#jcTextGrad)" filter="url(#emblemGlow)">JC</text>
-            <circle cx="24" cy="34.8" r="1.4" fill="#1ee3cf" class="pulse-dot" />
+            <circle cx="24" cy="34.8" r="1.4" fill="#32e6c1" class="pulse-dot" />
           </svg>
           <div class="flex flex-col">
             <h1 class="brand-title text-2xl sm:text-4xl font-bold tracking-[0.14em] leading-none">
@@ -358,25 +358,25 @@ HTML_APP = r"""<!DOCTYPE html>
         </div>
 
         <div class="flex flex-wrap items-center gap-2">
-          <div id="statusBadge" class="inline-flex items-center gap-2 px-3 py-1 rounded-full border border-[#00e5a0]/70 bg-[#00e5a0]/10 text-[#00e5a0] font-mono-tech text-[11px] font-bold tracking-[0.12em]">
-            <span id="statusDot" class="w-2 h-2 rounded-full bg-[#00e5a0] pulse-dot"></span>
+          <div id="statusBadge" class="inline-flex items-center gap-2 px-3 py-1 rounded-full border border-[#39e6c6]/70 bg-[#39e6c6]/10 text-[#39e6c6] font-mono-tech text-[11px] font-bold tracking-[0.12em]">
+            <span id="statusDot" class="w-2 h-2 rounded-full bg-[#39e6c6] pulse-dot"></span>
             <span id="statusText">PAUSADO</span>
           </div>
           <button id="headerModePill" type="button" onclick="toggleAccountMode()" class="mode-pill" title="Simulación PAPER">
             PAPER
           </button>
-          <div id="roundIdBadge" class="px-2.5 py-1 rounded-full bg-[#0d1217] border border-[#1d2730] font-mono-tech text-[10px] text-[#ffb830] font-bold">
+          <div id="roundIdBadge" class="px-2.5 py-1 rounded-full bg-[#041113] border border-[#225356] font-mono-tech text-[10px] text-[#3ce7bf] font-bold">
             BTC-5M #409
           </div>
         </div>
       </div>
 
       <div class="flex flex-col items-start md:items-end gap-1.5 font-mono-tech text-[11px] text-[#cbd5e1]">
-        <div class="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-[#0d1217] border border-[#1d2730]">
-          <span id="feedDot" class="w-2 h-2 rounded-full bg-[#00e5a0] pulse-dot"></span>
-          <span id="feedStatusText">POLYMARKET · <span id="feedLatency" class="text-[#00e5a0] font-bold">--</span></span>
+        <div class="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-[#041113] border border-[#225356]">
+          <span id="feedDot" class="w-2 h-2 rounded-full bg-[#39e6c6] pulse-dot"></span>
+          <span id="feedStatusText">POLYMARKET · <span id="feedLatency" class="text-[#39e6c6] font-bold">--</span></span>
         </div>
-        <div class="text-[10px] text-[#94a3b8] tracking-wider px-1">
+        <div class="text-[10px] text-[#afc2c7] tracking-wider px-1">
           SESIÓN: <span id="headerSessionClock" class="text-[#e2e8f0]">MIAMI · --:--:--</span>
         </div>
       </div>
@@ -412,7 +412,7 @@ HTML_APP = r"""<!DOCTYPE html>
             <div id="openPnlCardVal" class="font-mono-tech text-2xl sm:text-3xl font-extrabold glow-emerald leading-none transition-colors duration-300">
               $0.00
             </div>
-            <div id="openPnlCardSub" class="font-mono-tech text-[10px] text-[#94a3b8] mt-1">
+            <div id="openPnlCardSub" class="font-mono-tech text-[10px] text-[#afc2c7] mt-1">
               Esperando señal del cerebro
             </div>
           </div>
@@ -420,7 +420,7 @@ HTML_APP = r"""<!DOCTYPE html>
           <div class="hud-panel p-4 flex flex-col justify-center">
             <div class="hud-title mb-1">BTC SPOT EN VIVO</div>
             <div id="btcLivePrice" class="font-mono-tech text-2xl sm:text-3xl font-extrabold text-[#f1f5f9] leading-none tracking-wider">--</div>
-            <div id="btcTargetSub" class="font-mono-tech text-[10px] text-[#00e5a0] mt-1">--</div>
+            <div id="btcTargetSub" class="font-mono-tech text-[10px] text-[#39e6c6] mt-1">--</div>
           </div>
 
           <div class="hud-panel p-4 flex flex-col justify-center">
@@ -428,7 +428,7 @@ HTML_APP = r"""<!DOCTYPE html>
             <div id="nyClock" class="font-mono-tech text-xl sm:text-2xl font-extrabold text-[#f1f5f9] leading-none tracking-wider">
               --:--:--
             </div>
-            <div class="font-mono-tech text-[10px] text-[#00e5a0] mt-1">
+            <div class="font-mono-tech text-[10px] text-[#39e6c6] mt-1">
               EST / EDT · EN VIVO
             </div>
           </div>
@@ -462,13 +462,13 @@ HTML_APP = r"""<!DOCTYPE html>
                 </filter>
               </defs>
               <g id="outerCalibRing" class="svg-layer-cw"></g>
-              <circle id="telemetryRing" cx="180" cy="180" r="144" fill="none" stroke="rgba(0, 229, 160, 0.42)" stroke-width="2" stroke-dasharray="14 8 3 8" class="svg-layer-ccw" filter="url(#glowActive)" />
+              <circle id="telemetryRing" cx="180" cy="180" r="144" fill="none" stroke="rgba(57,230,198, 0.42)" stroke-width="2" stroke-dasharray="14 8 3 8" class="svg-layer-ccw" filter="url(#glowActive)" />
               <g id="progressSegments"></g>
-              <circle id="coreRing" cx="180" cy="180" r="102" fill="none" stroke="#00e5a0" stroke-width="1.6" stroke-dasharray="24 10 5 10" class="svg-core-ring" filter="url(#glowActive)" />
+              <circle id="coreRing" cx="180" cy="180" r="102" fill="none" stroke="#39e6c6" stroke-width="1.6" stroke-dasharray="24 10 5 10" class="svg-core-ring" filter="url(#glowActive)" />
             </svg>
 
             <div class="absolute inset-0 z-20 flex flex-col items-center justify-center text-center px-6 pointer-events-none">
-              <div class="font-mono-tech text-[9.5px] sm:text-[10.5px] font-bold tracking-[0.22em] text-[#94a3b8]">
+              <div class="font-mono-tech text-[9.5px] sm:text-[10.5px] font-bold tracking-[0.22em] text-[#afc2c7]">
                 SEÑAL CEREBRO
               </div>
 
@@ -476,9 +476,9 @@ HTML_APP = r"""<!DOCTYPE html>
                 <span id="signalDir">--</span>
               </div>
 
-              <div id="signalPercent" class="font-mono-tech text-5xl sm:text-[3.4rem] font-extrabold leading-none tracking-tight mt-1.5" style="color:#f8fafc; text-shadow: 0 0 22px rgba(0,229,160,0.65);">--</div>
+              <div id="signalPercent" class="font-mono-tech text-5xl sm:text-[3.4rem] font-extrabold leading-none tracking-tight mt-1.5" style="color:#f8fafc; text-shadow: 0 0 22px rgba(57,230,198,0.65);">--</div>
 
-              <div id="roundTimer" class="font-mono-tech text-lg sm:text-xl font-extrabold tracking-[0.16em] mt-1.5 px-2.5 py-0.5 rounded bg-black/45 border border-white/10" style="color:#00e5a0;">
+              <div id="roundTimer" class="font-mono-tech text-lg sm:text-xl font-extrabold tracking-[0.16em] mt-1.5 px-2.5 py-0.5 rounded bg-black/45 border border-white/10" style="color:#39e6c6;">
                 05:00
               </div>
             </div>
@@ -492,7 +492,7 @@ HTML_APP = r"""<!DOCTYPE html>
 
           <div class="w-full max-w-[340px] mt-3.5 px-1">
             <div class="flex items-center justify-between font-mono-tech text-[11px] font-bold tracking-wider mb-1.5">
-              <span id="pressureUpLabel" class="text-[#00e5a0]">--</span>
+              <span id="pressureUpLabel" class="text-[#39e6c6]">--</span>
               <span class="text-[9px] text-[#64748b] tracking-[0.16em]">PRESIÓN LIBRO BTC</span>
               <span id="pressureDownLabel" class="text-[#ff4d5a]">--</span>
             </div>
@@ -515,11 +515,11 @@ HTML_APP = r"""<!DOCTYPE html>
           <div class="hud-panel p-4 flex flex-col justify-center">
             <div class="hud-title mb-2">PROGRESO DE META</div>
             <div class="font-mono-tech flex items-center justify-between gap-2 mb-2">
-              <span id="goalProgressPct" class="text-2xl font-extrabold text-[#00e5a0]">0%</span>
-              <span id="goalProgressTarget" class="text-sm font-bold text-[#ffb830]">Meta $300.00</span>
+              <span id="goalProgressPct" class="text-2xl font-extrabold text-[#39e6c6]">0%</span>
+              <span id="goalProgressTarget" class="text-sm font-bold text-[#3ce7bf]">Meta $300.00</span>
             </div>
             <div role="progressbar" id="goalProgressTrack" aria-label="Progreso de meta" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" style="height:10px;background:#253039;border-radius:8px;overflow:hidden">
-              <div id="goalProgressBar" style="height:100%;width:0%;background:#00e5a0;border-radius:8px;transition:width .3s"></div>
+              <div id="goalProgressBar" style="height:100%;width:0%;background:#39e6c6;border-radius:8px;transition:width .3s"></div>
             </div>
             <div id="goalProgressRemaining" class="font-mono-tech text-xs text-[#cbd5e1] mt-2">Faltan $300.00</div>
           </div>
@@ -527,10 +527,10 @@ HTML_APP = r"""<!DOCTYPE html>
           <div class="hud-panel p-4 flex flex-col justify-center">
             <div class="hud-title mb-1">CONTABILIDAD REALIZADA</div>
             <div id="accountingSummary" class="font-mono-tech text-xs font-bold text-[#f1f5f9]">
-              0 rondas · <span class="text-[#00e5a0]">0G</span> / <span class="text-[#ff4d5a]">0P</span>
+              0 rondas · <span class="text-[#39e6c6]">0G</span> / <span class="text-[#ff4d5a]">0P</span>
             </div>
             <div class="font-mono-tech text-[11px] text-[#cbd5e1] mt-1">
-              Stake: <span id="activeStakeSummary" class="text-[#ffb830] font-bold">5%</span> · Máx <span id="activeMaxEntries" class="text-[#f1f5f9] font-bold">1</span>/ronda
+              Stake: <span id="activeStakeSummary" class="text-[#3ce7bf] font-bold">5%</span> · Máx <span id="activeMaxEntries" class="text-[#f1f5f9] font-bold">1</span>/ronda
             </div>
           </div>
         </div>
@@ -539,46 +539,46 @@ HTML_APP = r"""<!DOCTYPE html>
       <!-- MOTOR DE INDICADORES RÁPIDOS (CEREBRO 5M) -->
       <section class="hud-panel p-4 sm:p-5">
         <div class="flex flex-wrap items-center justify-between gap-2 mb-3">
-          <div class="hud-title text-[#ffb830]">🧠 MOTOR DE SEÑALES RÁPIDAS (ORDER FLOW 5M)</div>
-          <div id="brainDecisionBadge" class="font-mono-tech text-[11px] font-bold px-2.5 py-0.5 rounded bg-[#00e5a0]/15 border border-[#00e5a0]/50 text-[#00e5a0]">
+          <div class="hud-title text-[#3ce7bf]">🧠 MOTOR DE SEÑALES RÁPIDAS (ORDER FLOW 5M)</div>
+          <div id="brainDecisionBadge" class="font-mono-tech text-[11px] font-bold px-2.5 py-0.5 rounded bg-[#39e6c6]/15 border border-[#39e6c6]/50 text-[#39e6c6]">
             ESCANEO ACTIVO
           </div>
         </div>
 
         <div class="grid grid-cols-2 lg:grid-cols-5 gap-2.5 font-mono-tech text-xs">
           <!-- 1. OBI -->
-          <div class="p-3 rounded-lg bg-[#090d12] border border-[#1d2730]">
-            <div class="flex justify-between text-[10px] text-[#94a3b8]"><span>OBI (5%)</span><span id="indObiVal" class="text-[#00e5a0] font-bold">--</span></div>
-            <div class="w-full h-1.5 rounded-full bg-[#13191e] mt-2 overflow-hidden">
-              <div id="indObiBar" class="h-full bg-[#00e5a0] transition-all duration-300" style="width: 62%;"></div>
+          <div class="p-3 rounded-lg bg-[#020809] border border-[#225356]">
+            <div class="flex justify-between text-[10px] text-[#afc2c7]"><span>OBI (5%)</span><span id="indObiVal" class="text-[#39e6c6] font-bold">--</span></div>
+            <div class="w-full h-1.5 rounded-full bg-[#0a292d] mt-2 overflow-hidden">
+              <div id="indObiBar" class="h-full bg-[#39e6c6] transition-all duration-300" style="width: 62%;"></div>
             </div>
           </div>
           <!-- 2. CVD -->
-          <div class="p-3 rounded-lg bg-[#090d12] border border-[#1d2730]">
-            <div class="flex justify-between text-[10px] text-[#94a3b8]"><span>CVD 30s (30%)</span><span id="indCvdVal" class="text-[#00e5a0] font-bold">--</span></div>
-            <div class="w-full h-1.5 rounded-full bg-[#13191e] mt-2 overflow-hidden">
-              <div id="indCvdBar" class="h-full bg-[#00e5a0] transition-all duration-300" style="width: 68%;"></div>
+          <div class="p-3 rounded-lg bg-[#020809] border border-[#225356]">
+            <div class="flex justify-between text-[10px] text-[#afc2c7]"><span>CVD 30s (30%)</span><span id="indCvdVal" class="text-[#39e6c6] font-bold">--</span></div>
+            <div class="w-full h-1.5 rounded-full bg-[#0a292d] mt-2 overflow-hidden">
+              <div id="indCvdBar" class="h-full bg-[#39e6c6] transition-all duration-300" style="width: 68%;"></div>
             </div>
           </div>
           <!-- 3. Momentum -->
-          <div class="p-3 rounded-lg bg-[#090d12] border border-[#1d2730]">
-            <div class="flex justify-between text-[10px] text-[#94a3b8]"><span>VELOCIDAD (25%)</span><span id="indMomVal" class="text-[#00e5a0] font-bold">--</span></div>
-            <div class="w-full h-1.5 rounded-full bg-[#13191e] mt-2 overflow-hidden">
-              <div id="indMomBar" class="h-full bg-[#00e5a0] transition-all duration-300" style="width: 64%;"></div>
+          <div class="p-3 rounded-lg bg-[#020809] border border-[#225356]">
+            <div class="flex justify-between text-[10px] text-[#afc2c7]"><span>VELOCIDAD (25%)</span><span id="indMomVal" class="text-[#39e6c6] font-bold">--</span></div>
+            <div class="w-full h-1.5 rounded-full bg-[#0a292d] mt-2 overflow-hidden">
+              <div id="indMomBar" class="h-full bg-[#39e6c6] transition-all duration-300" style="width: 64%;"></div>
             </div>
           </div>
           <!-- 4. Lag Polymarket -->
-          <div class="p-3 rounded-lg bg-[#090d12] border border-[#1d2730]">
-            <div class="flex justify-between text-[10px] text-[#94a3b8]"><span>DISTANCIA AL TARGET (35%)</span><span id="indLagVal" class="text-[#ffb830] font-bold">--</span></div>
-            <div class="w-full h-1.5 rounded-full bg-[#13191e] mt-2 overflow-hidden">
-              <div id="indLagBar" class="h-full bg-[#ffb830] transition-all duration-300" style="width: 70%;"></div>
+          <div class="p-3 rounded-lg bg-[#020809] border border-[#225356]">
+            <div class="flex justify-between text-[10px] text-[#afc2c7]"><span>DISTANCIA AL TARGET (35%)</span><span id="indLagVal" class="text-[#3ce7bf] font-bold">--</span></div>
+            <div class="w-full h-1.5 rounded-full bg-[#0a292d] mt-2 overflow-hidden">
+              <div id="indLagBar" class="h-full bg-[#3ce7bf] transition-all duration-300" style="width: 70%;"></div>
             </div>
           </div>
           <!-- 5. EMA 5/9 -->
-          <div class="p-3 rounded-lg bg-[#090d12] border border-[#1d2730] col-span-2 lg:col-span-1">
-            <div class="flex justify-between text-[10px] text-[#94a3b8]"><span>EMA 5/9 (5%)</span><span id="indEmaVal" class="text-[#00e5a0] font-bold">--</span></div>
-            <div class="w-full h-1.5 rounded-full bg-[#13191e] mt-2 overflow-hidden">
-              <div id="indEmaBar" class="h-full bg-[#00e5a0] transition-all duration-300" style="width: 75%;"></div>
+          <div class="p-3 rounded-lg bg-[#020809] border border-[#225356] col-span-2 lg:col-span-1">
+            <div class="flex justify-between text-[10px] text-[#afc2c7]"><span>EMA 5/9 (5%)</span><span id="indEmaVal" class="text-[#39e6c6] font-bold">--</span></div>
+            <div class="w-full h-1.5 rounded-full bg-[#0a292d] mt-2 overflow-hidden">
+              <div id="indEmaBar" class="h-full bg-[#39e6c6] transition-all duration-300" style="width: 75%;"></div>
             </div>
           </div>
         </div>
@@ -588,7 +588,7 @@ HTML_APP = r"""<!DOCTYPE html>
       <section class="hud-panel p-4 sm:p-5">
         <div class="flex items-center justify-between mb-3">
           <div class="hud-title text-[#f1f5f9]">OPERACIÓN ABIERTA (AUTOMÁTICA)</div>
-          <div id="posTag" class="font-mono-tech text-[11px] font-bold text-[#94a3b8] tracking-wider">
+          <div id="posTag" class="font-mono-tech text-[11px] font-bold text-[#afc2c7] tracking-wider">
             SIN POSICIÓN · ESCANEANDO
           </div>
         </div>
@@ -599,7 +599,7 @@ HTML_APP = r"""<!DOCTYPE html>
             <div id="stopCentsDisplay" class="text-base sm:text-xl font-extrabold text-[#ff4d5a]">--¢</div>
           </div>
           <div class="text-center">
-            <div class="text-[10px] text-[#94a3b8] font-bold tracking-wider">
+            <div class="text-[10px] text-[#afc2c7] font-bold tracking-wider">
               ENTRADA <span id="entryCentsDisplay" class="text-[#cbd5e1]">--¢</span>
             </div>
             <div id="livePriceDisplay" class="text-base sm:text-xl font-extrabold text-[#cbd5e1] transition-colors duration-300">
@@ -607,17 +607,17 @@ HTML_APP = r"""<!DOCTYPE html>
             </div>
           </div>
           <div class="text-right">
-            <div class="text-[10px] text-[#ffb830] font-bold tracking-wider">OBJETIVO</div>
-            <div id="targetCentsDisplay" class="text-base sm:text-xl font-extrabold text-[#ffb830]">80¢</div>
+            <div class="text-[10px] text-[#3ce7bf] font-bold tracking-wider">OBJETIVO</div>
+            <div id="targetCentsDisplay" class="text-base sm:text-xl font-extrabold text-[#3ce7bf]">80¢</div>
           </div>
         </div>
 
-        <div class="relative w-full h-3 sm:h-3.5 rounded-full bg-[#13191e] border border-[#243038]">
-          <div class="absolute inset-0 rounded-full bg-gradient-to-r from-[#ff4d5a] via-[#ffb830] to-[#00e5a0]"></div>
-          <div id="posMarker" class="pos-marker absolute top-1/2 -translate-y-1/2 -translate-x-1/2 w-5 h-5 rounded-full border-2 border-white bg-[#1e293b]" style="left: 50%;"></div>
+        <div class="relative w-full h-3 sm:h-3.5 rounded-full bg-[#0a292d] border border-[#225356]">
+          <div class="absolute inset-0 rounded-full bg-gradient-to-r from-[#ff4d5a] via-[#3ce7bf] to-[#39e6c6]"></div>
+          <div id="posMarker" class="pos-marker absolute top-1/2 -translate-y-1/2 -translate-x-1/2 w-5 h-5 rounded-full border-2 border-white bg-[#124247]" style="left: 50%;"></div>
         </div>
 
-        <div id="posDistanceText" class="mt-2.5 text-center font-mono-tech text-xs text-[#94a3b8]">
+        <div id="posDistanceText" class="mt-2.5 text-center font-mono-tech text-xs text-[#afc2c7]">
           Cuando exista señal y el precio esté ≤ máx configurado, el bot entra automáticamente.
         </div>
       </section>
@@ -640,30 +640,30 @@ HTML_APP = r"""<!DOCTYPE html>
         <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 mb-4">
           <div class="flex items-center gap-2.5">
             <div class="hud-title text-[#f1f5f9]">HISTORIAL DE RONDAS</div>
-            <span class="px-2 py-0.5 rounded bg-[#00e5a0]/12 border border-[#00e5a0]/40 text-[#00e5a0] font-mono-tech text-[10px] font-bold">
+            <span class="px-2 py-0.5 rounded bg-[#39e6c6]/12 border border-[#39e6c6]/40 text-[#39e6c6] font-mono-tech text-[10px] font-bold">
               BTC 5M
             </span>
           </div>
           <div class="flex flex-wrap items-center gap-2 font-mono-tech text-[11px] font-bold">
-            <span class="px-3 py-1 rounded-full bg-[#090d12] border border-[#1d2730] text-[#cbd5e1]">
+            <span class="px-3 py-1 rounded-full bg-[#020809] border border-[#225356] text-[#cbd5e1]">
               CIERRES: <strong id="histTotalCount" class="text-[#f1f5f9]">0</strong>
             </span>
-            <span class="px-3 py-1 rounded-full bg-[#00e5a0]/12 border border-[#00e5a0]/45 text-[#00e5a0]">
+            <span class="px-3 py-1 rounded-full bg-[#39e6c6]/12 border border-[#39e6c6]/45 text-[#39e6c6]">
               GANADAS: <strong id="histWinCount">0</strong>
             </span>
-            <span class="px-3 py-1 rounded-full bg-[#ffb830]/12 border border-[#ffb830]/45 text-[#ffb830]">
+            <span class="px-3 py-1 rounded-full bg-[#3ce7bf]/12 border border-[#3ce7bf]/45 text-[#3ce7bf]">
               WIN RATE: <strong id="histWinRate">0%</strong>
             </span>
           </div>
         </div>
 
-        <div id="trialStatus" class="font-mono-tech text-xs text-[#ffb830] mb-3"></div>
+        <div id="trialStatus" class="font-mono-tech text-xs text-[#3ce7bf] mb-3"></div>
         <div id="paperStats" class="grid grid-cols-2 sm:grid-cols-3 gap-2 mb-3"></div>
         <button type="button" class="tac-btn btn-iniciar w-full py-3 mb-3" onclick="downloadHistory()">DESCARGAR CSV</button>
-        <div id="historyStorageStatus" class="font-mono-tech text-xs text-[#94a3b8]"></div>
+        <div id="historyStorageStatus" class="font-mono-tech text-xs text-[#afc2c7]"></div>
         <div id="historyNet" class="font-mono-tech text-sm font-bold"></div>
         <div id="roundHistoryBody" class="flex flex-col gap-2"></div>
-        <button id="historyMore" onclick="historyLimit+=20;renderRoundHistory()" class="hud-input w-full py-3 text-[#ffb830] hidden">Ver más operaciones</button>
+        <button id="historyMore" onclick="historyLimit+=20;renderRoundHistory()" class="hud-input w-full py-3 text-[#3ce7bf] hidden">Ver más operaciones</button>
       </section>
     </main>
 
@@ -672,7 +672,7 @@ HTML_APP = r"""<!DOCTYPE html>
          ========================================================= -->
     <section id="tabPanel-config" class="hidden flex-col gap-4">
       <div class="hud-panel hud-panel-gold p-4 sm:p-6">
-        <h2 class="font-mono-tech text-sm font-bold tracking-[0.16em] text-[#ffb830] uppercase pb-3 mb-4 border-b border-[#1d2730]">
+        <h2 class="font-mono-tech text-sm font-bold tracking-[0.16em] text-[#3ce7bf] uppercase pb-3 mb-4 border-b border-[#225356]">
           CONTROL PRINCIPAL
         </h2>
 
@@ -682,11 +682,11 @@ HTML_APP = r"""<!DOCTYPE html>
             <option value="goal">Meta de ganancias</option>
           </select>
         </label>
-        <div class="flex flex-col divide-y divide-[#1d2730]/80">
+        <div class="flex flex-col divide-y divide-[#225356]/80">
           <div class="py-3.5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
             <div>
               <div class="text-sm font-semibold text-[#f1f5f9]">Capital asignado al bot ($)</div>
-              <div class="font-mono-tech text-xs text-[#94a3b8] mt-0.5">Disponible: <span id="cfgCashDisplay" class="text-[#00e5a0]">$200.00</span></div>
+              <div class="font-mono-tech text-xs text-[#afc2c7] mt-0.5">Disponible: <span id="cfgCashDisplay" class="text-[#39e6c6]">$200.00</span></div>
             </div>
             <input id="cfgCapital" type="number" value="200" min="1" step="0.01" class="hud-input w-full sm:w-44 text-right" />
           </div>
@@ -694,7 +694,7 @@ HTML_APP = r"""<!DOCTYPE html>
           <div class="py-3.5 flex flex-col sm:flex-row sm:items-start sm:justify-between gap-3">
             <div class="sm:max-w-xs">
               <div class="text-sm font-semibold text-[#f1f5f9]">Meta de ganancias netas ($)</div>
-              <div class="font-mono-tech text-[11px] text-[#94a3b8] mt-1">En modo 500 la meta es informativa. En modo Meta detiene las entradas.</div>
+              <div class="font-mono-tech text-[11px] text-[#afc2c7] mt-1">En modo 500 la meta es informativa. En modo Meta detiene las entradas.</div>
             </div>
             <input id="cfgMeta" type="number" value="300" min="1" step="0.01" class="hud-input w-full sm:w-44 text-right" />
           </div>
@@ -717,11 +717,11 @@ HTML_APP = r"""<!DOCTYPE html>
       </div>
 
       <div class="hud-panel p-4 sm:p-6">
-        <h2 class="font-mono-tech text-sm font-bold tracking-[0.16em] text-[#ffb830] uppercase pb-3 mb-4 border-b border-[#1d2730]">
+        <h2 class="font-mono-tech text-sm font-bold tracking-[0.16em] text-[#3ce7bf] uppercase pb-3 mb-4 border-b border-[#225356]">
           PRECIOS Y PROTECCIÓN
         </h2>
 
-        <div class="flex flex-col divide-y divide-[#1d2730]/80">
+        <div class="flex flex-col divide-y divide-[#225356]/80">
           <div class="py-3.5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
             <label for="cfgMinPrice" class="text-sm font-semibold">Precio mínimo de compra (¢) · 0 desactiva</label>
             <input id="cfgMinPrice" type="number" min="0" max="65" step="0.01" value="0" class="hud-input w-full sm:w-44 text-right" />
@@ -760,19 +760,19 @@ HTML_APP = r"""<!DOCTYPE html>
          ========================================================= -->
     <section id="tabPanel-conexion" class="hidden flex-col gap-4">
       <div class="hud-panel hud-panel-gold p-4 sm:p-6">
-        <h2 class="font-mono-tech text-sm font-bold tracking-[0.16em] text-[#ffb830] uppercase pb-3 mb-4 border-b border-[#1d2730]">
+        <h2 class="font-mono-tech text-sm font-bold tracking-[0.16em] text-[#3ce7bf] uppercase pb-3 mb-4 border-b border-[#225356]">
           CONEXIÓN POLYMARKET · PAPER
         </h2>
 
-        <div id="connStatusBanner" class="p-3.5 rounded-lg border border-[#00e5a0]/35 bg-[#00e5a0]/10 text-[#f1f5f9] text-sm mb-5">
+        <div id="connStatusBanner" class="p-3.5 rounded-lg border border-[#39e6c6]/35 bg-[#39e6c6]/10 text-[#f1f5f9] text-sm mb-5">
           Comprobando datos públicos…
         </div>
         <div class="flex flex-col gap-4">
-          <div class="rounded-lg border border-[#1d2730] bg-[#0b1118] p-3 font-mono-tech text-xs text-[#cbd5e1]">
-            <div class="text-[#ffb830] font-bold mb-1">CUENTA REAL · NO CONECTADA</div>
+          <div class="rounded-lg border border-[#225356] bg-[#0b1118] p-3 font-mono-tech text-xs text-[#cbd5e1]">
+            <div class="text-[#3ce7bf] font-bold mb-1">CUENTA REAL · NO CONECTADA</div>
             Solo simulación. El saldo y las órdenes son de prueba. Esta versión no admite claves ni envía órdenes reales.
           </div>
-          <p id="connHelperText" class="font-mono-tech text-xs text-[#94a3b8]">
+          <p id="connHelperText" class="font-mono-tech text-xs text-[#afc2c7]">
             PAPER con feed oficial público. Sin target/BTC vigentes no se permiten compras.
           </p>
 
@@ -889,19 +889,19 @@ HTML_APP = r"""<!DOCTYPE html>
       if(!initialized || (pendingCommand==null && f.ack && f.ack!==window.settingsAck)){window.settingsAck=f.ack;initialized=true;$('cfgTest').value=v.test500?'500':'goal';for(const [id,value] of Object.entries({cfgCapital:assignedCapital,cfgMeta:metaBalance,cfgStakePct:stakePct,cfgMaxEntries:maxEntriesPerRound,cfgMinPrice:v.minEntryPriceCents??0,cfgMaxPrice:maxEntryPriceCents,cfgTakeProfit:takeProfitCents,cfgStopLoss:stopLossPct}))$(id).value=value;renderRoundHistory();}
       $('historyStorageStatus').textContent=f.storageError||'Guardado en servidor';$('statusText').textContent=botRunning?'EN LÍNEA':'PAUSADO';$('accountCashVal').textContent='$'+accountCash.toFixed(2);const goalPct=f.goal.percent;$('goalProgressPct').textContent=goalPct.toFixed(2)+'%';$('goalProgressTarget').textContent='Meta $'+metaBalance.toFixed(2);$('goalProgressBar').style.width=goalPct+'%';$('goalProgressTrack').setAttribute('aria-valuenow',goalPct.toFixed(2));$('goalProgressRemaining').textContent=f.goal.reached?'Meta alcanzada':'Faltan $'+f.goal.remaining.toFixed(2);$('cfgCashDisplay').textContent='$'+f.available.toFixed(2);$('activeStakeSummary').textContent=stakePct+'%';$('activeMaxEntries').textContent=maxEntriesPerRound;
       $('trialStatus').textContent=(v.test500?roundHistoryData.length+' / 500 cierres':'Fin por meta')+' · Disponible $'+f.available.toFixed(2)+' · '+v.pendingPositions.length+' pendientes';
-      $('roundIdBadge').textContent='BTC-5M '+roundLabel(roundNumber);$('feedLatency').textContent=f.error||'Servidor activo';$('feedDot').style.background=f.error?'#ff4d5a':'#00e5a0'; 
+      $('roundIdBadge').textContent='BTC-5M '+roundLabel(roundNumber);$('feedLatency').textContent=f.error||'Servidor activo';$('feedDot').style.background=f.error?'#ff4d5a':'#39e6c6'; 
       // El spot de referencia jamás se compara con la apertura oficial.
       const useSpot=Number.isFinite(f.spot);
       const live=useSpot?f.spot:(f.btcFresh?f.btc:null);
       $('btcLivePrice').textContent=live==null?'ESPERANDO BTC':'$'+live.toFixed(2)+' · '+(useSpot?'Coinbase':'Polymarket');
-      const officialText=f.btcFresh?'Polymarket $'+f.btc.toFixed(2):(f.btc?'Reconectando BTC · '+Math.floor(f.btcLag)+' s':'Esperando Polymarket');
+      const officialText=f.btcFresh?'Polymarket $'+f.btc.toFixed(2):(f.btc?'Polymarket atrasado':'Esperando Polymarket');
       const diff=f.btcFresh && f.target ? f.btc-f.target : null;
-      $('btcTargetSub').style.color=diff==null?'#ffb830':diff<0?'#ff4d5a':'#00e5a0';
+      $('btcTargetSub').style.color=diff==null?'#3ce7bf':diff<0?'#ff4d5a':'#39e6c6';
       $('btcTargetSub').textContent=officialText+' · '+(f.target?'TARGET $'+f.target.toFixed(2):'Esperando apertura')+
         (diff==null?'':(' · '+(diff>=0?'+':'')+diff.toFixed(2)+'$'));
       if(!f.btcFresh){
         $('feedLatency').textContent=officialText+' · sin nuevas compras';
-        $('feedDot').style.background='#ffb830';
+        $('feedDot').style.background='#3ce7bf';
       }
       const checks = [
         ['Apertura', f.target != null, f.target],
@@ -912,7 +912,7 @@ HTML_APP = r"""<!DOCTYPE html>
       ];
       const ready = checks.every(row=>row[1]);
       $('connStatusBanner').innerHTML = checks.map(([name,ok,value]) =>
-        '<div>'+name+' · <strong style="color:'+(ok?'#00e5a0':'#ffb830')+'">'+
+        '<div>'+name+' · <strong style="color:'+(ok?'#39e6c6':'#3ce7bf')+'">'+
         (ok ? (value == null ? 'OK' : '$'+value.toFixed(2)) : 'PENDIENTE')+'</strong></div>').join('');
       $('connHelperText').textContent=ready?'Datos públicos disponibles.':'Esperando datos vigentes.';
       if(checkRequested && f.ack===checkRequested){
@@ -926,8 +926,8 @@ HTML_APP = r"""<!DOCTYPE html>
       if(f.signal){
         if(f.signal.direction && f.signal.score!=null)applySignalUI(f.signal.direction,f.signal.score);
         else{drawProgressArc(0,'UP');$('signalDir').textContent=f.signal.direction||'ESPERA';$('signalPercent').textContent='--';
-        document.documentElement.style.setProperty('--sig-primary','#94a3b8');$('signalPill').style.color='#94a3b8';}
-        $('brainDecisionBadge').textContent=f.signal.label;for(const [id,val,num] of f.signal.ind){$('ind'+id+'Val').textContent=val;$('ind'+id+'Bar').style.width=Math.min(100,Math.abs(num)*100)+'%';$('ind'+id+'Bar').style.background=num>=0?'#00e5a0':'#ff4d5a';$('ind'+id+'Val').style.color=num>=0?'#00e5a0':'#ff4d5a';}}else{drawProgressArc(0,'UP');$('signalDir').textContent='ESPERA';$('signalPercent').textContent='--';$('brainDecisionBadge').textContent=f.error||'Esperando datos';for(const id of ['Obi','Cvd','Mom','Ema','Lag']){$('ind'+id+'Val').textContent='--';$('ind'+id+'Bar').style.width='0%';}}
+        document.documentElement.style.setProperty('--sig-primary','#afc2c7');$('signalPill').style.color='#afc2c7';}
+        $('brainDecisionBadge').textContent=f.signal.label;for(const [id,val,num] of f.signal.ind){$('ind'+id+'Val').textContent=val;$('ind'+id+'Bar').style.width=Math.min(100,Math.abs(num)*100)+'%';$('ind'+id+'Bar').style.background=num>=0?'#39e6c6':'#ff4d5a';$('ind'+id+'Val').style.color=num>=0?'#39e6c6':'#ff4d5a';}}else{drawProgressArc(0,'UP');$('signalDir').textContent='ESPERA';$('signalPercent').textContent='--';$('brainDecisionBadge').textContent=f.error||'Esperando datos';for(const id of ['Obi','Cvd','Mom','Ema','Lag']){$('ind'+id+'Val').textContent='--';$('ind'+id+'Bar').style.width='0%';}}
       if(activePos){if(f.positionFresh && f.mark)updateActivePosition(f.mark);else{resetPositionUI();$('posDistanceText').textContent='Esperando precio de venta';$('openPnlCardVal').textContent='--';$('openPnlCardSub').textContent='Sin cotización vigente';$('posTag').textContent='POSICIÓN ABIERTA · SIN COTIZACIÓN VIGENTE';$('livePriceDisplay').textContent='--¢';}}else{resetPositionUI();$('posTag').textContent='SIN POSICIÓN · ESCANEANDO';$('openPnlCardVal').textContent='$0.00';$('openPnlCardSub').textContent=(f.entryStatus||f.error||'Esperando señal del cerebro');$('livePriceDisplay').textContent='--¢';}
       if(f.notice&&f.notice!==window.lastNotice){window.lastNotice=f.notice;showToast(f.notice);}
     }
@@ -946,7 +946,7 @@ HTML_APP = r"""<!DOCTYPE html>
     function resetPositionUI(){
       $('entryCentsDisplay').textContent='--¢'; $('stopCentsDisplay').textContent='--¢';
       $('targetCentsDisplay').textContent='--¢'; $('posMarker').style.left='50%';
-      $('posMarker').className='pos-marker absolute top-1/2 -translate-y-1/2 -translate-x-1/2 w-5 h-5 rounded-full border-2 border-white bg-[#1e293b]';
+      $('posMarker').className='pos-marker absolute top-1/2 -translate-y-1/2 -translate-x-1/2 w-5 h-5 rounded-full border-2 border-white bg-[#124247]';
       $('posDistanceText').textContent='Sin operación abierta';
       $('livePriceDisplay').className='text-base sm:text-xl font-extrabold text-[#cbd5e1]';
     }
@@ -960,14 +960,14 @@ HTML_APP = r"""<!DOCTYPE html>
 
       // Actualizar UI
       document.getElementById('posTag').textContent = `POLYMARKET · ${activePos.direction} @ ${cents(activePos.entryCents)} ($${activePos.stakeUsd.toFixed(2)})`;
-      document.getElementById('posTag').className = `font-mono-tech text-[11px] font-bold tracking-wider ${activePos.direction === 'UP' ? 'text-[#00e5a0]' : 'text-[#ff4d5a]'}`;
+      document.getElementById('posTag').className = `font-mono-tech text-[11px] font-bold tracking-wider ${activePos.direction === 'UP' ? 'text-[#39e6c6]' : 'text-[#ff4d5a]'}`;
       document.getElementById('stopCentsDisplay').textContent = activePos.stopPct > 0 ? `${activePos.stopCents.toFixed(2)}¢ (${activePos.stopPct}%)` : "OFF";
       document.getElementById('entryCentsDisplay').textContent = `${cents(activePos.entryCents)}`;
       document.getElementById('targetCentsDisplay').textContent = `${cents(activePos.targetCents)}`;
 
       const pnlStr = `${isWin ? '+' : '-'}$${Math.abs(pnlUsd).toFixed(2)}`;
       document.getElementById('livePriceDisplay').innerHTML = `${cents(cur)} <span class="text-xs font-bold">(${pnlStr} · ${(100*pnlUsd/activePos.stakeUsd).toFixed(2)}%)</span>`;
-      document.getElementById('livePriceDisplay').className = `text-base sm:text-xl font-extrabold ${isWin ? 'text-[#00e5a0]' : 'text-[#ff4d5a]'}`;
+      document.getElementById('livePriceDisplay').className = `text-base sm:text-xl font-extrabold ${isWin ? 'text-[#39e6c6]' : 'text-[#ff4d5a]'}`;
 
       document.getElementById('openPnlCardVal').textContent = pnlStr;
       document.getElementById('openPnlCardVal').className = `font-mono-tech text-2xl sm:text-3xl font-extrabold leading-none ${isWin ? 'glow-emerald' : 'glow-coral'}`;
@@ -979,7 +979,7 @@ HTML_APP = r"""<!DOCTYPE html>
       marker.style.left = `${leftPct}%`;
       marker.className = `pos-marker absolute top-1/2 -translate-y-1/2 -translate-x-1/2 w-5 h-5 rounded-full border-2 ${isWin ? 'is-winning' : 'is-losing'}`;
 
-      document.getElementById('posDistanceText').innerHTML = `BTC-5M ${roundLabel(activePos.round ?? roundNumber)} · A <span class="text-[#ff4d5a] font-bold">${activePos.stopPct>0?Math.max(0, cur - activePos.stopCents).toFixed(2)+"¢":"OFF"}</span> del stop · A <span class="text-[#00e5a0] font-bold">${Math.max(0, activePos.targetCents - cur).toFixed(2)}¢</span> del objetivo`;
+      document.getElementById('posDistanceText').innerHTML = `BTC-5M ${roundLabel(activePos.round ?? roundNumber)} · A <span class="text-[#ff4d5a] font-bold">${activePos.stopPct>0?Math.max(0, cur - activePos.stopCents).toFixed(2)+"¢":"OFF"}</span> del stop · A <span class="text-[#39e6c6] font-bold">${Math.max(0, activePos.targetCents - cur).toFixed(2)}¢</span> del objetivo`;
 
     }
     function closeActivePosition(reason){sendCommand('close');}
@@ -1002,10 +1002,10 @@ HTML_APP = r"""<!DOCTYPE html>
       const metrics=[['Ganancia neta',usd(net)],['Rentabilidad',(100*net/initial).toFixed(2)+'%'],
         ['Comisiones',usd(fees)],['Media por cierre',usd(n?net/n:0)],
         ['Peor racha',worst+' pérdidas'],['Caída máx. al cierre',usd(dd)+' · '+ddPct.toFixed(2)+'%']];
-      $('paperStats').innerHTML=metrics.map(([k,v])=>'<div class="rounded-lg bg-[#090d12] p-3"><div class="text-xs text-[#94a3b8]">'+k+'</div><div class="font-mono-tech font-bold text-sm mt-1" style="color:'+(v.startsWith('-')?'#ff6477':'#f1f5f9')+'">'+v+'</div></div>').join('');
+      $('paperStats').innerHTML=metrics.map(([k,v])=>'<div class="rounded-lg bg-[#020809] p-3"><div class="text-xs text-[#afc2c7]">'+k+'</div><div class="font-mono-tech font-bold text-sm mt-1" style="color:'+(v.startsWith('-')?'#ff6477':'#f1f5f9')+'">'+v+'</div></div>').join('');
       $('accountingSummary').textContent=n+' operaciones · '+wins+'G / '+loss+'P · '+(n-wins-loss)+' empates';
       $('historyNet').textContent='Antes de comisiones '+usd(net+fees)+' · Neto '+usd(net);
-      $('historyNet').style.color=net>=0?'#00e5a0':'#ff4d5a';
+      $('historyNet').style.color=net>=0?'#39e6c6':'#ff4d5a';
     }
     function historyCSV(){
       const rows=roundHistoryData.slice().reverse();
@@ -1027,9 +1027,9 @@ HTML_APP = r"""<!DOCTYPE html>
       const total=roundHistoryData.length,wins=roundHistoryData.filter(r=>r.resultado==='GANADA').length;
       const reasons={'TP':'Take Profit','SL':'Stop Loss','SL (deslizamiento)':'Stop Loss','MANUAL':'Cierre manual','EXPIRE_WIN':'Liquidación oficial','EXPIRE_LOSS':'Liquidación oficial'};
       $('roundHistoryBody').innerHTML=roundHistoryData.slice(0,historyLimit).map(r=>`<article class="rounded-xl border border-[#26343d] bg-[#0b1014] px-3 py-2 flex items-center justify-between gap-2">
-        <div class="min-w-0 flex-1"><div class="text-xs font-bold text-[#f1f5f9]">BTC · <span style="color:${r.senal==='UP'?'#00e5a0':'#ff4d5a'}">${r.senal}</span> · ${reasons[r.motivo]||r.motivo}</div>
-        <div class="text-[11px] text-[#94a3b8] mt-1">${cents(r.entry)} → ${cents(r.exit)} · ${r.fecha||''} ${r.cierre||r.hora} · Comisión $${r.comisiones.toFixed(3)}</div></div>
-        <span class="text-sm font-bold whitespace-nowrap" style="color:${r.net>=0?'#00e5a0':'#ff4d5a'}">${r.pnl}</span></article>`).join('')||'<p class="text-[#94a3b8] text-xs">Sin operaciones cerradas.</p>';
+        <div class="min-w-0 flex-1"><div class="text-xs font-bold text-[#f1f5f9]">BTC · <span style="color:${r.senal==='UP'?'#39e6c6':'#ff4d5a'}">${r.senal}</span> · ${reasons[r.motivo]||r.motivo}</div>
+        <div class="text-[11px] text-[#afc2c7] mt-1">${cents(r.entry)} → ${cents(r.exit)} · ${r.fecha||''} ${r.cierre||r.hora} · Comisión $${r.comisiones.toFixed(3)}</div></div>
+        <span class="text-sm font-bold whitespace-nowrap" style="color:${r.net>=0?'#39e6c6':'#ff4d5a'}">${r.pnl}</span></article>`).join('')||'<p class="text-[#afc2c7] text-xs">Sin operaciones cerradas.</p>';
       $('historyMore').classList.toggle('hidden',total<=historyLimit);$('historyMore').textContent=`Ver más (${Math.min(historyLimit,total)} de ${total})`;
       $('histTotalCount').textContent=total;$('histWinCount').textContent=wins;$('histWinRate').textContent=(total?Math.round(wins/total*100):0)+'%';
       renderStats();
@@ -1056,7 +1056,7 @@ HTML_APP = r"""<!DOCTYPE html>
         const line = document.createElementNS('http://www.w3.org/2000/svg', 'line');
         line.setAttribute('x1', cx + Math.cos(angle) * r1); line.setAttribute('y1', cy + Math.sin(angle) * r1);
         line.setAttribute('x2', cx + Math.cos(angle) * 171); line.setAttribute('y2', cy + Math.sin(angle) * 171);
-        line.setAttribute('stroke', i % 9 === 0 ? 'rgba(226, 232, 240, 0.72)' : 'rgba(148, 163, 184, 0.28)');
+        line.setAttribute('stroke', i % 9 === 0 ? 'rgba(226, 232, 240, 0.72)' : 'rgba(175,194,199, 0.28)');
         line.setAttribute('stroke-width', i % 9 === 0 ? '2' : '1');
         container.appendChild(line);
       }
@@ -1075,9 +1075,9 @@ HTML_APP = r"""<!DOCTYPE html>
         line.setAttribute('x2', cx + Math.cos(angle) * r2); line.setAttribute('y2', cy + Math.sin(angle) * r2);
         line.setAttribute('stroke-width', i % 5 === 0 ? '4.8' : '3.8'); line.setAttribute('stroke-linecap', 'round');
         if (i < activeCount) {
-          line.setAttribute('stroke', i === activeCount - 1 ? '#ffb830' : (isUp ? '#00e5a0' : '#ff4d5a'));
+          line.setAttribute('stroke', i === activeCount - 1 ? '#3ce7bf' : (isUp ? '#39e6c6' : '#ff4d5a'));
         } else {
-          line.setAttribute('stroke', 'rgba(30, 41, 49, 0.72)');
+          line.setAttribute('stroke', 'rgba(34,83,86, 0.72)');
         }
         container.appendChild(line);
       }
@@ -1086,17 +1086,17 @@ HTML_APP = r"""<!DOCTYPE html>
     function applySignalUI(direction, percent) {
       const root = document.documentElement;
       const isUp = direction === 'UP';
-      root.style.setProperty('--sig-primary', isUp ? '#00e5a0' : '#ff4d5a');
-      root.style.setProperty('--sig-glow', isUp ? 'rgba(0, 229, 160, 0.34)' : 'rgba(255, 77, 90, 0.34)');
-      root.style.setProperty('--sig-sweep', isUp ? 'rgba(0, 229, 160, 0.22)' : 'rgba(255, 77, 90, 0.22)');
+      root.style.setProperty('--sig-primary', isUp ? '#39e6c6' : '#ff4d5a');
+      root.style.setProperty('--sig-glow', isUp ? 'rgba(57,230,198, 0.34)' : 'rgba(255, 77, 90, 0.34)');
+      root.style.setProperty('--sig-sweep', isUp ? 'rgba(57,230,198, 0.22)' : 'rgba(255, 77, 90, 0.22)');
 
       document.getElementById('signalDir').textContent = isUp ? '▲ UP' : '▼ DOWN';
       const pill = document.getElementById('signalPill');
-      pill.style.borderColor = isUp ? '#00e5a0' : '#ff4d5a';
-      pill.style.color = isUp ? '#00e5a0' : '#ff4d5a';
+      pill.style.borderColor = isUp ? '#39e6c6' : '#ff4d5a';
+      pill.style.color = isUp ? '#39e6c6' : '#ff4d5a';
       document.getElementById('signalPercent').textContent = `${percent}%`;
-      document.getElementById('coreRing').setAttribute('stroke', isUp ? '#00e5a0' : '#ff4d5a');
-      document.getElementById('roundTimer').style.color = isUp ? '#00e5a0' : '#ff4d5a';
+      document.getElementById('coreRing').setAttribute('stroke', isUp ? '#39e6c6' : '#ff4d5a');
+      document.getElementById('roundTimer').style.color = isUp ? '#39e6c6' : '#ff4d5a';
 
       drawProgressArc(percent, direction);
     }
@@ -1161,50 +1161,6 @@ import asyncio, datetime, json, pathlib, tempfile, threading, time
 import requests
 
 
-# Cada hilo conserva su conexión. Solo se reintentan lecturas GET.
-import math
-_http_local = threading.local()
-_http_gate = threading.Lock()
-_http_until = {}
-
-def _read_market(url, params, session=None):
-    import email.utils
-    if session is None:
-        if not hasattr(_http_local, 'client'):
-            _http_local.client = requests.Session()
-        session = _http_local.client
-    for attempt in range(2):
-        with _http_gate:
-            wait = _http_until.get(url, 0) - time.monotonic()
-        if wait > 0:
-            raise ValueError(f'HTTP 429 · reintento en {math.ceil(wait)} s')
-        try:
-            response = session.get(url, params=params, timeout=(1.6, 2))
-        except requests.RequestException:
-            session.close()
-            if attempt:
-                raise
-            time.sleep(.15)
-            continue
-        if response.status_code == 429:
-            header = response.headers.get('Retry-After', '5')
-            try:
-                delay = float(header)
-            except ValueError:
-                try:
-                    delay = email.utils.parsedate_to_datetime(header).timestamp()-time.time()
-                except Exception:
-                    delay = 5
-            delay = max(2,delay) if math.isfinite(delay) else 5
-            with _http_gate:
-                _http_until[url] = max(_http_until.get(url,0), time.monotonic()+delay)
-            raise ValueError(f'HTTP 429 · pausa de {math.ceil(delay)} s')
-        if not attempt and response.status_code in (502,503,504) and 'Retry-After' not in response.headers:
-            time.sleep(.2)
-            continue
-        response.raise_for_status()
-        return response
-
 class OfficialFeed:
     """
     Fuentes oficiales de liquidación (coinciden con WEB polymarket.com, NO con la app móvil):
@@ -1267,7 +1223,11 @@ class OfficialFeed:
 
     def _fetch_gamma_target(self, session, start):
         slug = f'btc-updown-5m-{start}'
-        r = _read_market('https://gamma-api.polymarket.com/events', {'slug':slug}, session)
+        r = session.get(
+            'https://gamma-api.polymarket.com/events',
+            params={'slug': slug},
+            timeout=8,
+        )
         if r.status_code != 200:
             raise ValueError(f'Gamma HTTP {r.status_code}: {r.text[:120]}')
         data = r.json()
@@ -1298,7 +1258,11 @@ class OfficialFeed:
             'twapEnabled': 'true',
             'twapLookbackSeconds': '60',
         }
-        r = _read_market('https://polymarket.com/api/crypto/crypto-price', params, session)
+        r = session.get(
+            'https://polymarket.com/api/crypto/crypto-price',
+            params=params,
+            timeout=8,
+        )
         if r.status_code != 200:
             raise ValueError(f'crypto-price HTTP {r.status_code}: {r.text[:120]}')
         payload = r.json()
@@ -1365,7 +1329,6 @@ class OfficialFeed:
 
     def oracle_loop(self):
         session = self._session()
-        failures = 0
         while True:
             try:
                 now = time.time()
@@ -1379,7 +1342,14 @@ class OfficialFeed:
                     'historySeed': 'true',
                     'twapLookbackSeconds': '60',
                 }
-                r = _read_market('https://polymarket.com/api/crypto/price-history', params, session)
+                r = session.get(
+                    'https://polymarket.com/api/crypto/price-history',
+                    params=params,
+                    timeout=(3, 3),
+                )
+                if r.status_code == 429:
+                    time.sleep(min(30,max(2,float(r.headers.get('Retry-After', 5)))))
+                    continue
                 if r.status_code != 200:
                     raise ValueError(f'HTTP {r.status_code}: {r.text[:140]}')
                 series = r.json()
@@ -1413,11 +1383,7 @@ class OfficialFeed:
                 lag_s = (recv_ms - series_ts) / 1000.0
                 if lag_s < -2 or self._round_start(recv_ms / 1000) != start:
                     continue
-                if lag_s >= 12:
-                    raise ValueError(f'BTC sin actualizar {lag_s:.0f} s')
-                failures = 0
                 with self.lock:
-                    self.ws_error = ''
                     prev = self.oracle
                     # Conservar siempre el último punto oficial; actualizar si hay tick nuevo
                     if (
@@ -1436,18 +1402,15 @@ class OfficialFeed:
                             self._log(f'BTC oficial value={value} series_ts={series_ts} lag={lag_s:.2f}s')
                             self._last_log = time.time()
             except Exception as exc:
-                failures = min(failures+1,5)
-                if failures in (2,5):
-                    session.close()
-                    session = self._session()
                 msg = f'PriceHistory: {exc}'
                 # NO borrar self.oracle: se mantiene el último precio con su timestamp original
                 with self.lock:
-                    self.ws_error = msg[:160]
+                    if self.oracle is None:
+                        self.ws_error = msg[:160]
                 if time.time() - self._last_log > 12:
                     self._log(msg)
                     self._last_log = time.time()
-            time.sleep(min(3, .5*2**failures))
+            time.sleep(0.5)
 
     def snapshot(self):
         with self.lock:
@@ -1500,23 +1463,21 @@ class PaperEngine:
         except Exception as e:self.storageError='Error guardando: '+str(e);self.state['botRunning']=False
     def coinbase(self):
         import websocket
-        retry = .5
         while True:
             ws=None
             try:
-                ws=websocket.create_connection('wss://ws-feed.exchange.coinbase.com',timeout=5);ws.send(json.dumps(dict(type='subscribe',product_ids=['BTC-USD'],channels=['level2_batch','matches'])))
-                connected=time.time()
-                with self.lock:self.bids={};self.asks={};self.bookAt=self.tradeAt=0
+                rows=requests.get('https://api.exchange.coinbase.com/products/BTC-USD/candles',params={'granularity':60},timeout=8).json()
+                with self.lock:
+                    for r in rows[:40]:self.candle.setdefault(int(r[0])//60,float(r[4]))
+            except Exception:pass
+            try:
+                ws=websocket.create_connection('wss://ws-feed.exchange.coinbase.com',timeout=10);ws.send(json.dumps(dict(type='subscribe',product_ids=['BTC-USD'],channels=['level2_batch','matches'])))
+                with self.lock:self.bids={};self.asks={};self.bookAt=0
                 while True:
                     m=json.loads(ws.recv());now=time.time()
-                    if m.get('type')=='error':
-                        raise ValueError('Coinbase: suscripción rechazada')
-                    if now-max(connected,self.bookAt)>7 or now-max(connected,self.tradeAt)>9:
-                        raise TimeoutError('Coinbase: flujo parcial')
-                    if self.bookAt and self.tradeAt:retry=.5
                     with self.lock:
                         if m.get('type')=='snapshot':self.bids={float(p):float(q) for p,q in m['bids']};self.asks={float(p):float(q) for p,q in m['asks']};self.bookAt=now
-                        elif m.get('type')=='l2update' and self.bookAt:
+                        elif m.get('type')=='l2update':
                             for side,p,q in m['changes']:
                                 book=self.bids if side=='buy' else self.asks;p=float(p);q=float(q)
                                 if q:book[p]=q
@@ -1528,21 +1489,15 @@ class PaperEngine:
                         while self.samples and self.samples[0][0]<now-60:self.samples.popleft()
                         self.candle=dict(sorted(self.candle.items())[-40:])
             except Exception:
-                with self.lock:
-                    self.bookAt=self.tradeAt=0
-                    self.intent=self.signal_memory=self.signal=None
-                    self.obi_filtered=None
-                    self.trades.clear();self.samples.clear()
-                    self.error='Reconectando Coinbase' 
+                with self.lock:self.bookAt=0
             finally:
                 if ws:
                     try:ws.close()
                     except Exception:pass
-            time.sleep(retry)
-            retry=min(8,retry*2)
+            time.sleep(2)
     @staticmethod
     def get(url,**params):
-        return _read_market(url,params).json()
+        r=requests.get(url,params=params,timeout=5);r.raise_for_status();return r.json()
     @staticmethod
     def parse(v):return json.loads(v) if isinstance(v,str) else v
     def loop(self):
@@ -1578,7 +1533,7 @@ class PaperEngine:
                     if int(time.time())//300*300!=start:continue
                     self.rollover(start);self.quotes=quotes;self.polyAt=min(time.time(),*(q['at'] for q in quotes.values()));self.cycle(start)
             except Exception as e:
-                with self.lock:self.error='Reconectando mercado · '+str(e)[:85];self.signal=self.signal_memory=None;self.polyAt=0;self.intent=None
+                with self.lock:self.error=str(e)[:100];self.signal=None;self.polyAt=0;self.intent=None
             time.sleep(.5)
     def rollover(self,start):
         s=self.state;p=s['activePos'];changed=False
@@ -1638,7 +1593,7 @@ class PaperEngine:
             self.handle_exit(pos,now)
         o=f['oracle']
         # Libro de órdenes / muestras: independientes del lag del BTC para no apagar el radar
-        book_ok = 0<=now-self.bookAt<5 and -1<=now-self.tradeAt<5 and f['start']==start and f['target'] and self.samples and start<=self.tradeAt and self.candle and self.bids and self.asks
+        book_ok = now-self.bookAt<5 and now-self.tradeAt<5 and f['start']==start and f['target'] and len(self.samples)>1 and self.samples[0][0]<now-10 and len(self.candle)>=9
         if not book_ok or not o:
             self.signal_memory=None
         if not book_ok:
@@ -1654,9 +1609,9 @@ class PaperEngine:
         # Señal del cerebro siempre que haya libro + último oracle (aunque el lag sea alto)
         btc_age = now - o['timestamp']/1000
         btc_fresh = -2 <= btc_age < 12 and o['timestamp']/1000 >= start
-        clamp=lambda x:max(-1,min(1,x));buy=sum(p*self.bids[p] for p in sorted(self.bids,reverse=True)[:10]);sell=sum(p*self.asks[p] for p in sorted(self.asks)[:10]);obi_raw=(buy-sell)/max(1,buy+sell);alpha=1-math.exp(-max(0,now-self.obi_at)/3);self.obi_filtered=obi_raw if self.obi_filtered is None or now-self.obi_at>10 else self.obi_filtered+alpha*(obi_raw-self.obi_filtered);self.obi_at=now;obi=self.obi_filtered;cvd=sum(v for t,v in self.trades if t>=start and t>now-30);flow=cvd/max(1,sum(abs(v) for t,v in self.trades if t>=start and t>now-30));past=next((p for t,p in self.samples if t>=max(start,now-15)),self.btc);mom=self.btc-past
+        clamp=lambda x:max(-1,min(1,x));buy=sum(p*self.bids[p] for p in sorted(self.bids,reverse=True)[:10]);sell=sum(p*self.asks[p] for p in sorted(self.asks)[:10]);obi_raw=(buy-sell)/max(1,buy+sell);alpha=1-math.exp(-max(0,now-self.obi_at)/3);self.obi_filtered=obi_raw if self.obi_filtered is None or now-self.obi_at>10 else self.obi_filtered+alpha*(obi_raw-self.obi_filtered);self.obi_at=now;obi=self.obi_filtered;cvd=sum(v for t,v in self.trades if t>now-30);flow=cvd/max(1,sum(abs(v) for t,v in self.trades if t>now-30));past=next((p for t,p in self.samples if t>=now-15),self.samples[0][1]);mom=self.btc-past
         def ema(n):
-            vals=[v for k,v in sorted(self.candle.items()) if k>=start//60] or [self.btc];v=vals[0]
+            vals=[v for k,v in sorted(self.candle.items())];v=vals[0]
             for x in vals:v+=(x-v)*2/(n+1)
             return v
         trend=ema(5)-ema(9);dist=o['value']-f['target'];remaining=max(1,start+300-now);directional=.05*clamp(obi*2)+.30*flow+.25*clamp(mom/20)+.05*clamp(trend/30)+.35*clamp(dist/(10+math.sqrt(remaining)*2))
@@ -1909,10 +1864,7 @@ class PaperEngine:
             if p and books_ok and p['slug']==self.market['slug']:
                 sale=self.fill(self.quotes[p['direction']]['bids'],p['rate'],quantity=p['contracts'])
                 if sale:mark=dict(bid=sale['avg'],net=round(sale['gross']-sale['fee']-p['stakeUsd'],6))
-            ready=books_ok and fresh and 0<=now_ts-self.bookAt<5 and -1<=now_ts-self.tradeAt<5
-            if not ready:
-                self.intent=None
-            return dict(mark=mark,available=self.available(),spot=spot,goal=self.goal_progress(),booksOk=books_ok,coinbaseOk=bool(0<=now_ts-self.bookAt<5 and 0<=now_ts-self.tradeAt<5),bootToken=self.bootToken,pressureUp=self.pressure_up(),ack=self.ack,state=copy.deepcopy(self.state),signal=self.signal if ready else None,entryStatus=(self.error if not self.polyAt else self.entryStatus),error=self.error or (f['error'] if not fresh else '') or ('Reconectando mercado' if not ready else ''),storageError=self.storageError,notice=self.notice,btc=btc_val,btcFresh=fresh,source=source,btcLag=lag,target=f['target'] if f['start']==int(now_ts)//300*300 else None,quotes={d:dict(ask=q['ask'],bid=q['bid']) for d,q in self.quotes.items()},positionFresh=bool(p and books_ok and p['slug']==self.market['slug']))
+            return dict(mark=mark,available=self.available(),spot=spot,goal=self.goal_progress(),booksOk=books_ok,coinbaseOk=bool(0<=now_ts-self.bookAt<5 and 0<=now_ts-self.tradeAt<5),bootToken=self.bootToken,pressureUp=self.pressure_up(),ack=self.ack,state=copy.deepcopy(self.state),signal=self.signal,entryStatus=(self.error if not self.polyAt else self.entryStatus),error=self.error,storageError=self.storageError,notice=self.notice,btc=btc_val,btcFresh=fresh,source=source,btcLag=lag,target=f['target'] if f['start']==int(now_ts)//300*300 else None,quotes={d:dict(ask=q['ask'],bid=q['bid']) for d,q in self.quotes.items()},positionFresh=bool(p and books_ok and p['slug']==self.market['slug']))
 
 @st.cache_resource
 def get_net_engine():return PaperEngine(get_feed())
