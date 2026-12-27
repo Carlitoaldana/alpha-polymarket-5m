@@ -1166,7 +1166,7 @@ class OfficialFeed:
       2) Fallback: GET /api/crypto/crypto-price variant=fiveminute twapLookbackSeconds=60 → openPrice
 
     BTC en vivo (Current Price del gráfico web):
-      RTDS crypto_prices_chainlink → BTC/USD (timestamp original del dato)
+      GET /api/crypto/price-history variant=fiveminute → último value (timestamp original de la serie)
 
     Mercado: slug btc-updown-5m-{start} con start = floor(unix/300)*300
     La app móvil a veces muestra otro Target; la liquidación usa el de Gamma/web.
@@ -1324,68 +1324,89 @@ class OfficialFeed:
             time.sleep(1.0)
 
     def oracle_loop(self):
-        import websocket
-        delay = 1.0
+        session = self._session()
         while True:
-            ws = None
             try:
-                ws = websocket.create_connection('wss://ws-live-data.polymarket.com', timeout=5)
-                ws.send(json.dumps({'action':'subscribe','subscriptions':[{'topic':'crypto_prices_chainlink','type':'*','filters':json.dumps({'symbol':'btc/usd'})}]}))
-                ws.settimeout(1)
-                last_ping = last_rx = time.monotonic()
-                self._log('RTDS Chainlink conectado')
-                while True:
-                    now = time.monotonic()
-                    if now-last_ping >= 5:
-                        ws.send('PING')
-                        last_ping = now
-                    if now-last_rx > 30:
-                        raise TimeoutError('RTDS sin respuesta durante 30s')
+                now = time.time()
+                start = self._round_start(now)
+                params = {
+                    'symbol': 'BTC',
+                    'eventStartTime': self._iso_ms(start),
+                    'variant': 'fiveminute',
+                    'endDate': self._iso_z(start + 300),
+                    'twapEnabled': 'true',
+                    'historySeed': 'true',
+                    'twapLookbackSeconds': '60',
+                }
+                r = session.get(
+                    'https://polymarket.com/api/crypto/price-history',
+                    params=params,
+                    timeout=(3, 3),
+                )
+                if r.status_code == 429:
+                    time.sleep(min(30,max(2,float(r.headers.get('Retry-After', 5)))))
+                    continue
+                if r.status_code != 200:
+                    raise ValueError(f'HTTP {r.status_code}: {r.text[:140]}')
+                series = r.json()
+                if not isinstance(series, list) or not series:
+                    raise ValueError('price-history vacío')
+                # Evitar retrocesos incluso si la serie llega desordenada.
+                def point_time(point):
                     try:
-                        raw = ws.recv()
-                    except websocket.WebSocketTimeoutException:
-                        continue
-                    if raw is None or raw == '':
-                        raise ConnectionError('RTDS cerrado')
-                    last_rx = time.monotonic()
-                    if raw in ('PONG','pong','PING','ping'):
-                        if raw.lower() == 'ping': ws.send('PONG')
-                        continue
-                    try:
-                        msg = json.loads(raw)
-                    except (ValueError, TypeError):
-                        continue
-                    if not isinstance(msg,dict) or msg.get('topic') != 'crypto_prices_chainlink':
-                        continue
-                    payload = msg.get('payload')
-                    if not isinstance(payload,dict) or str(payload.get('symbol','')).lower() != 'btc/usd':
-                        continue
-                    points = payload.get('data') if isinstance(payload.get('data'),list) else [payload]
-                    for point in points:
-                        try:
-                            ts = float(point['timestamp']); value = float(point['value'])
-                            if ts < 1e12: ts *= 1000
-                            recv = time.time()*1000
-                            start = self._round_start(recv/1000)
-                            if not (start*1000 <= ts < (start+300)*1000 and -2 <= (recv-ts)/1000 < 12 and 1000 < value < 10_000_000):
-                                continue
-                        except (ValueError, TypeError, KeyError, OverflowError):
-                            continue
-                        with self.lock:
-                            if self.oracle is None or ts > self.oracle['timestamp']:
-                                self.oracle = dict(symbol='btc/usd',timestamp=ts,received_at=recv,value=value,lag_s=(recv-ts)/1000)
-                                self.ws_error = ''
-                        delay = 1.0
-            except Exception as exc:
+                        t = float(point['timestamp'])
+                        t = t * 1000 if t < 1e12 else t
+                        if start*1000 <= t < (start+300)*1000 and t <= now_ms+2000 and 1000 < float(point['value']) < 10_000_000:
+                            return t
+                    except (ValueError, KeyError, TypeError, OverflowError):
+                        pass
+                    return -1
+                now_ms = time.time()*1000
+                last = max(series, key=point_time)
+                if point_time(last) < 0:
+                    raise ValueError('Sin muestra válida de la ronda')
+                if not isinstance(last, dict) or last.get('value') is None or last.get('timestamp') is None:
+                    raise ValueError(f'punto inválido: {last!r}')
+                value = float(last['value'])
+                series_ts = float(last['timestamp'])
+                if series_ts < 1e12:
+                    series_ts *= 1000.0
+                if not (1000.0 < value < 10_000_000.0):
+                    raise ValueError(f'value fuera de rango: {value}')
+                if not start * 1000 <= series_ts < (start + 300) * 1000:
+                    raise ValueError(f'timestamp de otra ronda: {series_ts}')
+                recv_ms = time.time() * 1000.0
+                lag_s = (recv_ms - series_ts) / 1000.0
+                if lag_s < -2 or self._round_start(recv_ms / 1000) != start:
+                    continue
                 with self.lock:
-                    self.ws_error = str(exc)[:160]
-                self._log(f'RTDS error: {exc}; reconexión en {delay}s')
-            finally:
-                if ws is not None:
-                    try: ws.close()
-                    except Exception: pass
-            time.sleep(delay)
-            delay = min(30,delay*2)
+                    prev = self.oracle
+                    # Conservar siempre el último punto oficial; actualizar si hay tick nuevo
+                    if (
+                        prev is None
+                        or series_ts > prev.get('timestamp', 0)
+                    ):
+                        self.oracle = {
+                            'symbol': 'btc/usd',
+                            'timestamp': series_ts,
+                            'received_at': recv_ms,
+                            'value': value,
+                            'lag_s': lag_s,
+                        }
+                        self.ws_error = ''
+                        if time.time() - self._last_log > 20:
+                            self._log(f'BTC oficial value={value} series_ts={series_ts} lag={lag_s:.2f}s')
+                            self._last_log = time.time()
+            except Exception as exc:
+                msg = f'PriceHistory: {exc}'
+                # NO borrar self.oracle: se mantiene el último precio con su timestamp original
+                with self.lock:
+                    if self.oracle is None:
+                        self.ws_error = msg[:160]
+                if time.time() - self._last_log > 12:
+                    self._log(msg)
+                    self._last_log = time.time()
+            time.sleep(0.5)
 
     def snapshot(self):
         with self.lock:
@@ -1415,7 +1436,7 @@ def get_net_component():
 
 
 
-import os, copy, math, sqlite3, secrets, logging
+import os, copy, math, sqlite3, secrets
 from zoneinfo import ZoneInfo
 from collections import deque
 
@@ -1427,7 +1448,6 @@ class PaperEngine:
         self.db=sqlite3.connect(path/'jc_paper_net_500_v1.sqlite3',check_same_thread=False); self.db.execute('CREATE TABLE IF NOT EXISTS state (id INTEGER PRIMARY KEY, payload TEXT NOT NULL)'); row=self.db.execute('SELECT payload FROM state WHERE id=1').fetchone()
         if row:self.state.update(json.loads(row[0]))
         self.intent=None
-        self.http_local=threading.local()
         self.bootToken=secrets.token_hex(16)
         self.state["botRunning"]=False
         self.save()
@@ -1438,8 +1458,7 @@ class PaperEngine:
             self.storageError=''
         except Exception as e:self.storageError='Error guardando: '+str(e);self.state['botRunning']=False
     def coinbase(self):
-        import websocket, logging
-        delay=2
+        import websocket
         while True:
             ws=None
             try:
@@ -1448,13 +1467,10 @@ class PaperEngine:
                     for r in rows[:40]:self.candle.setdefault(int(r[0])//60,float(r[4]))
             except Exception:pass
             try:
-                ws=websocket.create_connection('wss://ws-feed.exchange.coinbase.com',timeout=30);ws.send(json.dumps(dict(type='subscribe',product_ids=['BTC-USD'],channels=['level2_batch','matches','heartbeat'])))
+                ws=websocket.create_connection('wss://ws-feed.exchange.coinbase.com',timeout=10);ws.send(json.dumps(dict(type='subscribe',product_ids=['BTC-USD'],channels=['level2_batch','matches'])))
                 with self.lock:self.bids={};self.asks={};self.bookAt=0
                 while True:
                     m=json.loads(ws.recv());now=time.time()
-                    if m.get('type')=='error':raise RuntimeError(str(m))
-                    if m.get('type') in ('heartbeat','snapshot','match','l2update'):
-                        delay=2
                     with self.lock:
                         if m.get('type')=='snapshot':self.bids={float(p):float(q) for p,q in m['bids']};self.asks={float(p):float(q) for p,q in m['asks']};self.bookAt=now
                         elif m.get('type')=='l2update':
@@ -1468,26 +1484,21 @@ class PaperEngine:
                         while self.trades and self.trades[0][0]<now-30:self.trades.popleft()
                         while self.samples and self.samples[0][0]<now-60:self.samples.popleft()
                         self.candle=dict(sorted(self.candle.items())[-40:])
-            except Exception as exc:
-                logging.getLogger('jc.feed').warning('Coinbase reconnect: %s',exc)
+            except Exception:
                 with self.lock:self.bookAt=0
             finally:
                 if ws:
                     try:ws.close()
                     except Exception:pass
-            time.sleep(delay)
-            delay=min(30,delay*2)
-    def get(self,url,**params):
-        session=getattr(self.http_local,'session',None)
-        if session is None:
-            session=self.http_local.session=requests.Session()
-        r=session.get(url,params=params,timeout=(3,5));r.raise_for_status();return r.json()
+            time.sleep(2)
+    @staticmethod
+    def get(url,**params):
+        r=requests.get(url,params=params,timeout=5);r.raise_for_status();return r.json()
     @staticmethod
     def parse(v):return json.loads(v) if isinstance(v,str) else v
     def loop(self):
         from concurrent.futures import ThreadPoolExecutor
         pool=ThreadPoolExecutor(max_workers=2)
-        delay=.5
         while True:
             try:
                 start=int(time.time())//300*300;slug='btc-updown-5m-'+str(start)
@@ -1517,25 +1528,9 @@ class PaperEngine:
                 with self.lock:
                     if int(time.time())//300*300!=start:continue
                     self.rollover(start);self.quotes=quotes;self.polyAt=min(time.time(),*(q['at'] for q in quotes.values()));self.cycle(start)
-                delay=.5
             except Exception as e:
-                logging.getLogger('jc.feed').warning('Polymarket polling: %s', e)
-                with self.lock:
-                    current_start=int(time.time())//300*300
-                    self.rollover(current_start)
-                    self.error=str(e)[:100]
-                    self.entryStatus=self.error
-                    self.intent=None
-                    # Keep the actual last successful timestamp; never renew stale data.
-                    # A transient HTTP failure does not invalidate a still-fresh book.
-                    if (not self.market or self.market['slug']!=f'btc-updown-5m-{current_start}'
-                            or not 0<=time.time()-self.polyAt<5):
-                        self.signal=None
-                delay=min(8,max(1,delay*2))
-                if getattr(getattr(e,'response',None),'status_code',None)==429:
-                    try:delay=max(delay,min(60,float(e.response.headers.get('Retry-After',5))))
-                    except (ValueError,TypeError):pass
-            time.sleep(delay)
+                with self.lock:self.error=str(e)[:100];self.signal=None;self.polyAt=0;self.intent=None
+            time.sleep(.5)
     def rollover(self,start):
         s=self.state;p=s['activePos'];changed=False
         if p and p['round']<start:
@@ -1854,8 +1849,6 @@ class PaperEngine:
                 source='Sin datos oficiales'
             books_ok = bool(self.market and self.market['slug'] == 'btc-updown-5m-'+str(int(now_ts)//300*300)
                             and 0 <= now_ts-self.polyAt < 5 and all(k in self.quotes for k in ('UP','DOWN')))
-            if not books_ok:
-                self.signal=None
             mark=None
             if p and books_ok and p['slug']==self.market['slug']:
                 sale=self.fill(self.quotes[p['direction']]['bids'],p['rate'],quantity=p['contracts'])
