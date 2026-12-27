@@ -352,7 +352,7 @@ HTML_APP = r"""<!DOCTYPE html>
               JC 5M EDGE
             </h1>
             <p class="font-mono-tech text-[10px] sm:text-xs tracking-[0.18em] text-[#cbd5e1] mt-1">
-              AUTOMATED 5M POLYMARKET BTC · BRAIN V2 · 70R
+              AUTOMATED 5M POLYMARKET BTC · BRAIN V2 · 70S
             </p>
           </div>
         </div>
@@ -1775,6 +1775,13 @@ class PaperEngine:
                 and abs(dist)>=margin*0.5 and alignment*directional>=DEAD_HOLD
                 and alignment*strength>=DEAD_HOLD):
             raw_dir=leader
+        # La primera señal puede anticipar el cruce. Para invertir una
+        # señal confirmada, exigir que el precio oficial acompañe el giro
+        # en ambas observaciones, sin contar dos veces la misma publicación.
+        previous=s.get('radarConfirmed') or {}
+        if (previous.get('start')==start and raw_dir and raw_dir!=previous['side']
+                and (dist==0 or raw_dir!=leader)):
+            raw_dir=None
         if raw_dir is None:
             self.dir_confirm=0
             self.last_candidate=self.last_confirmed_dir=None
@@ -1801,6 +1808,10 @@ class PaperEngine:
         # El radar conserva la decisión por ronda. Ninguna lectura guardada
         # se utiliza para confirmar una nueva señal ni para crear una orden.
         self.radar_live=None
+        if not direction and previous.get('start')==start:
+            prior=previous['side']
+            signed_strength=strength if prior=='UP' else -strength
+            self.radar_live=(prior,math.floor(50+50*signed_strength+.5))
         if direction:
             record=dict(start=start,side=direction)
             if s.get('radarConfirmed')!=record:
@@ -2036,8 +2047,8 @@ class PaperEngine:
         fresh=valid and books_ok and now-self.tradeAt<5 and now-self.bookAt<5 and bool(self.signal)
         if fresh and self.radar_live and self.radar_live[0]==side:
             score=self.radar_live[1]
-            return dict(direction=side,score=score,label=f'{side} · SCORE {score}',ind=self.signal['ind'],status=''),None
-        status='EN REVISIÓN' if fresh else 'SIN ACTUALIZAR'
+            return dict(direction=side,score=score,label=f'{side} · Fuerza actual {score}/100',ind=self.signal['ind'],status=''),None
+        status='SIN ACTUALIZAR'
         msg=f'Última señal confirmada · {side} · {status}'
         return dict(direction=side,score=None,status=status,label=msg,
                     ind=self.signal['ind'] if fresh else []),None
