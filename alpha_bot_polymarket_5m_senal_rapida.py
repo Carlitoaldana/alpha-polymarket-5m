@@ -1719,25 +1719,32 @@ class PaperEngine:
         # Pesos ORIGINALES del cerebro (anticipación: order flow + mom + trend + lag)
         # No es un detector de "precio sobre/bajo target".
         lag_term=clamp(dist/(12+math.sqrt(remaining)*2.2))
+        # Temprano: más peso a order flow / momentum. Tarde: más peso al lag oficial.
+        # Así salen señales tempranas sin esperar a que el target se aleje.
+        t=max(0.0, min(1.0, (300-remaining)/220.0))  # 0 al inicio → 1 cerca del final
+        w_lag=0.22+0.28*t
+        w_flow=0.28-0.10*t
+        w_mom=0.22-0.08*t
+        w_obi=0.18-0.05*t
+        w_ema=1.0-w_lag-w_flow-w_mom-w_obi
         directional=(
-            0.12*clamp(obi*2.0) +
-            0.18*flow +
-            0.15*clamp(mom/25) +
-            0.10*clamp(trend/25) +
-            0.45*lag_term
+            w_obi*clamp(obi*2.0) +
+            w_flow*flow +
+            w_mom*clamp(mom/25) +
+            w_ema*clamp(trend/25) +
+            w_lag*lag_term
         )
-        # Suavizado con inercia: no reacciona a cada tick, sí a movimientos claros.
+        # Suavizado: responde a order flow, no a cada tick de ruido.
         if self.strength_ema is None:
             self.strength_ema=directional
         else:
-            alpha_s=0.28 if abs(directional)>0.35 else 0.16
+            alpha_s=0.32 if abs(directional)>0.30 else 0.18
             self.strength_ema=self.strength_ema+alpha_s*(directional-self.strength_ema)
         strength=self.strength_ema
-        # Umbrales equilibrados: da señal con dirección clara, no baila con ruido.
-        # Anti-flip: una vez confirmada, voltear exige DEAD_FLIP + líder + soporte.
-        DEAD_ENTER=0.14
-        DEAD_HOLD=0.09
-        DEAD_FLIP=0.26
+        # Señales tempranas: umbral de entrada bajo. Anti-flip fuerte una vez confirmada.
+        DEAD_ENTER=0.10
+        DEAD_HOLD=0.07
+        DEAD_FLIP=0.24
         previous=s.get('radarConfirmed') or {}
         confirmed_side=previous['side'] if previous.get('start')==start else None
         if abs(strength)>=DEAD_ENTER:
@@ -1750,19 +1757,20 @@ class PaperEngine:
                 raw_dir=None
         else:
             raw_dir=None
-        # Evidencia actual. Con |dist| ≥ 8$ el lag oficial ya cuenta como soporte.
+        # Evidencia: order flow basta temprano; con |dist|≥6$ el lag refuerza.
         side=1 if raw_dir=='UP' else -1
         support=sum(side*x>0 for x in (dist,mom,flow,trend))
-        if abs(dist)>=8:
+        if abs(dist)>=6:
             support=max(support, 2)
-        if raw_dir and (side*directional<DEAD_HOLD*0.7 or support<2 or
-            (side*dist<0 and abs(dist)<8 and (side*mom<=0 or side*flow<=0 or
-             abs(dist)>abs(mom)*min(1,remaining/18)))):
+        if side*flow>0.15 or side*obi>0.12:
+            support=max(support, 2)
+        if raw_dir and (side*directional<DEAD_HOLD*0.5 or support<2 or
+            (side*dist<0 and abs(dist)<6 and side*mom<=0 and side*flow<=0)):
             raw_dir=None
         direction=None
         tick=o['timestamp']
         # Un giro contra una ventaja amplia requiere retroceso oficial real.
-        margin=14+2.4*math.sqrt(remaining)
+        margin=12+2.2*math.sqrt(remaining)
         leader='UP' if dist>0 else 'DOWN'
         while self.official_moves and tick-self.official_moves[0][0]>18000:
             self.official_moves.popleft()
@@ -1771,32 +1779,30 @@ class PaperEngine:
         if (self.view_round==start and self.view_side==leader and abs(dist)>=margin
                 and raw_dir and raw_dir!=leader):
             peak=max(x*(1 if dist>0 else -1) for _,x in self.official_moves)
-            if peak-abs(dist)<margin*0.55:
+            if peak-abs(dist)<margin*0.5:
                 raw_dir=None
         # Mantener la decisión mientras la ventaja y la fuerza sigan alineadas.
         alignment=1 if leader=='UP' else -1
         if (raw_dir is None and self.view_round==start and self.view_side==leader
-                and abs(dist)>=margin*0.45 and alignment*directional>=DEAD_HOLD
+                and abs(dist)>=margin*0.4 and alignment*directional>=DEAD_HOLD
                 and alignment*strength>=DEAD_HOLD):
             raw_dir=leader
-        # Señal YA confirmada en esta ronda: no se voltea por ruido.
-        # Solo se permite candidata de giro si strength supera DEAD_FLIP, el líder
-        # oficial acompaña y hay soporte de al menos 3 de 4 indicadores.
+        # Señal YA confirmada: no se voltea por ruido. Solo con evidencia fuerte.
         if confirmed_side and raw_dir and raw_dir!=confirmed_side:
             flip_side=1 if raw_dir=='UP' else -1
             flip_support=sum(flip_side*x>0 for x in (dist,mom,flow,trend))
             strong_enough=abs(strength)>=DEAD_FLIP and flip_side*strength>0
-            leader_agrees=(raw_dir==leader and abs(dist)>=margin*0.35)
+            leader_agrees=(raw_dir==leader and abs(dist)>=margin*0.3)
             if not (strong_enough and leader_agrees and flip_support>=3):
                 raw_dir=None
         if confirmed_side and raw_dir and raw_dir!=confirmed_side and (dist==0 or raw_dir!=leader):
             raw_dir=None
-        # Confirmación: 3 lecturas independientes (tick oracle + trade distintos).
-        NEED_CONFIRM=3
+        # Confirmación rápida (2 lecturas) para señales tempranas.
+        # El anti-flip de arriba evita que luego baile.
+        NEED_CONFIRM=2
         if raw_dir is None:
             self.dir_confirm=0
             self.last_candidate=None
-            # no borramos last_confirmed_dir: sirve de ancla de hold
         elif raw_dir!=self.last_candidate:
             self.last_candidate=raw_dir
             self.dir_confirm=1
