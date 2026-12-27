@@ -888,7 +888,7 @@ HTML_APP = r"""<!DOCTYPE html>
       $('trialStatus').textContent=(v.test500?roundHistoryData.length+' / 500 cierres':'Fin por meta')+' · Disponible $'+f.available.toFixed(2)+' · '+v.pendingPositions.length+' pendientes';
       $('roundIdBadge').textContent='BTC-5M '+roundLabel(roundNumber);
       // Conexión (feedAlive) ≠ vigencia del precio (btcFresh)
-      const feedOk = f.feedAlive !== false && !f.error;
+      const feedOk = f.feedAlive === true;
       if (feedOk) {
         $('feedLatency').textContent = f.btcFresh ? 'Servidor activo' : 'Servidor activo · BTC sin tick nuevo';
         $('feedDot').style.background = f.btcFresh ? '#00e5a0' : '#ffb830';
@@ -917,7 +917,7 @@ HTML_APP = r"""<!DOCTYPE html>
       $('connStatusBanner').innerHTML = checks.map(([name,ok,value]) =>
         '<div>'+name+' · <strong style="color:'+(ok?'#00e5a0':'#ffb830')+'">'+
         (ok ? (value == null ? 'OK' : '$'+Number(value).toFixed(2)) : 'PENDIENTE')+'</strong></div>').join('');
-      $('connHelperText').textContent=ready?'Datos públicos disponibles.':(feedOk && !f.btcFresh ? 'Conexión OK · esperando tick BTC vigente para nuevas compras.' : 'Esperando datos vigentes.');
+      $('connHelperText').textContent=ready?'Datos públicos disponibles.':(feedOk && !f.btcFresh ? 'Conexión OK · esperando tick BTC para actualizar la señal.' : 'Esperando datos vigentes.');
       if(checkRequested && f.ack===checkRequested){
         checkRequested=null;
         showToast($('connHelperText').textContent);
@@ -1506,7 +1506,6 @@ class PaperEngine:
         self.intent=None
         self.official_moves=deque()
         self.view_side=None; self.view_round=None
-        self.radar_live=None
         self.bootToken=secrets.token_hex(16)
         self.state["botRunning"]=False
         self.save()
@@ -1560,17 +1559,12 @@ class PaperEngine:
         from concurrent.futures import ThreadPoolExecutor
         pool=ThreadPoolExecutor(max_workers=2)
         while True:
+            start=int(time.time())//300*300;slug='btc-updown-5m-'+str(start)
+            quotes=None
             try:
-                start=int(time.time())//300*300;slug='btc-updown-5m-'+str(start)
                 if not self.market or self.market['slug']!=slug:
                     markets=self.get('https://gamma-api.polymarket.com/markets',slug=slug)
-                    if not markets:
-                        with self.lock:
-                            self.error='Mercado 5m aún no disponible'
-                            self.signal=None
-                            self.polyAt=0
-                        time.sleep(2)
-                        continue
+                    if not markets:raise ValueError('Mercado 5m aún no disponible')
                     m=markets[0]
                     if not m.get('acceptingOrders'):raise ValueError('Mercado cerrado')
                     ids=dict(zip([x.upper() for x in self.parse(m['outcomes'])],self.parse(m['clobTokenIds'])))
@@ -1578,18 +1572,33 @@ class PaperEngine:
                     rate=self.terms(m)
                     with self.lock:self.market=dict(slug=slug,ids=ids,rate=rate,minimum=float(m['orderMinSize']));self.polyAt=0
                 tasks={d:pool.submit(self.get,'https://clob.polymarket.com/book',token_id=t) for d,t in self.market['ids'].items()}
-                quotes={}
+                fetched={}
                 for d,task in tasks.items():
                     b=task.result()
                     if str(b['asset_id'])!=str(self.market['ids'][d]):raise ValueError('Token incorrecto')
-                    quotes[d]=self.book(b)
-                if any(not -1<=time.time()-q['at']<5 or q['at']<start for q in quotes.values()):
+                    fetched[d]=self.book(b)
+                if any(not -1<=time.time()-q['at']<5 or q['at']<start for q in fetched.values()):
                     raise ValueError('Esperando libros vigentes')
-                with self.lock:
-                    if int(time.time())//300*300!=start:continue
-                    self.rollover(start);self.quotes=quotes;self.polyAt=min(time.time(),*(q['at'] for q in quotes.values()));self.cycle(start)
-            except Exception as e:
-                with self.lock:self.error=str(e)[:100];self.signal=None;self.polyAt=0;self.reset_confirmation()
+                quotes=fetched
+            except Exception:
+                # Una caída del libro impide ejecutar, pero no borra la señal.
+                pass
+            with self.lock:
+                current=int(time.time())//300*300
+                self.rollover(current)
+                if quotes is not None and current==start:
+                    self.quotes=quotes
+                    self.polyAt=min(time.time(),*(q['at'] for q in quotes.values()))
+                else:
+                    self.polyAt=0
+                    self.intent=None
+                try:
+                    self.cycle(current)
+                except Exception as e:
+                    self.error=str(e)[:100]
+                    self.entryStatus=self.error
+                    self.signal=None
+                    self.intent=None
             time.sleep(.5)
     def rollover(self,start):
         s=self.state;p=s['activePos'];changed=False
@@ -1603,7 +1612,6 @@ class PaperEngine:
             s.update(roundNumber=start,entriesThisRound=0,locked=None)
             self.obi_filtered=None;self.obi_at=0
             self.strength_ema=None;self.dir_confirm=0;self.last_candidate=None;self.last_confirmed_dir=None
-            self.radar_live=None
             s.pop('radarConfirmed',None)
             self.official_moves.clear()
             self.view_side=None; self.view_round=start
@@ -1659,13 +1667,22 @@ class PaperEngine:
     def reset_confirmation(self):
         self.last_candidate=self.last_confirmed_dir=self.strength_ema=None
         self.dir_confirm=0
-        self.intent=None
         self.confirm_tick=self.confirm_trade=0
 
     def cycle(self,start):
-        self.rollover(start);s=self.state;s['locked']=None;now=time.time();f=self.feed.snapshot();pos=s['activePos'];self.error='';self.signal=None;self.entryStatus='Esperando señal del cerebro'
-        if pos and pos['slug']==self.market['slug']:
+        self.rollover(start)
+        s=self.state;now=time.time();f=self.feed.snapshot();pos=s['activePos']
+        self.error='';self.signal=None
+        if (pos and self.market and pos['slug']==self.market['slug']
+                and 0<=now-self.polyAt<5 and pos['direction'] in self.quotes):
             self.handle_exit(pos,now)
+        self.update_signal(start,now,f)
+        # Una señal emitida queda activa para compras hasta el final de su ronda.
+        # La vigencia de los libros de ejecución se verifica en try_entry.
+        self.try_entry(start,now)
+
+    def update_signal(self,start,now,f):
+        s=self.state
         o=f['oracle']
         # Libro de órdenes / muestras: independientes del lag del BTC para no apagar el radar
         book_ok = now-self.bookAt<5 and now-self.tradeAt<5 and f['start']==start and f['target'] and len(self.samples)>1 and self.samples[0][0]<now-10 and len(self.candle)>=2 and self.bookAt>=start and start<=now<start+300
@@ -1680,7 +1697,7 @@ class PaperEngine:
             self.error=f['error'] or 'Esperando precio oficial BTC'
             self.entryStatus=self.error
             return
-        # Vigencia para entradas: Chainlink TWAP 60s tiene lag natural ~5–15s entre publicaciones.
+        # Vigencia para recalcular el cerebro: TWAP 60s tiene lag natural entre publicaciones.
         # No es desconexión. Solo se considera no vigente si el lag supera la banda del TWAP
         # o el tick está atascado / el poll no refresca received_at.
         btc_age = now - o['timestamp'] / 1000
@@ -1826,43 +1843,22 @@ class PaperEngine:
             self.view_side=direction
         confidence=math.floor(50+50*abs(strength)+.5) if direction else None
         hold_score=None
-        # Radar: una vez confirmada en la ronda, UI y candidato se anclan a ese lado.
-        self.radar_live=None
-        if direction:
-            record=dict(start=start,side=direction)
+        # La última lectura válida del radar pertenece a esta ronda, no al feed.
+        # Guardar dirección y fuerza juntas; las esperas de datos no borran este registro.
+        radar_side, radar_score = direction, confidence
+        if not direction and confirmed_side:
+            signed_strength=strength if confirmed_side=='UP' else -strength
+            hold_score=math.floor(50+50*max(0.0,signed_strength)+.5)
+            radar_side, radar_score = confirmed_side, hold_score
+        if radar_side and radar_score is not None:
+            record=dict(start=start,side=radar_side,score=radar_score)
             if s.get('radarConfirmed')!=record:
                 s['radarConfirmed']=record
                 self.save()
-            self.radar_live=(direction,confidence)
-        elif confirmed_side:
-            signed_strength=strength if confirmed_side=='UP' else -strength
-            hold_score=math.floor(50+50*max(0.0,signed_strength)+.5)
-            self.radar_live=(confirmed_side,hold_score)
-            if not direction and abs(strength)>=DEAD_HOLD and (
-                    (confirmed_side=='UP' and strength>=0) or (confirmed_side=='DOWN' and strength<=0)):
-                direction=confirmed_side
-                confidence=hold_score
-        candidate=direction if btc_fresh else None
-        if not candidate or (self.intent and self.intent['direction']!=candidate):
-            self.intent=None
-        position=s['activePos']
-        d=position['direction'] if position else candidate
-        s['locked']=d
-        if d and btc_fresh:
-            if direction and d==direction and confidence is not None:
-                score=confidence
-            elif confirmed_side and d==confirmed_side and hold_score is not None:
-                score=hold_score
-            else:
-                score=None
-        else:
-            score=None
-        if position:
-            label=f"POSICIÓN {d}"
-        elif candidate:
-            label=f"{d} · SCORE {score} · ASK {self.quotes[d]['ask']:.1f}¢"
-        else:
-            label="ESPERA · Confirmando dirección" if raw_dir else "ESPERA · Sin dirección clara"
+        record=s.get('radarConfirmed') or {}
+        d=record.get('side') if record.get('start')==start else None
+        score=record.get('score') if d else None
+        label=f"{d} · Fuerza {score}/100" if d else "Esperando señal del cerebro"
         self.signal=dict(direction=d,score=score,label=label,ind=[
             ['Obi',f'{50+50*obi:.1f}% BIDS',obi],
             ['Cvd',f'${cvd:.0f}',flow],
@@ -1870,15 +1866,6 @@ class PaperEngine:
             ['Ema','ALCISTA' if trend>=0 else 'BAJISTA',clamp(trend/25)],
             ['Lag',f'{dist:.2f}$',lag_term]
         ])
-        # Compras solo con TWAP vigente. Feed vivo ≠ tick usable.
-        if btc_fresh:
-            self.error=''
-            self.try_entry(start, now, candidate)
-        else:
-            self.intent=None
-            if not self.error:
-                self.error=''
-            self.entryStatus='BTC TWAP no vigente · sin nuevas compras'
     @staticmethod
     def terms(m):
         if m.get('feesEnabled') is False:
@@ -1932,8 +1919,14 @@ class PaperEngine:
         pct=100 if not left else min(99.99,max(0,round(100*(1-left/s['metaBalance']),2)))
         return dict(remaining=left,percent=pct,reached=not left)
 
-    def try_entry(self,start,now,candidate):
-        s=self.state; d=candidate; q=self.quotes.get(d,{})
+    def try_entry(self,start,now):
+        s=self.state;record=s.get('radarConfirmed') or {}
+        d=record.get('side') if record.get('start')==start else None
+        score=record.get('score') if d else None
+        if score is None:d=None
+        s['locked']=s['activePos']['direction'] if s['activePos'] else d
+        if self.intent and self.intent['direction']!=d:self.intent=None
+        q=self.quotes.get(d,{})
         stake=round(s['assignedCapital']*s['stakePct']/100,2)
         price=q.get('ask',100)
         if s['activePos']:status='Posición abierta'
@@ -1942,21 +1935,18 @@ class PaperEngine:
         elif s['test500'] and len(s['history'])+len(s['pendingPositions'])>=500:status='Prueba de 500 · esperando cierres' if s['pendingPositions'] else 'Prueba completada'
         elif not s['test500'] and self.goal_progress()['reached']:status='Meta de ganancias alcanzada'
         elif s['entriesThisRound']>=s['maxEntriesPerRound']:status='Máximo de entradas de esta ronda alcanzado'
-        elif self.signal is None or d not in ('UP','DOWN'):status=self.signal['label'] if self.signal else 'Esperando señal del cerebro'
-        elif not self.market or self.market['slug']!=f'btc-updown-5m-{start}' or not 0<=now-self.polyAt<5:status='Esperando cotización vigente'
+        elif d not in ('UP','DOWN'):status='Esperando señal del cerebro'
+        elif not self.market or self.market['slug']!=f'btc-updown-5m-{start}' or not 0<=now-self.polyAt<5 or not q:status='Esperando cotización vigente'
         elif start+300-now<=5:status='Ronda por finalizar'
         elif not 0<price<100 or price>s['maxEntryPriceCents'] or price>=s['takeProfitCents']:status=f"Esperando precio de entrada · {d} {price:.1f}¢ · límite {s['maxEntryPriceCents']}¢"
         elif not 0<stake<=self.available():status='Saldo insuficiente para la apuesta'
         else:
             if self.intent is None:
-                self.intent=dict(at=now,ref=price,score=self.signal['score'],direction=d)
+                self.intent=dict(at=now,ref=price,score=score,direction=d)
             order=self.intent
             if order['direction']!=d or now-order['at']>5:
                 self.intent=None
                 self.entryStatus='Renovando cotización'
-                return
-            if self.signal['direction']!=d or s['locked']!=d:
-                self.entryStatus='Confirmando señal'
                 return
             if min(now,q['at'])<order['at']+.5:
                 self.entryStatus='Confirmando precio'
@@ -1972,7 +1962,7 @@ class PaperEngine:
                 entryCents=avg,stopCents=avg*(1-s['stopLossPct']/100) if s['stopLossPct'] else 0,
                 targetCents=s['takeProfitCents'],stakeUsd=round(fill['gross']+fill['fee'],6),
                 contracts=fill['qty'],currentCents=q['bid'],openTime=self.clock('%H:%M:%S'),
-                rate=rate,buyFee=fill['fee'],principal=fill['gross'],signalScore=self.signal['score'],
+                rate=rate,buyFee=fill['fee'],principal=fill['gross'],signalScore=score,
                 ref=order['ref'],delayMs=round(1000*(now-order['at'])),opened=now,limit=s['maxEntryPriceCents'],budget=stake)
             s['entriesThisRound']+=1;self.save()
             self.entryStatus=self.storageError or f'Compra {d} · {avg:.2f}¢'
@@ -2061,7 +2051,7 @@ class PaperEngine:
                 else:self.notice='Ajustes inválidos. Revisa los valores.'
             else:self.notice='Pausa el bot y cierra la posición antes de cambiar ajustes' if a=='config' else 'Orden no disponible'
             self.ack=c.get('id')
-    def display_signal(self,now,f,books_ok):
+    def display_signal(self,now,f):
         start=int(now)//300*300
         if self.state['roundNumber']!=start:
             return None,None
@@ -2076,14 +2066,17 @@ class PaperEngine:
                    start<=o['timestamp']/1000<start+300 and
                    -2<=now-o['timestamp']/1000<min(12,left/2) and
                    now-o.get('received_at',0)/1000<5 and not f.get('tick_stuck'))
-        fresh=valid and books_ok and now-self.tradeAt<5 and now-self.bookAt<5 and bool(self.signal)
-        if fresh and self.radar_live and self.radar_live[0]==side:
-            score=self.radar_live[1]
-            return dict(direction=side,score=score,label=f'{side} · Fuerza actual {score}/100',ind=self.signal['ind'],status=''),None
-        status='SIN ACTUALIZAR'
-        msg=f'Última señal confirmada · {side} · {status}'
-        return dict(direction=side,score=None,status=status,label=msg,
-                    ind=self.signal['ind'] if fresh else []),None
+        fresh=valid and now-self.tradeAt<5 and now-self.bookAt<5 and bool(self.signal)
+        score=record.get('score')
+        # No inventar un porcentaje al abrir una BD de una versión antigua.
+        # Desde la primera lectura válida, conservarlo hasta el cambio de ronda.
+        if fresh and score is not None:
+            return dict(direction=side,score=score,label=f'{side} · Fuerza actual {score}/100',
+                        ind=self.signal['ind'],status=''),None
+        msg=f'Última señal confirmada · {side}'
+        if score is not None:
+            msg+=f' · Fuerza {score}/100'
+        return dict(direction=side,score=score,status='ÚLTIMA LECTURA',label=msg,ind=[]),None
 
     def pressure_up(self):
         if time.time()-self.bookAt>=5 or not self.bids or not self.asks: return None
@@ -2131,13 +2124,13 @@ class PaperEngine:
             if p and books_ok and p['slug']==self.market['slug']:
                 sale=self.fill(self.quotes[p['direction']]['bids'],p['rate'],quantity=p['contracts'])
                 if sale:mark=dict(bid=sale['avg'],net=round(sale['gross']-sale['fee']-p['stakeUsd'],6))
-            visible,explanation=self.display_signal(now_ts,f,books_ok)
+            visible,explanation=self.display_signal(now_ts,f)
             return dict(
                 mark=mark, available=self.available(), spot=spot, goal=self.goal_progress(),
                 booksOk=books_ok, coinbaseOk=bool(0<=now_ts-self.bookAt<5 and 0<=now_ts-self.tradeAt<5),
                 bootToken=self.bootToken, pressureUp=self.pressure_up(), ack=self.ack,
                 state=copy.deepcopy(self.state), signal=visible,
-                entryStatus=explanation or (self.entryStatus if self.polyAt else (self.error or self.entryStatus)),
+                entryStatus=explanation or self.entryStatus,
                 error=motor_error, storageError=self.storageError, notice=self.notice,
                 btc=btc_val, btcFresh=fresh, feedAlive=feed_alive, source=source, btcLag=lag,
                 target=f['target'] if f['start']==int(now_ts)//300*300 else None,
