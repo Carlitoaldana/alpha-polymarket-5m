@@ -1726,19 +1726,18 @@ class PaperEngine:
             0.10*clamp(trend/25) +
             0.45*lag_term
         )
-        # Suavizado más pesado: la señal no debe reaccionar a cada tick de ruido.
+        # Suavizado con inercia: no reacciona a cada tick, sí a movimientos claros.
         if self.strength_ema is None:
             self.strength_ema=directional
         else:
-            # alpha bajo = más inercia. Solo acelera un poco en movimientos fuertes y claros.
-            alpha_s=0.22 if abs(directional)>0.40 else 0.12
+            alpha_s=0.28 if abs(directional)>0.35 else 0.16
             self.strength_ema=self.strength_ema+alpha_s*(directional-self.strength_ema)
         strength=self.strength_ema
-        # Umbrales endurecidos: entrada más exigente + hold amplio para no bailar.
-        # Una señal confirmada se mantiene en zona gris; el giro exige evidencia fuerte.
-        DEAD_ENTER=0.22
-        DEAD_HOLD=0.14
-        DEAD_FLIP=0.32   # para voltear una señal YA confirmada hace falta mucho más
+        # Umbrales equilibrados: da señal con dirección clara, no baila con ruido.
+        # Anti-flip: una vez confirmada, voltear exige DEAD_FLIP + líder + soporte.
+        DEAD_ENTER=0.14
+        DEAD_HOLD=0.09
+        DEAD_FLIP=0.26
         previous=s.get('radarConfirmed') or {}
         confirmed_side=previous['side'] if previous.get('start')==start else None
         if abs(strength)>=DEAD_ENTER:
@@ -1751,11 +1750,13 @@ class PaperEngine:
                 raw_dir=None
         else:
             raw_dir=None
-        # Exigir evidencia actual (no solo el EMA suavizado).
+        # Evidencia actual. Con |dist| ≥ 8$ el lag oficial ya cuenta como soporte.
         side=1 if raw_dir=='UP' else -1
         support=sum(side*x>0 for x in (dist,mom,flow,trend))
-        if raw_dir and (side*directional<DEAD_HOLD or support<2 or
-            (side*dist<0 and (side*mom<=0 or side*flow<=0 or
+        if abs(dist)>=8:
+            support=max(support, 2)
+        if raw_dir and (side*directional<DEAD_HOLD*0.7 or support<2 or
+            (side*dist<0 and abs(dist)<8 and (side*mom<=0 or side*flow<=0 or
              abs(dist)>abs(mom)*min(1,remaining/18)))):
             raw_dir=None
         direction=None
