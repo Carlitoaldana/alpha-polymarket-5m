@@ -1726,38 +1726,42 @@ class PaperEngine:
             0.10*clamp(trend/25) +
             0.45*lag_term
         )
-        # Suavizado ligero para la dirección y el score (sin calibración estadística)
+        # Suavizado más pesado: la señal no debe reaccionar a cada tick de ruido.
         if self.strength_ema is None:
             self.strength_ema=directional
         else:
-            alpha_s=0.38 if abs(directional)>0.30 else 0.24
+            # alpha bajo = más inercia. Solo acelera un poco en movimientos fuertes y claros.
+            alpha_s=0.22 if abs(directional)>0.40 else 0.12
             self.strength_ema=self.strength_ema+alpha_s*(directional-self.strength_ema)
         strength=self.strength_ema
-        # Entrada con fundamentos (DEAD_ENTER) + hold mientras el signo se mantiene (DEAD_HOLD).
-        # No mata reversiones: el lado contrario sigue necesitando 2 confirmaciones fuera de zona.
-        DEAD_ENTER=0.12
-        DEAD_HOLD=0.08
+        # Umbrales endurecidos: entrada más exigente + hold amplio para no bailar.
+        # Una señal confirmada se mantiene en zona gris; el giro exige evidencia fuerte.
+        DEAD_ENTER=0.22
+        DEAD_HOLD=0.14
+        DEAD_FLIP=0.32   # para voltear una señal YA confirmada hace falta mucho más
+        previous=s.get('radarConfirmed') or {}
+        confirmed_side=previous['side'] if previous.get('start')==start else None
         if abs(strength)>=DEAD_ENTER:
             raw_dir='UP' if strength>0 else 'DOWN'
-        elif abs(strength)>=DEAD_HOLD and self.last_confirmed_dir:
-            # Zona gris: si el strength aún favorece la señal ya confirmada, se mantiene
-            if (strength>=0 and self.last_confirmed_dir=='UP') or (strength<=0 and self.last_confirmed_dir=='DOWN'):
-                raw_dir=self.last_confirmed_dir
+        elif abs(strength)>=DEAD_HOLD and (self.last_confirmed_dir or confirmed_side):
+            hold=self.last_confirmed_dir or confirmed_side
+            if (strength>=0 and hold=='UP') or (strength<=0 and hold=='DOWN'):
+                raw_dir=hold
             else:
                 raw_dir=None
         else:
             raw_dir=None
-        # Exigir evidencia actual, sin depender solo del promedio suavizado.
+        # Exigir evidencia actual (no solo el EMA suavizado).
         side=1 if raw_dir=='UP' else -1
         support=sum(side*x>0 for x in (dist,mom,flow,trend))
-        if (side*directional<DEAD_HOLD or support<2 or
+        if raw_dir and (side*directional<DEAD_HOLD or support<2 or
             (side*dist<0 and (side*mom<=0 or side*flow<=0 or
              abs(dist)>abs(mom)*min(1,remaining/18)))):
             raw_dir=None
         direction=None
         tick=o['timestamp']
-        # Un giro contra una ventaja amplia requiere retroceso oficial.
-        margin=12+2.2*math.sqrt(remaining)
+        # Un giro contra una ventaja amplia requiere retroceso oficial real.
+        margin=14+2.4*math.sqrt(remaining)
         leader='UP' if dist>0 else 'DOWN'
         while self.official_moves and tick-self.official_moves[0][0]>18000:
             self.official_moves.popleft()
@@ -1766,65 +1770,86 @@ class PaperEngine:
         if (self.view_round==start and self.view_side==leader and abs(dist)>=margin
                 and raw_dir and raw_dir!=leader):
             peak=max(x*(1 if dist>0 else -1) for _,x in self.official_moves)
-            if peak-abs(dist)<margin*0.5:
+            if peak-abs(dist)<margin*0.55:
                 raw_dir=None
         # Mantener la decisión mientras la ventaja y la fuerza sigan alineadas.
-        # Tras un corte se requieren de nuevo dos lecturas independientes.
         alignment=1 if leader=='UP' else -1
         if (raw_dir is None and self.view_round==start and self.view_side==leader
-                and abs(dist)>=margin*0.5 and alignment*directional>=DEAD_HOLD
+                and abs(dist)>=margin*0.45 and alignment*directional>=DEAD_HOLD
                 and alignment*strength>=DEAD_HOLD):
             raw_dir=leader
-        # La primera señal puede anticipar el cruce. Para invertir una
-        # señal confirmada, exigir que el precio oficial acompañe el giro
-        # en ambas observaciones, sin contar dos veces la misma publicación.
-        previous=s.get('radarConfirmed') or {}
-        if (previous.get('start')==start and raw_dir and raw_dir!=previous['side']
-                and (dist==0 or raw_dir!=leader)):
+        # Señal YA confirmada en esta ronda: no se voltea por ruido.
+        # Solo se permite candidata de giro si strength supera DEAD_FLIP, el líder
+        # oficial acompaña y hay soporte de al menos 3 de 4 indicadores.
+        if confirmed_side and raw_dir and raw_dir!=confirmed_side:
+            flip_side=1 if raw_dir=='UP' else -1
+            flip_support=sum(flip_side*x>0 for x in (dist,mom,flow,trend))
+            strong_enough=abs(strength)>=DEAD_FLIP and flip_side*strength>0
+            leader_agrees=(raw_dir==leader and abs(dist)>=margin*0.35)
+            if not (strong_enough and leader_agrees and flip_support>=3):
+                raw_dir=None
+        if confirmed_side and raw_dir and raw_dir!=confirmed_side and (dist==0 or raw_dir!=leader):
             raw_dir=None
+        # Confirmación: 3 lecturas independientes (tick oracle + trade distintos).
+        NEED_CONFIRM=3
         if raw_dir is None:
             self.dir_confirm=0
-            self.last_candidate=self.last_confirmed_dir=None
+            self.last_candidate=None
+            # no borramos last_confirmed_dir: sirve de ancla de hold
         elif raw_dir!=self.last_candidate:
             self.last_candidate=raw_dir
-            self.last_confirmed_dir=None
             self.dir_confirm=1
             self.confirm_tick=tick
             self.confirm_trade=self.tradeAt
-        elif tick>self.confirm_tick and self.tradeAt>self.confirm_trade:
-            self.dir_confirm=2
+        elif self.dir_confirm<NEED_CONFIRM and tick>self.confirm_tick and self.tradeAt>self.confirm_trade:
+            self.dir_confirm+=1
+            self.confirm_tick=tick
+            self.confirm_trade=self.tradeAt
+            if self.dir_confirm>=NEED_CONFIRM:
+                direction=raw_dir
+        elif self.dir_confirm>=NEED_CONFIRM and raw_dir==self.last_candidate:
             direction=raw_dir
-        elif self.dir_confirm==2 and tick==self.confirm_tick:
-            self.reset_confirmation()
         if self.view_round!=start:
             self.view_side=None
             self.view_round=start
-        if self.view_side and (leader!=self.view_side or abs(dist)<margin*0.5):
+        if self.view_side and (leader!=self.view_side or abs(dist)<margin*0.4):
             self.view_side=None
         if direction:
             self.last_confirmed_dir=direction
             self.view_side=direction
         confidence=math.floor(50+50*abs(strength)+.5) if direction else None
-        # El radar conserva la decisión por ronda. Ninguna lectura guardada
-        # se utiliza para confirmar una nueva señal ni para crear una orden.
+        hold_score=None
+        # Radar: una vez confirmada en la ronda, UI y candidato se anclan a ese lado.
         self.radar_live=None
-        if not direction and previous.get('start')==start:
-            prior=previous['side']
-            signed_strength=strength if prior=='UP' else -strength
-            self.radar_live=(prior,math.floor(50+50*signed_strength+.5))
         if direction:
             record=dict(start=start,side=direction)
             if s.get('radarConfirmed')!=record:
                 s['radarConfirmed']=record
                 self.save()
             self.radar_live=(direction,confidence)
+        elif confirmed_side:
+            signed_strength=strength if confirmed_side=='UP' else -strength
+            hold_score=math.floor(50+50*max(0.0,signed_strength)+.5)
+            self.radar_live=(confirmed_side,hold_score)
+            if not direction and abs(strength)>=DEAD_HOLD and (
+                    (confirmed_side=='UP' and strength>=0) or (confirmed_side=='DOWN' and strength<=0)):
+                direction=confirmed_side
+                confidence=hold_score
         candidate=direction if btc_fresh else None
         if not candidate or (self.intent and self.intent['direction']!=candidate):
             self.intent=None
         position=s['activePos']
         d=position['direction'] if position else candidate
         s['locked']=d
-        score=(confidence if d==direction else (100-confidence if confidence is not None else None)) if d and btc_fresh else None
+        if d and btc_fresh:
+            if direction and d==direction and confidence is not None:
+                score=confidence
+            elif confirmed_side and d==confirmed_side and hold_score is not None:
+                score=hold_score
+            else:
+                score=None
+        else:
+            score=None
         if position:
             label=f"POSICIÓN {d}"
         elif candidate:
