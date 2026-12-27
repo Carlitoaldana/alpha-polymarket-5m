@@ -928,7 +928,8 @@ HTML_APP = r"""<!DOCTYPE html>
       if(f.signal){
         if(f.signal.direction && f.signal.score!=null)applySignalUI(f.signal.direction,f.signal.score);
         else{drawProgressArc(0,'UP');$('signalDir').textContent=f.signal.direction||'ESPERA';$('signalPercent').textContent='--';
-        document.documentElement.style.setProperty('--sig-primary','#94a3b8');$('signalPill').style.color='#94a3b8';}
+        const tint=f.signal.direction==='UP'?'#00e5a0':f.signal.direction==='DOWN'?'#ff4d5a':'#94a3b8';
+        document.documentElement.style.setProperty('--sig-primary',tint);$('signalPill').style.color=tint;}
         $('brainDecisionBadge').textContent=f.signal.label;for(const [id,val,num] of f.signal.ind){$('ind'+id+'Val').textContent=val;$('ind'+id+'Bar').style.width=Math.min(100,Math.abs(num)*100)+'%';$('ind'+id+'Bar').style.background=num>=0?'#00e5a0':'#ff4d5a';$('ind'+id+'Val').style.color=num>=0?'#00e5a0':'#ff4d5a';}}else{drawProgressArc(0,'UP');$('signalDir').textContent='ESPERA';$('signalPercent').textContent='--';$('brainDecisionBadge').textContent=f.error||'Esperando datos';for(const id of ['Obi','Cvd','Mom','Ema','Lag']){$('ind'+id+'Val').textContent='--';$('ind'+id+'Bar').style.width='0%';}}
       if(activePos){if(f.positionFresh && f.mark)updateActivePosition(f.mark);else{resetPositionUI();$('posDistanceText').textContent='Esperando precio de venta';$('openPnlCardVal').textContent='--';$('openPnlCardSub').textContent='Sin cotización vigente';$('posTag').textContent='POSICIÓN ABIERTA · SIN COTIZACIÓN VIGENTE';$('livePriceDisplay').textContent='--¢';}}else{resetPositionUI();$('posTag').textContent='SIN POSICIÓN · ESCANEANDO';$('openPnlCardVal').textContent='$0.00';$('openPnlCardSub').textContent=(f.entryStatus||f.error||'Esperando señal del cerebro');$('livePriceDisplay').textContent='--¢';}
       if(f.notice&&f.notice!==window.lastNotice){window.lastNotice=f.notice;showToast(f.notice);}
@@ -1499,6 +1500,8 @@ class PaperEngine:
         self.db=sqlite3.connect(path/'jc_paper_net_500_v1.sqlite3',check_same_thread=False); self.db.execute('CREATE TABLE IF NOT EXISTS state (id INTEGER PRIMARY KEY, payload TEXT NOT NULL)'); row=self.db.execute('SELECT payload FROM state WHERE id=1').fetchone()
         if row:self.state.update(json.loads(row[0]))
         self.intent=None
+        self.official_moves=deque()
+        self.view_side=None; self.view_round=None
         self.bootToken=secrets.token_hex(16)
         self.state["botRunning"]=False
         self.save()
@@ -1595,6 +1598,8 @@ class PaperEngine:
             s.update(roundNumber=start,entriesThisRound=0,locked=None)
             self.obi_filtered=None;self.obi_at=0
             self.strength_ema=None;self.dir_confirm=0;self.last_candidate=None;self.last_confirmed_dir=None
+            self.official_moves.clear()
+            self.view_side=None; self.view_round=start
             self.pressure_ema=None
             self.trades=deque(x for x in self.trades if start<=x[0]<start+300)
             self.samples=deque(x for x in self.samples if start<=x[0]<start+300)
@@ -1744,6 +1749,18 @@ class PaperEngine:
             raw_dir=None
         direction=None
         tick=o['timestamp']
+        # Un giro contra una ventaja amplia requiere retroceso oficial.
+        margin=12+2.2*math.sqrt(remaining)
+        leader='UP' if dist>0 else 'DOWN'
+        while self.official_moves and tick-self.official_moves[0][0]>18000:
+            self.official_moves.popleft()
+        if not self.official_moves or tick>self.official_moves[-1][0]:
+            self.official_moves.append((tick,dist))
+        if (self.view_round==start and self.view_side==leader and abs(dist)>=margin
+                and raw_dir and raw_dir!=leader):
+            peak=max(x*(1 if dist>0 else -1) for _,x in self.official_moves)
+            if peak-abs(dist)<margin*0.5:
+                raw_dir=None
         if raw_dir is None:
             self.dir_confirm=0
             self.last_candidate=self.last_confirmed_dir=None
@@ -1758,8 +1775,16 @@ class PaperEngine:
             direction=raw_dir
         elif self.dir_confirm==2 and tick==self.confirm_tick:
             self.reset_confirmation()
+        # La señal visible puede sobrevivir a una pausa en el flujo.
+        # Nunca se pasa una dirección retenida a try_entry.
+        if self.view_round!=start:
+            self.view_side=None
+            self.view_round=start
+        if self.view_side and (leader!=self.view_side or abs(dist)<margin*0.5):
+            self.view_side=None
         if direction:
             self.last_confirmed_dir=direction
+            self.view_side=direction
         confidence=math.floor(50+50*abs(strength)+.5) if direction else None
         candidate=direction if btc_fresh else None
         if not candidate or (self.intent and self.intent['direction']!=candidate):
@@ -1972,6 +1997,35 @@ class PaperEngine:
                 else:self.notice='Ajustes inválidos. Revisa los valores.'
             else:self.notice='Pausa el bot y cierra la posición antes de cambiar ajustes' if a=='config' else 'Orden no disponible'
             self.ack=c.get('id')
+    def display_signal(self,now,f,books_ok):
+        start=int(now)//300*300
+        if self.state['roundNumber']!=start:
+            return None,None
+        if self.state['activePos']:
+            return self.signal,None
+        o=f.get('oracle')
+        target=f.get('target')
+        left=start+300-now
+        valid=bool(o and target and f['start']==start and
+                   start<=o['timestamp']/1000<start+300 and
+                   -2<=now-o['timestamp']/1000<min(12,left/2) and
+                   now-o.get('received_at',0)/1000<5 and not f.get('tick_stuck'))
+        side=self.view_side if self.view_round==start else None
+        if valid and books_ok and self.signal and self.signal.get('direction'):
+            return self.signal,None
+        if not side:
+            return (self.signal if valid and books_ok else None),None
+        if not valid or not books_ok or now-self.tradeAt>=5 or now-self.bookAt>=5:
+            if o and target and f['start']==start and (o['value']-target)*(1 if side=='UP' else -1)<=0:
+                return None,None
+            msg='Última señal '+side+' · esperando datos vigentes · sin entrada'
+            return dict(direction='ÚLT. '+side,score=None,label=msg,ind=[]),msg
+        gap=(o['value']-target)*(1 if side=='UP' else -1)
+        if gap<0.5*(12+2.2*math.sqrt(left)):
+            return self.signal,None
+        msg=side+' · mantiene ventaja respecto al objetivo · entrada en pausa'
+        return dict(direction=side,score=None,label=msg,ind=(self.signal or {}).get('ind',[])),msg
+
     def pressure_up(self):
         if time.time()-self.bookAt>=5 or not self.bids or not self.asks: return None
         buy=sum(p*self.bids[p] for p in sorted(self.bids,reverse=True)[:10])
@@ -2018,12 +2072,13 @@ class PaperEngine:
             if p and books_ok and p['slug']==self.market['slug']:
                 sale=self.fill(self.quotes[p['direction']]['bids'],p['rate'],quantity=p['contracts'])
                 if sale:mark=dict(bid=sale['avg'],net=round(sale['gross']-sale['fee']-p['stakeUsd'],6))
+            visible,explanation=self.display_signal(now_ts,f,books_ok)
             return dict(
                 mark=mark, available=self.available(), spot=spot, goal=self.goal_progress(),
                 booksOk=books_ok, coinbaseOk=bool(0<=now_ts-self.bookAt<5 and 0<=now_ts-self.tradeAt<5),
                 bootToken=self.bootToken, pressureUp=self.pressure_up(), ack=self.ack,
-                state=copy.deepcopy(self.state), signal=self.signal,
-                entryStatus=(self.entryStatus if self.polyAt else (self.error or self.entryStatus)),
+                state=copy.deepcopy(self.state), signal=visible,
+                entryStatus=explanation or (self.entryStatus if self.polyAt else (self.error or self.entryStatus)),
                 error=motor_error, storageError=self.storageError, notice=self.notice,
                 btc=btc_val, btcFresh=fresh, feedAlive=feed_alive, source=source, btcLag=lag,
                 target=f['target'] if f['start']==int(now_ts)//300*300 else None,
