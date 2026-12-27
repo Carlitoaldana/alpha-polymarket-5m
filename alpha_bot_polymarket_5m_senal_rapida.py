@@ -1326,6 +1326,8 @@ class OfficialFeed:
     def oracle_loop(self):
         session = self._session()
         delay=.5
+        last_health = None
+        last_health_log = 0.0
         while True:
             try:
                 now = time.time()
@@ -1345,7 +1347,12 @@ class OfficialFeed:
                     timeout=(3, 3),
                 )
                 if r.status_code == 429:
-                    time.sleep(min(30,max(2,float(r.headers.get('Retry-After', 5)))))
+                    try:
+                        wait = min(60, max(2, float(r.headers.get('Retry-After', 5))))
+                    except (ValueError, TypeError):
+                        wait = 5
+                    self._log(f'PriceHistory HTTP 429; reintento en {wait:.1f}s')
+                    time.sleep(wait)
                     continue
                 if r.status_code != 200:
                     raise ValueError(f'HTTP {r.status_code}: {r.text[:140]}')
@@ -1380,6 +1387,11 @@ class OfficialFeed:
                 lag_s = (recv_ms - series_ts) / 1000.0
                 if lag_s < -2 or self._round_start(recv_ms / 1000) != start:
                     continue
+                health = 'vigente' if -2 <= lag_s < 12 else 'atrasado'
+                if health != last_health or time.monotonic() - last_health_log >= 30:
+                    self._log(f'PriceHistory HTTP 200 estado={health} lag={lag_s:.2f}s HTTP={r.elapsed.total_seconds():.2f}s Age={r.headers.get("Age", "-")} cache={r.headers.get("CF-Cache-Status", "-")} timestamp={series_ts}')
+                    last_health = health
+                    last_health_log = time.monotonic()
                 with self.lock:
                     prev = self.oracle
                     # Conservar siempre el último punto oficial; actualizar si hay tick nuevo
@@ -1406,9 +1418,7 @@ class OfficialFeed:
                 with self.lock:
                     if self.oracle is None:
                         self.ws_error = msg[:160]
-                if time.time() - self._last_log > 12:
-                    self._log(msg)
-                    self._last_log = time.time()
+                self._log(msg)
             time.sleep(delay)
 
     def snapshot(self):
@@ -1439,7 +1449,7 @@ def get_net_component():
 
 
 
-import os, copy, math, sqlite3, secrets
+import os, copy, math, sqlite3, secrets, logging
 from zoneinfo import ZoneInfo
 from collections import deque
 
