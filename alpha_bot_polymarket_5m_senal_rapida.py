@@ -352,7 +352,7 @@ HTML_APP = r"""<!DOCTYPE html>
               JC 5M EDGE
             </h1>
             <p class="font-mono-tech text-[10px] sm:text-xs tracking-[0.18em] text-[#cbd5e1] mt-1">
-              AUTOMATED 5M POLYMARKET BTC · BRAIN V2
+              AUTOMATED 5M POLYMARKET BTC · BRAIN V2 · 70R
             </p>
           </div>
         </div>
@@ -478,6 +478,7 @@ HTML_APP = r"""<!DOCTYPE html>
 
               <div id="signalPercent" class="font-mono-tech text-5xl sm:text-[3.4rem] font-extrabold leading-none tracking-tight mt-1.5" style="color:#f8fafc; text-shadow: 0 0 22px rgba(0,229,160,0.65);">--</div>
 
+              <div id="signalStatus" style="font-size:10px;color:#ffbf56;display:none"></div>
               <div id="roundTimer" class="font-mono-tech text-lg sm:text-xl font-extrabold tracking-[0.16em] mt-1.5 px-2.5 py-0.5 rounded bg-black/45 border border-white/10" style="color:#00e5a0;">
                 05:00
               </div>
@@ -925,8 +926,11 @@ HTML_APP = r"""<!DOCTYPE html>
       quotes=f.quotes||{};
       if(!activePos)$('openPnlCardSub').textContent=(f.entryStatus||f.error||'Esperando señal del cerebro');
       applyPressureUI(f.pressureUp);
+      const radarNote=$('signalStatus');
+      radarNote.textContent=f.signal?.status||'';
+      radarNote.style.display=radarNote.textContent?'block':'none';
       if(f.signal){
-        if(f.signal.direction && f.signal.score!=null)applySignalUI(f.signal.direction,f.signal.score);
+        if(f.signal.direction)applySignalUI(f.signal.direction,f.signal.score);
         else{drawProgressArc(0,'UP');$('signalDir').textContent=f.signal.direction||'ESPERA';$('signalPercent').textContent='--';
         const tint=f.signal.direction==='UP'?'#00e5a0':f.signal.direction==='DOWN'?'#ff4d5a':'#94a3b8';
         document.documentElement.style.setProperty('--sig-primary',tint);$('signalPill').style.color=tint;}
@@ -1097,11 +1101,11 @@ HTML_APP = r"""<!DOCTYPE html>
       const pill = document.getElementById('signalPill');
       pill.style.borderColor = isUp ? '#00e5a0' : '#ff4d5a';
       pill.style.color = isUp ? '#00e5a0' : '#ff4d5a';
-      document.getElementById('signalPercent').textContent = `${percent}%`;
+      document.getElementById('signalPercent').textContent = percent==null ? "--" : `${percent}%`;
       document.getElementById('coreRing').setAttribute('stroke', isUp ? '#00e5a0' : '#ff4d5a');
       document.getElementById('roundTimer').style.color = isUp ? '#00e5a0' : '#ff4d5a';
 
-      drawProgressArc(percent, direction);
+      drawProgressArc(percent ?? 0, direction);
     }
 
     function applyPressureUI(upPct) {
@@ -1502,6 +1506,7 @@ class PaperEngine:
         self.intent=None
         self.official_moves=deque()
         self.view_side=None; self.view_round=None
+        self.radar_live=None
         self.bootToken=secrets.token_hex(16)
         self.state["botRunning"]=False
         self.save()
@@ -1598,6 +1603,8 @@ class PaperEngine:
             s.update(roundNumber=start,entriesThisRound=0,locked=None)
             self.obi_filtered=None;self.obi_at=0
             self.strength_ema=None;self.dir_confirm=0;self.last_candidate=None;self.last_confirmed_dir=None
+            self.radar_live=None
+            s.pop('radarConfirmed',None)
             self.official_moves.clear()
             self.view_side=None; self.view_round=start
             self.pressure_ema=None
@@ -1761,6 +1768,13 @@ class PaperEngine:
             peak=max(x*(1 if dist>0 else -1) for _,x in self.official_moves)
             if peak-abs(dist)<margin*0.5:
                 raw_dir=None
+        # Mantener la decisión mientras la ventaja y la fuerza sigan alineadas.
+        # Tras un corte se requieren de nuevo dos lecturas independientes.
+        alignment=1 if leader=='UP' else -1
+        if (raw_dir is None and self.view_round==start and self.view_side==leader
+                and abs(dist)>=margin*0.5 and alignment*directional>=DEAD_HOLD
+                and alignment*strength>=DEAD_HOLD):
+            raw_dir=leader
         if raw_dir is None:
             self.dir_confirm=0
             self.last_candidate=self.last_confirmed_dir=None
@@ -1775,8 +1789,6 @@ class PaperEngine:
             direction=raw_dir
         elif self.dir_confirm==2 and tick==self.confirm_tick:
             self.reset_confirmation()
-        # La señal visible puede sobrevivir a una pausa en el flujo.
-        # Nunca se pasa una dirección retenida a try_entry.
         if self.view_round!=start:
             self.view_side=None
             self.view_round=start
@@ -1786,6 +1798,15 @@ class PaperEngine:
             self.last_confirmed_dir=direction
             self.view_side=direction
         confidence=math.floor(50+50*abs(strength)+.5) if direction else None
+        # El radar conserva la decisión por ronda. Ninguna lectura guardada
+        # se utiliza para confirmar una nueva señal ni para crear una orden.
+        self.radar_live=None
+        if direction:
+            record=dict(start=start,side=direction)
+            if s.get('radarConfirmed')!=record:
+                s['radarConfirmed']=record
+                self.save()
+            self.radar_live=(direction,confidence)
         candidate=direction if btc_fresh else None
         if not candidate or (self.intent and self.intent['direction']!=candidate):
             self.intent=None
@@ -1798,7 +1819,7 @@ class PaperEngine:
         elif candidate:
             label=f"{d} · SCORE {score} · ASK {self.quotes[d]['ask']:.1f}¢"
         else:
-            label="BTC atrasado" if not btc_fresh else "ESPERA · Empate"
+            label="ESPERA · Confirmando dirección" if raw_dir else "ESPERA · Sin dirección clara"
         self.signal=dict(direction=d,score=score,label=label,ind=[
             ['Obi',f'{50+50*obi:.1f}% BIDS',obi],
             ['Cvd',f'${cvd:.0f}',flow],
@@ -1878,10 +1899,10 @@ class PaperEngine:
         elif s['test500'] and len(s['history'])+len(s['pendingPositions'])>=500:status='Prueba de 500 · esperando cierres' if s['pendingPositions'] else 'Prueba completada'
         elif not s['test500'] and self.goal_progress()['reached']:status='Meta de ganancias alcanzada'
         elif s['entriesThisRound']>=s['maxEntriesPerRound']:status='Máximo de entradas de esta ronda alcanzado'
-        elif self.signal is None or d not in ('UP','DOWN'):status='Esperando señal del cerebro'
+        elif self.signal is None or d not in ('UP','DOWN'):status=self.signal['label'] if self.signal else 'Esperando señal del cerebro'
         elif not self.market or self.market['slug']!=f'btc-updown-5m-{start}' or not 0<=now-self.polyAt<5:status='Esperando cotización vigente'
         elif start+300-now<=5:status='Ronda por finalizar'
-        elif not 0<price<100 or price>s['maxEntryPriceCents'] or price>=s['takeProfitCents']:status='Esperando precio de entrada'
+        elif not 0<price<100 or price>s['maxEntryPriceCents'] or price>=s['takeProfitCents']:status=f"Esperando precio de entrada · {d} {price:.1f}¢ · límite {s['maxEntryPriceCents']}¢"
         elif not 0<stake<=self.available():status='Saldo insuficiente para la apuesta'
         else:
             if self.intent is None:
@@ -2001,8 +2022,10 @@ class PaperEngine:
         start=int(now)//300*300
         if self.state['roundNumber']!=start:
             return None,None
-        if self.state['activePos']:
-            return self.signal,None
+        record=self.state.get('radarConfirmed') or {}
+        if record.get('start')!=start:
+            return (self.signal if self.signal and not self.signal.get('direction') else None),None
+        side=record['side']
         o=f.get('oracle')
         target=f.get('target')
         left=start+300-now
@@ -2010,21 +2033,14 @@ class PaperEngine:
                    start<=o['timestamp']/1000<start+300 and
                    -2<=now-o['timestamp']/1000<min(12,left/2) and
                    now-o.get('received_at',0)/1000<5 and not f.get('tick_stuck'))
-        side=self.view_side if self.view_round==start else None
-        if valid and books_ok and self.signal and self.signal.get('direction'):
-            return self.signal,None
-        if not side:
-            return (self.signal if valid and books_ok else None),None
-        if not valid or not books_ok or now-self.tradeAt>=5 or now-self.bookAt>=5:
-            if o and target and f['start']==start and (o['value']-target)*(1 if side=='UP' else -1)<=0:
-                return None,None
-            msg='Última señal '+side+' · esperando datos vigentes · sin entrada'
-            return dict(direction='ÚLT. '+side,score=None,label=msg,ind=[]),msg
-        gap=(o['value']-target)*(1 if side=='UP' else -1)
-        if gap<0.5*(12+2.2*math.sqrt(left)):
-            return self.signal,None
-        msg=side+' · mantiene ventaja respecto al objetivo · entrada en pausa'
-        return dict(direction=side,score=None,label=msg,ind=(self.signal or {}).get('ind',[])),msg
+        fresh=valid and books_ok and now-self.tradeAt<5 and now-self.bookAt<5 and bool(self.signal)
+        if fresh and self.radar_live and self.radar_live[0]==side:
+            score=self.radar_live[1]
+            return dict(direction=side,score=score,label=f'{side} · SCORE {score}',ind=self.signal['ind'],status=''),None
+        status='EN REVISIÓN' if fresh else 'SIN ACTUALIZAR'
+        msg=f'Última señal confirmada · {side} · {status}'
+        return dict(direction=side,score=None,status=status,label=msg,
+                    ind=self.signal['ind'] if fresh else []),None
 
     def pressure_up(self):
         if time.time()-self.bookAt>=5 or not self.bids or not self.asks: return None
