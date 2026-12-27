@@ -1493,7 +1493,7 @@ class PaperEngine:
     def __init__(self, feed):
         self.feed=feed; self.lock=threading.RLock(); self.trades=deque(); self.samples=deque(); self.bids={}; self.asks={}; self.candle={}; self.bookAt=self.tradeAt=self.polyAt=0; self.btc=0; self.quotes={}; self.market=None; self.signal=None; self.entryStatus='Conectando'; self.error='Conectando'; self.notice=''; self.storageError=''; self.seen=deque(maxlen=1000); self.obi_filtered=None; self.obi_at=0; self.ack=None
         # Cerebro original: indicadores y pesos de anticipación (no detector de lado del target)
-        self.strength_ema=None; self.dir_confirm=0; self.last_candidate=None; self.pressure_ema=None
+        self.strength_ema=None; self.dir_confirm=0; self.last_candidate=None; self.last_confirmed_dir=None; self.pressure_ema=None
         self.state=dict(history=[],accountCash=200.,assignedCapital=200.,metaBalance=300.,stakePct=5,maxEntriesPerRound=1,maxEntryPriceCents=55,takeProfitCents=80,stopLossPct=0,test500=True,activePos=None,roundNumber=0,botRunning=False,entriesThisRound=0,locked=None,pendingPositions=[])
         path=pathlib.Path(os.getenv('JC_DATA_DIR','data')) ; path.mkdir(parents=True,exist_ok=True)
         self.db=sqlite3.connect(path/'jc_paper_net_500_v1.sqlite3',check_same_thread=False); self.db.execute('CREATE TABLE IF NOT EXISTS state (id INTEGER PRIMARY KEY, payload TEXT NOT NULL)'); row=self.db.execute('SELECT payload FROM state WHERE id=1').fetchone()
@@ -1593,7 +1593,7 @@ class PaperEngine:
             self.error='Esperando datos de la nueva ronda'
             s.update(roundNumber=start,entriesThisRound=0,locked=None)
             self.obi_filtered=None;self.obi_at=0
-            self.strength_ema=None;self.dir_confirm=0;self.last_candidate=None
+            self.strength_ema=None;self.dir_confirm=0;self.last_candidate=None;self.last_confirmed_dir=None
             self.pressure_ema=None
             changed=True
         if changed:self.save()
@@ -1672,8 +1672,8 @@ class PaperEngine:
         buy=sum(p*self.bids[p] for p in sorted(self.bids,reverse=True)[:10])
         sell=sum(p*self.asks[p] for p in sorted(self.asks)[:10])
         obi_raw=(buy-sell)/max(1,buy+sell)
-        # Filtro OBI corto (reacción a order flow, no lag artificial)
-        alpha_obi=1-math.exp(-max(0,now-self.obi_at)/4.5)
+        # Filtro OBI corto (reacción a order flow; un poco más estable sin retrasar giros)
+        alpha_obi=1-math.exp(-max(0,now-self.obi_at)/6.0)
         self.obi_filtered=obi_raw if self.obi_filtered is None or now-self.obi_at>12 else self.obi_filtered+alpha_obi*(obi_raw-self.obi_filtered)
         self.obi_at=now
         obi=self.obi_filtered
@@ -1702,18 +1702,29 @@ class PaperEngine:
         if self.strength_ema is None:
             self.strength_ema=directional
         else:
-            alpha_s=0.35 if abs(directional)>0.30 else 0.22
+            alpha_s=0.38 if abs(directional)>0.30 else 0.24
             self.strength_ema=self.strength_ema+alpha_s*(directional-self.strength_ema)
         strength=self.strength_ema
-        # Zona muerta pequeña + 2 confirmaciones (diseño original, reacciona a reversiones)
-        DEAD=0.09
-        if abs(strength)<DEAD:
-            raw_dir=None
-        else:
+        # Entrada con fundamentos (DEAD_ENTER) + hold mientras el signo se mantiene (DEAD_HOLD).
+        # No mata reversiones: el lado contrario sigue necesitando 2 confirmaciones fuera de zona.
+        DEAD_ENTER=0.09
+        DEAD_HOLD=0.035
+        if abs(strength)>=DEAD_ENTER:
             raw_dir='UP' if strength>0 else 'DOWN'
+        elif abs(strength)>=DEAD_HOLD and self.last_confirmed_dir:
+            # Zona gris: si el strength aún favorece la señal ya confirmada, se mantiene
+            if (strength>=0 and self.last_confirmed_dir=='UP') or (strength<=0 and self.last_confirmed_dir=='DOWN'):
+                raw_dir=self.last_confirmed_dir
+            else:
+                raw_dir=None
+        else:
+            raw_dir=None
         if raw_dir is None:
             self.dir_confirm=0
             self.last_candidate=None
+            # Solo se pierde la señal cuando los fundamentos se disuelven de verdad
+            if abs(strength)<DEAD_HOLD:
+                self.last_confirmed_dir=None
             direction=None
         elif raw_dir==self.last_candidate:
             self.dir_confirm=min(self.dir_confirm+1,5)
@@ -1722,6 +1733,8 @@ class PaperEngine:
             self.last_candidate=raw_dir
             self.dir_confirm=1
             direction=None
+        if direction:
+            self.last_confirmed_dir=direction
         confidence=math.floor(50+50*abs(strength)+.5) if direction else None
         candidate=direction if btc_fresh else None
         if not candidate or (self.intent and self.intent['direction']!=candidate):
@@ -1939,11 +1952,11 @@ class PaperEngine:
         buy=sum(p*self.bids[p] for p in sorted(self.bids,reverse=True)[:10])
         sell=sum(p*self.asks[p] for p in sorted(self.asks)[:10])
         raw=100*buy/(buy+sell) if buy+sell>0 else 50.0
-        # Suavizado moderado de la barra (no retrasa el order flow del cerebro)
+        # Suavizado de la barra (solo visual; el cerebro usa OBI/CVD filtrados aparte)
         if self.pressure_ema is None:
             self.pressure_ema=raw
         else:
-            self.pressure_ema=self.pressure_ema+0.25*(raw-self.pressure_ema)
+            self.pressure_ema=self.pressure_ema+0.18*(raw-self.pressure_ema)
         return round(self.pressure_ema)
     def snapshot(self):
         with self.lock:
