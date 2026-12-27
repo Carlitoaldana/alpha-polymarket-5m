@@ -1166,7 +1166,7 @@ class OfficialFeed:
       2) Fallback: GET /api/crypto/crypto-price variant=fiveminute twapLookbackSeconds=60 → openPrice
 
     BTC en vivo (Current Price del gráfico web):
-      GET /api/crypto/price-history variant=fiveminute → último value (timestamp original de la serie)
+      RTDS crypto_prices_chainlink → BTC/USD (timestamp original del dato)
 
     Mercado: slug btc-updown-5m-{start} con start = floor(unix/300)*300
     La app móvil a veces muestra otro Target; la liquidación usa el de Gamma/web.
@@ -1324,102 +1324,68 @@ class OfficialFeed:
             time.sleep(1.0)
 
     def oracle_loop(self):
-        session = self._session()
-        delay=.5
-        last_health = None
-        last_health_log = 0.0
+        import websocket
+        delay = 1.0
         while True:
+            ws = None
             try:
-                now = time.time()
-                start = self._round_start(now)
-                params = {
-                    'symbol': 'BTC',
-                    'eventStartTime': self._iso_ms(start),
-                    'variant': 'fiveminute',
-                    'endDate': self._iso_z(start + 300),
-                    'twapEnabled': 'true',
-                    'historySeed': 'true',
-                    'twapLookbackSeconds': '60',
-                }
-                r = session.get(
-                    'https://polymarket.com/api/crypto/price-history',
-                    params=params,
-                    timeout=(3, 3),
-                )
-                if r.status_code == 429:
+                ws = websocket.create_connection('wss://ws-live-data.polymarket.com', timeout=5)
+                ws.send(json.dumps({'action':'subscribe','subscriptions':[{'topic':'crypto_prices_chainlink','type':'*','filters':json.dumps({'symbol':'btc/usd'})}]}))
+                ws.settimeout(1)
+                last_ping = last_rx = time.monotonic()
+                self._log('RTDS Chainlink conectado')
+                while True:
+                    now = time.monotonic()
+                    if now-last_ping >= 5:
+                        ws.send('PING')
+                        last_ping = now
+                    if now-last_rx > 30:
+                        raise TimeoutError('RTDS sin respuesta durante 30s')
                     try:
-                        wait = min(60, max(2, float(r.headers.get('Retry-After', 5))))
+                        raw = ws.recv()
+                    except websocket.WebSocketTimeoutException:
+                        continue
+                    if raw is None or raw == '':
+                        raise ConnectionError('RTDS cerrado')
+                    last_rx = time.monotonic()
+                    if raw in ('PONG','pong','PING','ping'):
+                        if raw.lower() == 'ping': ws.send('PONG')
+                        continue
+                    try:
+                        msg = json.loads(raw)
                     except (ValueError, TypeError):
-                        wait = 5
-                    self._log(f'PriceHistory HTTP 429; reintento en {wait:.1f}s')
-                    time.sleep(wait)
-                    continue
-                if r.status_code != 200:
-                    raise ValueError(f'HTTP {r.status_code}: {r.text[:140]}')
-                series = r.json()
-                if not isinstance(series, list) or not series:
-                    raise ValueError('price-history vacío')
-                # Evitar retrocesos incluso si la serie llega desordenada.
-                def point_time(point):
-                    try:
-                        t = float(point['timestamp'])
-                        t = t * 1000 if t < 1e12 else t
-                        if start*1000 <= t < (start+300)*1000 and t <= now_ms+2000 and 1000 < float(point['value']) < 10_000_000:
-                            return t
-                    except (ValueError, KeyError, TypeError, OverflowError):
-                        pass
-                    return -1
-                now_ms = time.time()*1000
-                last = max(series, key=point_time)
-                if point_time(last) < 0:
-                    raise ValueError('Sin muestra válida de la ronda')
-                if not isinstance(last, dict) or last.get('value') is None or last.get('timestamp') is None:
-                    raise ValueError(f'punto inválido: {last!r}')
-                value = float(last['value'])
-                series_ts = float(last['timestamp'])
-                if series_ts < 1e12:
-                    series_ts *= 1000.0
-                if not (1000.0 < value < 10_000_000.0):
-                    raise ValueError(f'value fuera de rango: {value}')
-                if not start * 1000 <= series_ts < (start + 300) * 1000:
-                    raise ValueError(f'timestamp de otra ronda: {series_ts}')
-                recv_ms = time.time() * 1000.0
-                lag_s = (recv_ms - series_ts) / 1000.0
-                if lag_s < -2 or self._round_start(recv_ms / 1000) != start:
-                    continue
-                health = 'vigente' if -2 <= lag_s < 12 else 'atrasado'
-                if health != last_health or time.monotonic() - last_health_log >= 30:
-                    self._log(f'PriceHistory HTTP 200 estado={health} lag={lag_s:.2f}s HTTP={r.elapsed.total_seconds():.2f}s Age={r.headers.get("Age", "-")} cache={r.headers.get("CF-Cache-Status", "-")} timestamp={series_ts}')
-                    last_health = health
-                    last_health_log = time.monotonic()
-                with self.lock:
-                    prev = self.oracle
-                    # Conservar siempre el último punto oficial; actualizar si hay tick nuevo
-                    if (
-                        prev is None
-                        or series_ts > prev.get('timestamp', 0)
-                    ):
-                        self.oracle = {
-                            'symbol': 'btc/usd',
-                            'timestamp': series_ts,
-                            'received_at': recv_ms,
-                            'value': value,
-                            'lag_s': lag_s,
-                        }
-                        self.ws_error = ''
-                        if time.time() - self._last_log > 20:
-                            self._log(f'BTC oficial value={value} series_ts={series_ts} lag={lag_s:.2f}s')
-                            self._last_log = time.time()
-                delay=.5
+                        continue
+                    if not isinstance(msg,dict) or msg.get('topic') != 'crypto_prices_chainlink':
+                        continue
+                    payload = msg.get('payload')
+                    if not isinstance(payload,dict) or str(payload.get('symbol','')).lower() != 'btc/usd':
+                        continue
+                    points = payload.get('data') if isinstance(payload.get('data'),list) else [payload]
+                    for point in points:
+                        try:
+                            ts = float(point['timestamp']); value = float(point['value'])
+                            if ts < 1e12: ts *= 1000
+                            recv = time.time()*1000
+                            start = self._round_start(recv/1000)
+                            if not (start*1000 <= ts < (start+300)*1000 and -2 <= (recv-ts)/1000 < 12 and 1000 < value < 10_000_000):
+                                continue
+                        except (ValueError, TypeError, KeyError, OverflowError):
+                            continue
+                        with self.lock:
+                            if self.oracle is None or ts > self.oracle['timestamp']:
+                                self.oracle = dict(symbol='btc/usd',timestamp=ts,received_at=recv,value=value,lag_s=(recv-ts)/1000)
+                                self.ws_error = ''
+                        delay = 1.0
             except Exception as exc:
-                delay=min(8,max(1,delay*2))
-                msg = f'PriceHistory: {exc}'
-                # NO borrar self.oracle: se mantiene el último precio con su timestamp original
                 with self.lock:
-                    if self.oracle is None:
-                        self.ws_error = msg[:160]
-                self._log(msg)
+                    self.ws_error = str(exc)[:160]
+                self._log(f'RTDS error: {exc}; reconexión en {delay}s')
+            finally:
+                if ws is not None:
+                    try: ws.close()
+                    except Exception: pass
             time.sleep(delay)
+            delay = min(30,delay*2)
 
     def snapshot(self):
         with self.lock:
