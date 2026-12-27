@@ -1583,6 +1583,44 @@ class PaperEngine:
                 except Exception as exc:
                     log.warning('Liquidacion pendiente %s: %s',p.get('slug'),exc)
             time.sleep(10)
+    def direction_guard(self,start,now,d,dist,score,age):
+        """V65. Filtra la señal y la orden con la misma evidencia de la ronda."""
+        if not d:
+            return ''
+        left=max(0.,start+300-now)
+        elapsed=1-left/300
+        other='DOWN' if d=='UP' else 'UP'
+        if not self.market or self.market['slug']!=f'btc-updown-5m-{start}' or not 0<=now-self.polyAt<5:
+            return 'Polymarket atrasado'
+        a,b=self.quotes.get(d),self.quotes.get(other)
+        if not all(q and start<=q['at'] and -1<=now-q['at']<5
+                   and 0<=q['bid']<q['ask']<=100 for q in (a,b)):
+            return 'Cotización incompleta'
+        # Comparar la mejor oferta contraria con el precio de compra del candidato.
+        # El margen aumenta continuamente a medida que se agota el tiempo.
+        opposition=max(0.,(b['bid']-a['ask'])/100)
+        if opposition*elapsed > .25:
+            return 'Polymarket favorece '+other
+        side=1 if d=='UP' else -1
+        if side*dist>=0:
+            return ''
+        if score<=50 or age>=min(12,left*.1):
+            return 'Falta confirmación de BTC'
+        # Estimar velocidades solo con muestras de esta ronda y tiempos observados.
+        recent=[(t,p) for t,p in self.samples if start<=t<=now and now-t<=15]
+        if len(recent)<2 or now-recent[-1][0]>3:
+            return 'Esperando velocidad de BTC'
+        t,p=recent[-1]
+        fast=next(((u,v) for u,v in reversed(recent) if t-u>=3),None)
+        if not fast or t-recent[0][0]<5:
+            return 'Esperando impulso de la ronda'
+        speed=min(side*(p-fast[1])/(t-fast[0]),
+                  side*(p-recent[0][1])/(t-recent[0][0]))
+        margin=1+elapsed+2*opposition
+        if speed*max(0.,left-max(0.,age)) <= abs(dist)*margin:
+            return 'Impulso insuficiente para cruzar'
+        return ''
+
     def cycle(self,start):
         self.rollover(start);s=self.state;s['locked']=None;now=time.time();f=self.feed.snapshot();pos=s['activePos'];self.error='';self.signal=None;self.entryStatus='Esperando señal del cerebro'
         if pos and pos['slug']==self.market['slug']:
@@ -1622,6 +1660,9 @@ class PaperEngine:
         direction='UP' if strength>0 else 'DOWN' if strength<0 else None
         confidence=math.floor(50+50*abs(strength)+.5)
         candidate=direction if btc_fresh else None
+        guard='' if s['activePos'] else self.direction_guard(start,now,candidate,dist,confidence,btc_age)
+        if guard:
+            candidate=None
         if not candidate or (self.intent and self.intent['direction']!=candidate):
             self.intent=None
         position=s['activePos']
@@ -1633,12 +1674,15 @@ class PaperEngine:
         elif candidate:
             label=f"{d} · SCORE {score} · ASK {self.quotes[d]['ask']:.1f}¢"
         else:
-            label="BTC atrasado" if not btc_fresh else "ESPERA · Empate"
+            label="ESPERA · "+guard if guard else "BTC atrasado" if not btc_fresh else "ESPERA · Empate"
         self.signal=dict(direction=d,score=score,label=label,ind=[['Obi',f'{50+50*obi:.1f}% BIDS',obi],['Cvd',f'${cvd:.0f}',flow],['Mom',f'{mom:.2f}$ / 15s',clamp(mom/20)],['Ema','ALCISTA' if trend>=0 else 'BAJISTA',clamp(trend/30)],['Lag',f'{dist:.2f}$',clamp(dist/(10+math.sqrt(remaining)*2))]])
         # Compras solo con BTC vigente (<12s); el radar / % no se apaga
         if btc_fresh:
             self.error=''
-            self.try_entry(start, now, candidate)
+            if guard:
+                self.entryStatus=label
+            else:
+                self.try_entry(start, now, candidate)
         else:
             self.intent=None
             self.error='BTC atrasado · sin nuevas compras'
@@ -1853,10 +1897,11 @@ class PaperEngine:
             if p and books_ok and p['slug']==self.market['slug']:
                 sale=self.fill(self.quotes[p['direction']]['bids'],p['rate'],quantity=p['contracts'])
                 if sale:mark=dict(bid=sale['avg'],net=round(sale['gross']-sale['fee']-p['stakeUsd'],6))
-            return dict(mark=mark,available=self.available(),spot=spot,goal=self.goal_progress(),booksOk=books_ok,coinbaseOk=bool(0<=now_ts-self.bookAt<5 and 0<=now_ts-self.tradeAt<5),bootToken=self.bootToken,pressureUp=self.pressure_up(),ack=self.ack,state=copy.deepcopy(self.state),signal=self.signal,entryStatus=(self.error if not self.polyAt else self.entryStatus),error=self.error,storageError=self.storageError,notice=self.notice,btc=btc_val,btcFresh=fresh,source=source,btcLag=lag,target=f['target'] if f['start']==int(now_ts)//300*300 else None,quotes={d:dict(ask=q['ask'],bid=q['bid']) for d,q in self.quotes.items()},positionFresh=bool(p and books_ok and p['slug']==self.market['slug']))
+            return dict(mark=mark,available=self.available(),spot=spot,goal=self.goal_progress(),booksOk=books_ok,coinbaseOk=bool(0<=now_ts-self.bookAt<5 and 0<=now_ts-self.tradeAt<5),bootToken=self.bootToken,pressureUp=self.pressure_up(),ack=self.ack,state=copy.deepcopy(self.state),signal=(self.signal if p or (books_ok and fresh and 0<=now_ts-self.bookAt<5 and 0<=now_ts-self.tradeAt<5) else None),entryStatus=(self.error if not self.polyAt else self.entryStatus),error=self.error,storageError=self.storageError,notice=self.notice,btc=btc_val,btcFresh=fresh,source=source,btcLag=lag,target=f['target'] if f['start']==int(now_ts)//300*300 else None,quotes={d:dict(ask=q['ask'],bid=q['bid']) for d,q in self.quotes.items()},positionFresh=bool(p and books_ok and p['slug']==self.market['slug']))
 
 @st.cache_resource
-def get_net_engine():return PaperEngine(get_feed())
+def get_net_engine():
+    return PaperEngine(get_feed())  # v65
 engine=get_net_engine()
 payload=engine.snapshot()
 hist=payload['state']['history']
