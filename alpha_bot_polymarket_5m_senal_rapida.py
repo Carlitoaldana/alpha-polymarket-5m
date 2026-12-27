@@ -1512,11 +1512,7 @@ class PaperEngine:
         import websocket
         while True:
             ws=None
-            try:
-                rows=requests.get('https://api.exchange.coinbase.com/products/BTC-USD/candles',params={'granularity':60},timeout=8).json()
-                with self.lock:
-                    for r in rows[:40]:self.candle.setdefault(int(r[0])//60,float(r[4]))
-            except Exception:pass
+            # Solo operaciones recibidas en esta ronda.
             try:
                 ws=websocket.create_connection('wss://ws-feed.exchange.coinbase.com',timeout=10);ws.send(json.dumps(dict(type='subscribe',product_ids=['BTC-USD'],channels=['level2_batch','matches'])))
                 with self.lock:self.bids={};self.asks={};self.bookAt=0
@@ -1531,7 +1527,12 @@ class PaperEngine:
                                 else:book.pop(p,None)
                             self.bookAt=now
                         elif m.get('type')=='match':
-                            t=datetime.datetime.fromisoformat(m['time'].replace('Z','+00:00')).timestamp();self.btc=float(m['price']);self.tradeAt=t;self.trades.append((t,self.btc*float(m['size'])*(1 if m['side']=='sell' else -1)));self.samples.append((t,self.btc));self.candle[int(t)//60]=self.btc
+                            t=datetime.datetime.fromisoformat(m['time'].replace('Z','+00:00')).timestamp()
+                            if int(t)//300!=int(now)//300 or t<self.tradeAt:continue
+                            self.btc=float(m['price']);self.tradeAt=t
+                            self.trades.append((t,self.btc*float(m['size'])*(1 if m['side']=='sell' else -1)))
+                            self.samples.append((t,self.btc))
+                            self.candle[int(t)//10]=self.btc
                         while self.trades and self.trades[0][0]<now-30:self.trades.popleft()
                         while self.samples and self.samples[0][0]<now-60:self.samples.popleft()
                         self.candle=dict(sorted(self.candle.items())[-40:])
@@ -1580,7 +1581,7 @@ class PaperEngine:
                     if int(time.time())//300*300!=start:continue
                     self.rollover(start);self.quotes=quotes;self.polyAt=min(time.time(),*(q['at'] for q in quotes.values()));self.cycle(start)
             except Exception as e:
-                with self.lock:self.error=str(e)[:100];self.signal=None;self.polyAt=0;self.intent=None
+                with self.lock:self.error=str(e)[:100];self.signal=None;self.polyAt=0;self.reset_confirmation()
             time.sleep(.5)
     def rollover(self,start):
         s=self.state;p=s['activePos'];changed=False
@@ -1595,6 +1596,11 @@ class PaperEngine:
             self.obi_filtered=None;self.obi_at=0
             self.strength_ema=None;self.dir_confirm=0;self.last_candidate=None;self.last_confirmed_dir=None
             self.pressure_ema=None
+            self.trades=deque(x for x in self.trades if start<=x[0]<start+300)
+            self.samples=deque(x for x in self.samples if start<=x[0]<start+300)
+            self.candle={k:v for k,v in self.candle.items() if start<=10*k<start+300}
+            if self.tradeAt<start:self.tradeAt=self.btc=0
+            self.reset_confirmation()
             changed=True
         if changed:self.save()
     def official_result(self, p):
@@ -1638,21 +1644,27 @@ class PaperEngine:
                 except Exception as exc:
                     log.warning('Liquidacion pendiente %s: %s',p.get('slug'),exc)
             time.sleep(10)
+    def reset_confirmation(self):
+        self.last_candidate=self.last_confirmed_dir=self.strength_ema=None
+        self.dir_confirm=0
+        self.intent=None
+        self.confirm_tick=self.confirm_trade=0
+
     def cycle(self,start):
         self.rollover(start);s=self.state;s['locked']=None;now=time.time();f=self.feed.snapshot();pos=s['activePos'];self.error='';self.signal=None;self.entryStatus='Esperando señal del cerebro'
         if pos and pos['slug']==self.market['slug']:
             self.handle_exit(pos,now)
         o=f['oracle']
         # Libro de órdenes / muestras: independientes del lag del BTC para no apagar el radar
-        book_ok = now-self.bookAt<5 and now-self.tradeAt<5 and f['start']==start and f['target'] and len(self.samples)>1 and self.samples[0][0]<now-10 and len(self.candle)>=9
+        book_ok = now-self.bookAt<5 and now-self.tradeAt<5 and f['start']==start and f['target'] and len(self.samples)>1 and self.samples[0][0]<now-10 and len(self.candle)>=2 and self.bookAt>=start and start<=now<start+300
         # No reiniciar el cerebro por un hueco corto de libro (evita apagar la señal sin causa)
         if not book_ok:
-            self.intent=None
+            self.reset_confirmation()
             self.error=f['error'] or 'Esperando libro / muestras del mercado'
             self.entryStatus=self.error
             return
         if not o:
-            self.intent=None
+            self.reset_confirmation()
             self.error=f['error'] or 'Esperando precio oficial BTC'
             self.entryStatus=self.error
             return
@@ -1663,11 +1675,15 @@ class PaperEngine:
         recv_age = now - (o.get('received_at', 0) / 1000.0) if o.get('received_at') else 999
         tick_stuck = bool(f.get('tick_stuck'))
         btc_fresh = (
-            -2 <= btc_age < 18
+            -2 <= btc_age < min(12,(start+300-now)/2)
             and recv_age < 5
             and not tick_stuck
             and o['timestamp'] / 1000 >= start
         )
+        if not btc_fresh:
+            self.reset_confirmation()
+            self.error=self.entryStatus='Esperando actualización de BTC'
+            return
         clamp=lambda x:max(-1,min(1,x))
         buy=sum(p*self.bids[p] for p in sorted(self.bids,reverse=True)[:10])
         sell=sum(p*self.asks[p] for p in sorted(self.asks)[:10])
@@ -1698,7 +1714,7 @@ class PaperEngine:
             0.10*clamp(trend/25) +
             0.45*lag_term
         )
-        # Suavizado ligero solo para el % en pantalla (no retrasa reversiones fuertes)
+        # Suavizado ligero para la dirección y el score (sin calibración estadística)
         if self.strength_ema is None:
             self.strength_ema=directional
         else:
@@ -1707,8 +1723,8 @@ class PaperEngine:
         strength=self.strength_ema
         # Entrada con fundamentos (DEAD_ENTER) + hold mientras el signo se mantiene (DEAD_HOLD).
         # No mata reversiones: el lado contrario sigue necesitando 2 confirmaciones fuera de zona.
-        DEAD_ENTER=0.09
-        DEAD_HOLD=0.035
+        DEAD_ENTER=0.12
+        DEAD_HOLD=0.08
         if abs(strength)>=DEAD_ENTER:
             raw_dir='UP' if strength>0 else 'DOWN'
         elif abs(strength)>=DEAD_HOLD and self.last_confirmed_dir:
@@ -1719,20 +1735,29 @@ class PaperEngine:
                 raw_dir=None
         else:
             raw_dir=None
+        # Exigir evidencia actual, sin depender solo del promedio suavizado.
+        side=1 if raw_dir=='UP' else -1
+        support=sum(side*x>0 for x in (dist,mom,flow,trend))
+        if (side*directional<DEAD_HOLD or support<2 or
+            (side*dist<0 and (side*mom<=0 or side*flow<=0 or
+             abs(dist)>abs(mom)*min(1,remaining/18)))):
+            raw_dir=None
+        direction=None
+        tick=o['timestamp']
         if raw_dir is None:
             self.dir_confirm=0
-            self.last_candidate=None
-            # Solo se pierde la señal cuando los fundamentos se disuelven de verdad
-            if abs(strength)<DEAD_HOLD:
-                self.last_confirmed_dir=None
-            direction=None
-        elif raw_dir==self.last_candidate:
-            self.dir_confirm=min(self.dir_confirm+1,5)
-            direction=raw_dir if self.dir_confirm>=2 else None
-        else:
+            self.last_candidate=self.last_confirmed_dir=None
+        elif raw_dir!=self.last_candidate:
             self.last_candidate=raw_dir
+            self.last_confirmed_dir=None
             self.dir_confirm=1
-            direction=None
+            self.confirm_tick=tick
+            self.confirm_trade=self.tradeAt
+        elif tick>self.confirm_tick and self.tradeAt>self.confirm_trade:
+            self.dir_confirm=2
+            direction=raw_dir
+        elif self.dir_confirm==2 and tick==self.confirm_tick:
+            self.reset_confirmation()
         if direction:
             self.last_confirmed_dir=direction
         confidence=math.floor(50+50*abs(strength)+.5) if direction else None
@@ -1752,7 +1777,7 @@ class PaperEngine:
         self.signal=dict(direction=d,score=score,label=label,ind=[
             ['Obi',f'{50+50*obi:.1f}% BIDS',obi],
             ['Cvd',f'${cvd:.0f}',flow],
-            ['Mom',f'{mom:.2f}$ / 18s',clamp(mom/25)],
+            ['Mom',f'{mom:.2f}$ / {min(18,now-self.samples[0][0]):.0f}s',clamp(mom/25)],
             ['Ema','ALCISTA' if trend>=0 else 'BAJISTA',clamp(trend/25)],
             ['Lag',f'{dist:.2f}$',lag_term]
         ])
@@ -1830,7 +1855,7 @@ class PaperEngine:
         elif s['entriesThisRound']>=s['maxEntriesPerRound']:status='Máximo de entradas de esta ronda alcanzado'
         elif self.signal is None or d not in ('UP','DOWN'):status='Esperando señal del cerebro'
         elif not self.market or self.market['slug']!=f'btc-updown-5m-{start}' or not 0<=now-self.polyAt<5:status='Esperando cotización vigente'
-        elif start+300-now<=2:status='Ronda por finalizar'
+        elif start+300-now<=5:status='Ronda por finalizar'
         elif not 0<price<100 or price>s['maxEntryPriceCents'] or price>=s['takeProfitCents']:status='Esperando precio de entrada'
         elif not 0<stake<=self.available():status='Saldo insuficiente para la apuesta'
         else:
