@@ -1325,6 +1325,7 @@ class OfficialFeed:
 
     def oracle_loop(self):
         session = self._session()
+        delay=.5
         while True:
             try:
                 now = time.time()
@@ -1397,7 +1398,9 @@ class OfficialFeed:
                         if time.time() - self._last_log > 20:
                             self._log(f'BTC oficial value={value} series_ts={series_ts} lag={lag_s:.2f}s')
                             self._last_log = time.time()
+                delay=.5
             except Exception as exc:
+                delay=min(8,max(1,delay*2))
                 msg = f'PriceHistory: {exc}'
                 # NO borrar self.oracle: se mantiene el último precio con su timestamp original
                 with self.lock:
@@ -1406,7 +1409,7 @@ class OfficialFeed:
                 if time.time() - self._last_log > 12:
                     self._log(msg)
                     self._last_log = time.time()
-            time.sleep(0.5)
+            time.sleep(delay)
 
     def snapshot(self):
         with self.lock:
@@ -1448,6 +1451,7 @@ class PaperEngine:
         self.db=sqlite3.connect(path/'jc_paper_net_500_v1.sqlite3',check_same_thread=False); self.db.execute('CREATE TABLE IF NOT EXISTS state (id INTEGER PRIMARY KEY, payload TEXT NOT NULL)'); row=self.db.execute('SELECT payload FROM state WHERE id=1').fetchone()
         if row:self.state.update(json.loads(row[0]))
         self.intent=None
+        self.http_local=threading.local()
         self.bootToken=secrets.token_hex(16)
         self.state["botRunning"]=False
         self.save()
@@ -1458,7 +1462,8 @@ class PaperEngine:
             self.storageError=''
         except Exception as e:self.storageError='Error guardando: '+str(e);self.state['botRunning']=False
     def coinbase(self):
-        import websocket
+        import websocket, logging
+        delay=2
         while True:
             ws=None
             try:
@@ -1467,10 +1472,13 @@ class PaperEngine:
                     for r in rows[:40]:self.candle.setdefault(int(r[0])//60,float(r[4]))
             except Exception:pass
             try:
-                ws=websocket.create_connection('wss://ws-feed.exchange.coinbase.com',timeout=10);ws.send(json.dumps(dict(type='subscribe',product_ids=['BTC-USD'],channels=['level2_batch','matches'])))
+                ws=websocket.create_connection('wss://ws-feed.exchange.coinbase.com',timeout=30);ws.send(json.dumps(dict(type='subscribe',product_ids=['BTC-USD'],channels=['level2_batch','matches','heartbeat'])))
                 with self.lock:self.bids={};self.asks={};self.bookAt=0
                 while True:
                     m=json.loads(ws.recv());now=time.time()
+                    if m.get('type')=='error':raise RuntimeError(str(m))
+                    if m.get('type') in ('heartbeat','snapshot','match','l2update'):
+                        delay=2
                     with self.lock:
                         if m.get('type')=='snapshot':self.bids={float(p):float(q) for p,q in m['bids']};self.asks={float(p):float(q) for p,q in m['asks']};self.bookAt=now
                         elif m.get('type')=='l2update':
@@ -1484,21 +1492,26 @@ class PaperEngine:
                         while self.trades and self.trades[0][0]<now-30:self.trades.popleft()
                         while self.samples and self.samples[0][0]<now-60:self.samples.popleft()
                         self.candle=dict(sorted(self.candle.items())[-40:])
-            except Exception:
+            except Exception as exc:
+                logging.getLogger('jc.feed').warning('Coinbase reconnect: %s',exc)
                 with self.lock:self.bookAt=0
             finally:
                 if ws:
                     try:ws.close()
                     except Exception:pass
-            time.sleep(2)
-    @staticmethod
-    def get(url,**params):
-        r=requests.get(url,params=params,timeout=5);r.raise_for_status();return r.json()
+            time.sleep(delay)
+            delay=min(30,delay*2)
+    def get(self,url,**params):
+        session=getattr(self.http_local,'session',None)
+        if session is None:
+            session=self.http_local.session=requests.Session()
+        r=session.get(url,params=params,timeout=(3,5));r.raise_for_status();return r.json()
     @staticmethod
     def parse(v):return json.loads(v) if isinstance(v,str) else v
     def loop(self):
         from concurrent.futures import ThreadPoolExecutor
         pool=ThreadPoolExecutor(max_workers=2)
+        delay=.5
         while True:
             try:
                 start=int(time.time())//300*300;slug='btc-updown-5m-'+str(start)
@@ -1528,9 +1541,25 @@ class PaperEngine:
                 with self.lock:
                     if int(time.time())//300*300!=start:continue
                     self.rollover(start);self.quotes=quotes;self.polyAt=min(time.time(),*(q['at'] for q in quotes.values()));self.cycle(start)
+                delay=.5
             except Exception as e:
-                with self.lock:self.error=str(e)[:100];self.signal=None;self.polyAt=0;self.intent=None
-            time.sleep(.5)
+                logging.getLogger('jc.feed').warning('Polymarket polling: %s', e)
+                with self.lock:
+                    current_start=int(time.time())//300*300
+                    self.rollover(current_start)
+                    self.error=str(e)[:100]
+                    self.entryStatus=self.error
+                    self.intent=None
+                    # Keep the actual last successful timestamp; never renew stale data.
+                    # A transient HTTP failure does not invalidate a still-fresh book.
+                    if (not self.market or self.market['slug']!=f'btc-updown-5m-{current_start}'
+                            or not 0<=time.time()-self.polyAt<5):
+                        self.signal=None
+                delay=min(8,max(1,delay*2))
+                if getattr(getattr(e,'response',None),'status_code',None)==429:
+                    try:delay=max(delay,min(60,float(e.response.headers.get('Retry-After',5))))
+                    except (ValueError,TypeError):pass
+            time.sleep(delay)
     def rollover(self,start):
         s=self.state;p=s['activePos'];changed=False
         if p and p['round']<start:
@@ -1849,6 +1878,8 @@ class PaperEngine:
                 source='Sin datos oficiales'
             books_ok = bool(self.market and self.market['slug'] == 'btc-updown-5m-'+str(int(now_ts)//300*300)
                             and 0 <= now_ts-self.polyAt < 5 and all(k in self.quotes for k in ('UP','DOWN')))
+            if not books_ok:
+                self.signal=None
             mark=None
             if p and books_ok and p['slug']==self.market['slug']:
                 sale=self.fill(self.quotes[p['direction']]['bids'],p['rate'],quantity=p['contracts'])
