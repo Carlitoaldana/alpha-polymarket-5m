@@ -1677,9 +1677,55 @@ class PaperEngine:
                 and 0<=now-self.polyAt<5 and pos['direction'] in self.quotes):
             self.handle_exit(pos,now)
         self.update_signal(start,now,f)
+        # Actualizar la fuerza con el target y el reloj aunque falte algún indicador.
+        # No se emite ni cambia una dirección mediante este cálculo.
+        if self.signal is None:
+            self.refresh_radar_strength(start,now,f)
         # Una señal emitida queda activa para compras hasta el final de su ronda.
         # La vigencia de los libros de ejecución se verifica en try_entry.
         self.try_entry(start,now)
+
+    @staticmethod
+    def closing_strength(base,side,start,now,f):
+        # Fuerza heurística, no probabilidad de liquidación calibrada.
+        # No usa el ASK/BID del contrato ni modifica la dirección del cerebro.
+        if side not in ('UP','DOWN') or base is None:
+            return None
+        left=start+300-now
+        o=f.get('oracle')
+        target=f.get('target')
+        if not (0<left<=300 and f.get('start')==start and o and target):
+            return None
+        age=now-o['timestamp']/1000
+        received_age=now-o.get('received_at',0)/1000
+        if not (start<=o['timestamp']/1000<start+300
+                and -2<=age<18 and -2<=received_age<5 and not f.get('tick_stuck')):
+            return None
+        base=max(50,min(99,base))
+        # La distancia favorable debe superar una escala que se reduce
+        # con el tiempo restante; se añade la edad del tick por prudencia.
+        advantage=(o['value']-target)*(1 if side=='UP' else -1)
+        scale=12+2.2*math.sqrt(left+max(0,age))
+        closing=50+49*(-math.expm1(-max(0,advantage)/scale))
+        # Transición continua, sin un minuto fijo de activación.
+        progress=1-left/300
+        weight=progress*progress*(3-2*progress)
+        score=base*(1-weight)+closing*weight
+        return max(50,min(99,math.floor(score+.5)))
+
+    def refresh_radar_strength(self,start,now,f):
+        record=self.state.get('radarConfirmed') or {}
+        if record.get('start')!=start or record.get('score') is None:
+            return
+        # Las versiones anteriores guardaban solo score; migrar sin inventarlo.
+        base=record.get('base_score',record['score'])
+        score=self.closing_strength(base,record['side'],start,now,f)
+        if score is None:
+            return  # conservar la última lectura cuando el oráculo no sea vigente
+        updated=dict(record,base_score=base,score=score)
+        if updated!=record:
+            self.state['radarConfirmed']=updated
+            self.save()
 
     def update_signal(self,start,now,f):
         s=self.state
@@ -1851,7 +1897,10 @@ class PaperEngine:
             hold_score=math.floor(50+50*max(0.0,signed_strength)+.5)
             radar_side, radar_score = confirmed_side, hold_score
         if radar_side and radar_score is not None:
-            record=dict(start=start,side=radar_side,score=radar_score)
+            base_score=min(99,radar_score)
+            score=self.closing_strength(base_score,radar_side,start,now,f)
+            record=dict(start=start,side=radar_side,base_score=base_score,
+                        score=base_score if score is None else score)
             if s.get('radarConfirmed')!=record:
                 s['radarConfirmed']=record
                 self.save()
@@ -2068,6 +2117,8 @@ class PaperEngine:
                    now-o.get('received_at',0)/1000<5 and not f.get('tick_stuck'))
         fresh=valid and now-self.tradeAt<5 and now-self.bookAt<5 and bool(self.signal)
         score=record.get('score')
+        if score is not None:
+            score=min(99,score)
         # No inventar un porcentaje al abrir una BD de una versión antigua.
         # Desde la primera lectura válida, conservarlo hasta el cambio de ronda.
         if fresh and score is not None:
