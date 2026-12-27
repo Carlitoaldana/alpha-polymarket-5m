@@ -1492,7 +1492,7 @@ from collections import deque
 class PaperEngine:
     def __init__(self, feed):
         self.feed=feed; self.lock=threading.RLock(); self.trades=deque(); self.samples=deque(); self.bids={}; self.asks={}; self.candle={}; self.bookAt=self.tradeAt=self.polyAt=0; self.btc=0; self.quotes={}; self.market=None; self.signal=None; self.entryStatus='Conectando'; self.error='Conectando'; self.notice=''; self.storageError=''; self.seen=deque(maxlen=1000); self.obi_filtered=None; self.obi_at=0; self.ack=None
-        # Cerebro calmado: suavizado + confirmación de dirección + presión filtrada
+        # Cerebro original: indicadores y pesos de anticipación (no detector de lado del target)
         self.strength_ema=None; self.dir_confirm=0; self.last_candidate=None; self.pressure_ema=None
         self.state=dict(history=[],accountCash=200.,assignedCapital=200.,metaBalance=300.,stakePct=5,maxEntriesPerRound=1,maxEntryPriceCents=55,takeProfitCents=80,stopLossPct=0,test500=True,activePos=None,roundNumber=0,botRunning=False,entriesThisRound=0,locked=None,pendingPositions=[])
         path=pathlib.Path(os.getenv('JC_DATA_DIR','data')) ; path.mkdir(parents=True,exist_ok=True)
@@ -1594,6 +1594,7 @@ class PaperEngine:
             s.update(roundNumber=start,entriesThisRound=0,locked=None)
             self.obi_filtered=None;self.obi_at=0
             self.strength_ema=None;self.dir_confirm=0;self.last_candidate=None
+            self.pressure_ema=None
             changed=True
         if changed:self.save()
     def official_result(self, p):
@@ -1644,10 +1645,7 @@ class PaperEngine:
         o=f['oracle']
         # Libro de órdenes / muestras: independientes del lag del BTC para no apagar el radar
         book_ok = now-self.bookAt<5 and now-self.tradeAt<5 and f['start']==start and f['target'] and len(self.samples)>1 and self.samples[0][0]<now-10 and len(self.candle)>=9
-        if not book_ok or not o:
-            self.strength_ema=None
-            self.dir_confirm=0
-            self.last_candidate=None
+        # No reiniciar el cerebro por un hueco corto de libro (evita apagar la señal sin causa)
         if not book_ok:
             self.intent=None
             self.error=f['error'] or 'Esperando libro / muestras del mercado'
@@ -1674,6 +1672,7 @@ class PaperEngine:
         buy=sum(p*self.bids[p] for p in sorted(self.bids,reverse=True)[:10])
         sell=sum(p*self.asks[p] for p in sorted(self.asks)[:10])
         obi_raw=(buy-sell)/max(1,buy+sell)
+        # Filtro OBI corto (reacción a order flow, no lag artificial)
         alpha_obi=1-math.exp(-max(0,now-self.obi_at)/4.5)
         self.obi_filtered=obi_raw if self.obi_filtered is None or now-self.obi_at>12 else self.obi_filtered+alpha_obi*(obi_raw-self.obi_filtered)
         self.obi_at=now
@@ -1689,28 +1688,29 @@ class PaperEngine:
         trend=ema(5)-ema(9)
         dist=o['value']-f['target']
         remaining=max(1,start+300-now)
-        # Pesos más equilibrados → menos nerviosismo (CVD y Mom bajados, OBI/EMA subidos)
+        # Pesos ORIGINALES del cerebro (anticipación: order flow + mom + trend + lag)
+        # No es un detector de "precio sobre/bajo target".
+        lag_term=clamp(dist/(12+math.sqrt(remaining)*2.2))
         directional=(
-            0.14*clamp(obi*2.0) +
+            0.12*clamp(obi*2.0) +
             0.18*flow +
-            0.14*clamp(mom/28) +
-            0.10*clamp(trend/28) +
-            0.44*clamp(dist/(12+math.sqrt(remaining)*2.3))
+            0.15*clamp(mom/25) +
+            0.10*clamp(trend/25) +
+            0.45*lag_term
         )
-        # Suavizado lento y estable (alpha fijo bajo)
+        # Suavizado ligero solo para el % en pantalla (no retrasa reversiones fuertes)
         if self.strength_ema is None:
             self.strength_ema=directional
         else:
-            alpha_s=0.22 if abs(directional)>0.35 else 0.14
+            alpha_s=0.35 if abs(directional)>0.30 else 0.22
             self.strength_ema=self.strength_ema+alpha_s*(directional-self.strength_ema)
         strength=self.strength_ema
-        # Zona muerta: evita oscilaciones alrededor de cero
-        DEAD=0.11
+        # Zona muerta pequeña + 2 confirmaciones (diseño original, reacciona a reversiones)
+        DEAD=0.09
         if abs(strength)<DEAD:
             raw_dir=None
         else:
             raw_dir='UP' if strength>0 else 'DOWN'
-        # Confirmación: exige 2 lecturas seguidas del mismo lado para cambiar
         if raw_dir is None:
             self.dir_confirm=0
             self.last_candidate=None
@@ -1739,11 +1739,11 @@ class PaperEngine:
         self.signal=dict(direction=d,score=score,label=label,ind=[
             ['Obi',f'{50+50*obi:.1f}% BIDS',obi],
             ['Cvd',f'${cvd:.0f}',flow],
-            ['Mom',f'{mom:.2f}$ / 18s',clamp(mom/28)],
-            ['Ema','ALCISTA' if trend>=0 else 'BAJISTA',clamp(trend/28)],
-            ['Lag',f'{dist:.2f}$',clamp(dist/(12+math.sqrt(remaining)*2.3))]
+            ['Mom',f'{mom:.2f}$ / 18s',clamp(mom/25)],
+            ['Ema','ALCISTA' if trend>=0 else 'BAJISTA',clamp(trend/25)],
+            ['Lag',f'{dist:.2f}$',lag_term]
         ])
-        # Compras solo con TWAP vigente (banda natural Chainlink). Feed vivo ≠ tick usable.
+        # Compras solo con TWAP vigente. Feed vivo ≠ tick usable.
         if btc_fresh:
             self.error=''
             self.try_entry(start, now, candidate)
@@ -1939,11 +1939,11 @@ class PaperEngine:
         buy=sum(p*self.bids[p] for p in sorted(self.bids,reverse=True)[:10])
         sell=sum(p*self.asks[p] for p in sorted(self.asks)[:10])
         raw=100*buy/(buy+sell) if buy+sell>0 else 50.0
-        # Suavizado de la barra de presión para que no salte tanto
+        # Suavizado moderado de la barra (no retrasa el order flow del cerebro)
         if self.pressure_ema is None:
             self.pressure_ema=raw
         else:
-            self.pressure_ema=self.pressure_ema+0.28*(raw-self.pressure_ema)
+            self.pressure_ema=self.pressure_ema+0.25*(raw-self.pressure_ema)
         return round(self.pressure_ema)
     def snapshot(self):
         with self.lock:
