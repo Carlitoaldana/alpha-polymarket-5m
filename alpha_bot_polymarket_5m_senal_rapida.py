@@ -1786,6 +1786,7 @@ class PaperEngine:
         dist=o['value']-f['target']
         remaining=max(1,start+300-now)
         # Evidencia contemporánea, simétrica y sin retener señales operables.
+        lag_term=clamp(dist/(12+math.sqrt(remaining)*2.2))
         progress=1-remaining/300
         w=0.30+0.40*progress
         motion=0.40*clamp(mom/20)+0.30*flow+0.20*clamp(trend/15)+0.10*clamp(obi*2)
