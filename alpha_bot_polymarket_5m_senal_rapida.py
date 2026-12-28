@@ -733,6 +733,10 @@ HTML_APP = r"""<!DOCTYPE html>
           <div class="py-3.5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
             <div class="text-sm font-semibold text-[#f1f5f9]">Tomar profit (¢)</div>
             <select id="cfgTakeProfit" class="hud-select w-full sm:w-44">
+              <option value="10">10¢</option><option value="15">15¢</option><option value="20">20¢</option>
+              <option value="25">25¢</option><option value="30">30¢</option><option value="35">35¢</option>
+              <option value="40">40¢</option><option value="45">45¢</option><option value="50">50¢</option>
+              <option value="55">55¢</option><option value="60">60¢</option>
               <option value="65">65¢</option><option value="70">70¢</option>
               <option value="75">75¢</option><option value="80" selected>80¢</option><option value="85">85¢</option><option value="90">90¢</option>
             </select>
