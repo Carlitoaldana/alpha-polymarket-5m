@@ -1684,8 +1684,10 @@ class PaperEngine:
         # Actualizar la fuerza con el target y el reloj aunque falte algún indicador.
         # No se emite ni cambia una dirección mediante este cálculo.
         if self.signal is None:
-            self.refresh_radar_strength(start,now,f)
-        # Una señal emitida queda activa para compras hasta el final de su ronda.
+            if self.state.get('radarConfirmed') is not None:
+                self.state['radarConfirmed']=None
+                self.save()
+        # Solo una señal vigente puede activar compras.
         # La vigencia de los libros de ejecución se verifica en try_entry.
         self.try_entry(start,now)
 
@@ -1783,142 +1785,45 @@ class PaperEngine:
         trend=ema(5)-ema(9)
         dist=o['value']-f['target']
         remaining=max(1,start+300-now)
-        # Pesos ORIGINALES del cerebro (anticipación: order flow + mom + trend + lag)
-        # No es un detector de "precio sobre/bajo target".
-        lag_term=clamp(dist/(12+math.sqrt(remaining)*2.2))
-        # Temprano: más peso a order flow / momentum. Tarde: más peso al lag oficial.
-        # Así salen señales tempranas sin esperar a que el target se aleje.
-        t=max(0.0, min(1.0, (300-remaining)/220.0))  # 0 al inicio → 1 cerca del final
-        w_lag=0.22+0.28*t
-        w_flow=0.28-0.10*t
-        w_mom=0.22-0.08*t
-        w_obi=0.18-0.05*t
-        w_ema=1.0-w_lag-w_flow-w_mom-w_obi
-        directional=(
-            w_obi*clamp(obi*2.0) +
-            w_flow*flow +
-            w_mom*clamp(mom/25) +
-            w_ema*clamp(trend/25) +
-            w_lag*lag_term
-        )
-        # Suavizado: responde a order flow, no a cada tick de ruido.
-        if self.strength_ema is None:
-            self.strength_ema=directional
-        else:
-            alpha_s=0.32 if abs(directional)>0.30 else 0.18
-            self.strength_ema=self.strength_ema+alpha_s*(directional-self.strength_ema)
-        strength=self.strength_ema
-        # Señales tempranas: umbral de entrada bajo. Anti-flip fuerte una vez confirmada.
-        DEAD_ENTER=0.10
-        DEAD_HOLD=0.07
-        DEAD_FLIP=0.24
-        previous=s.get('radarConfirmed') or {}
-        confirmed_side=previous['side'] if previous.get('start')==start else None
-        if abs(strength)>=DEAD_ENTER:
-            raw_dir='UP' if strength>0 else 'DOWN'
-        elif abs(strength)>=DEAD_HOLD and (self.last_confirmed_dir or confirmed_side):
-            hold=self.last_confirmed_dir or confirmed_side
-            if (strength>=0 and hold=='UP') or (strength<=0 and hold=='DOWN'):
-                raw_dir=hold
-            else:
-                raw_dir=None
-        else:
-            raw_dir=None
-        # Evidencia: order flow basta temprano; con |dist|≥6$ el lag refuerza.
-        side=1 if raw_dir=='UP' else -1
-        support=sum(side*x>0 for x in (dist,mom,flow,trend))
-        if abs(dist)>=6:
-            support=max(support, 2)
-        if side*flow>0.15 or side*obi>0.12:
-            support=max(support, 2)
-        if raw_dir and (side*directional<DEAD_HOLD*0.5 or support<2 or
-            (side*dist<0 and abs(dist)<6 and side*mom<=0 and side*flow<=0)):
-            raw_dir=None
+        # Evidencia contemporánea, simétrica y sin retener señales operables.
+        progress=1-remaining/300
+        w=0.30+0.40*progress
+        motion=0.40*clamp(mom/20)+0.30*flow+0.20*clamp(trend/15)+0.10*clamp(obi*2)
+        strength=w*lag_term+(1-w)*motion
+        side=1 if strength>0 else -1
+        support=sum(side*x>0 for x in (mom,flow,trend))
+        # La ventaja oficial y el impulso deben respaldar la misma dirección.
+        # El margen se adapta al reloj, sin bloquear un minuto completo.
+        margin=2+0.35*math.sqrt(remaining)
+        candidate=('UP' if side>0 else 'DOWN') if (
+            abs(strength)>=0.16 and side*dist>=margin and
+            (support>=2 or (side*lag_term>=0.65 and side*motion>=-0.08))
+            and side*motion>=-0.12) else None
         direction=None
         tick=o['timestamp']
-        # Un giro contra una ventaja amplia requiere retroceso oficial real.
-        margin=12+2.2*math.sqrt(remaining)
-        leader='UP' if dist>0 else 'DOWN'
-        while self.official_moves and tick-self.official_moves[0][0]>18000:
-            self.official_moves.popleft()
-        if not self.official_moves or tick>self.official_moves[-1][0]:
-            self.official_moves.append((tick,dist))
-        if (self.view_round==start and self.view_side==leader and abs(dist)>=margin
-                and raw_dir and raw_dir!=leader):
-            peak=max(x*(1 if dist>0 else -1) for _,x in self.official_moves)
-            if peak-abs(dist)<margin*0.5:
-                raw_dir=None
-        # Mantener la decisión mientras la ventaja y la fuerza sigan alineadas.
-        alignment=1 if leader=='UP' else -1
-        if (raw_dir is None and self.view_round==start and self.view_side==leader
-                and abs(dist)>=margin*0.4 and alignment*directional>=DEAD_HOLD
-                and alignment*strength>=DEAD_HOLD):
-            raw_dir=leader
-        # Señal YA confirmada: no se voltea por ruido. Solo con evidencia fuerte.
-        if confirmed_side and raw_dir and raw_dir!=confirmed_side:
-            flip_side=1 if raw_dir=='UP' else -1
-            flip_support=sum(flip_side*x>0 for x in (dist,mom,flow,trend))
-            strong_enough=abs(strength)>=DEAD_FLIP and flip_side*strength>0
-            leader_agrees=(raw_dir==leader and abs(dist)>=margin*0.3)
-            if not (strong_enough and leader_agrees and flip_support>=3):
-                raw_dir=None
-        if confirmed_side and raw_dir and raw_dir!=confirmed_side and (dist==0 or raw_dir!=leader):
-            raw_dir=None
-        # Confirmación rápida (2 lecturas) para señales tempranas.
-        # El anti-flip de arriba evita que luego baile.
-        NEED_CONFIRM=2
-        if raw_dir is None:
-            self.dir_confirm=0
-            self.last_candidate=None
-        elif raw_dir!=self.last_candidate:
-            self.last_candidate=raw_dir
+        if candidate is None:
+            self.reset_confirmation()
+        elif candidate!=self.last_candidate:
+            self.last_candidate=candidate
             self.dir_confirm=1
             self.confirm_tick=tick
             self.confirm_trade=self.tradeAt
-        elif self.dir_confirm<NEED_CONFIRM and tick>self.confirm_tick and self.tradeAt>self.confirm_trade:
-            self.dir_confirm+=1
-            self.confirm_tick=tick
-            self.confirm_trade=self.tradeAt
-            if self.dir_confirm>=NEED_CONFIRM:
-                direction=raw_dir
-        elif self.dir_confirm>=NEED_CONFIRM and raw_dir==self.last_candidate:
-            direction=raw_dir
-        if self.view_round!=start:
-            self.view_side=None
-            self.view_round=start
-        if self.view_side and (leader!=self.view_side or abs(dist)<margin*0.4):
-            self.view_side=None
-        if direction:
-            self.last_confirmed_dir=direction
-            self.view_side=direction
-        confidence=math.floor(50+50*abs(strength)+.5) if direction else None
-        hold_score=None
-        # La última lectura válida del radar pertenece a esta ronda, no al feed.
-        # Guardar dirección y fuerza juntas; las esperas de datos no borran este registro.
-        radar_side, radar_score = direction, confidence
-        if not direction and confirmed_side:
-            signed_strength=strength if confirmed_side=='UP' else -strength
-            hold_score=math.floor(50+50*max(0.0,signed_strength)+.5)
-            radar_side, radar_score = confirmed_side, hold_score
-        if radar_side and radar_score is not None:
-            base_score=min(99,radar_score)
-            score=self.closing_strength(base_score,radar_side,start,now,f)
-            record=dict(start=start,side=radar_side,base_score=base_score,
-                        score=base_score if score is None else score)
-            if s.get('radarConfirmed')!=record:
-                s['radarConfirmed']=record
-                self.save()
-        record=s.get('radarConfirmed') or {}
-        d=record.get('side') if record.get('start')==start else None
-        score=record.get('score') if d else None
-        label=f"{d} · Fuerza {score}/100" if d else "Esperando señal del cerebro"
-        self.signal=dict(direction=d,score=score,label=label,ind=[
+        elif tick>self.confirm_tick and self.tradeAt>self.confirm_trade:
+            self.dir_confirm=2
+        if candidate and self.dir_confirm>=2:
+            direction=candidate
+        score=min(99,round(50+50*abs(strength))) if direction else None
+        record=dict(start=start,side=direction,score=score,base_score=score) if direction else None
+        if s.get('radarConfirmed')!=record:
+            s['radarConfirmed']=record
+            self.save()
+        self.signal=dict(direction=direction,score=score,
+            label=f'{direction} · Fuerza {score}/100' if direction else 'Esperando evidencia vigente',ind=[
             ['Obi',f'{50+50*obi:.1f}% BIDS',obi],
             ['Cvd',f'${cvd:.0f}',flow],
-            ['Mom',f'{mom:.2f}$ / {min(18,now-self.samples[0][0]):.0f}s',clamp(mom/25)],
-            ['Ema','ALCISTA' if trend>=0 else 'BAJISTA',clamp(trend/25)],
-            ['Lag',f'{dist:.2f}$',lag_term]
-        ])
+            ['Mom',f'{mom:.2f}$',clamp(mom/20)],
+            ['Ema','ALCISTA' if trend>=0 else 'BAJISTA',clamp(trend/15)],
+            ['Lag',f'{dist:.2f}$',lag_term]])
     @staticmethod
     def terms(m):
         if m.get('feesEnabled') is False:
@@ -1974,8 +1879,8 @@ class PaperEngine:
 
     def try_entry(self,start,now):
         s=self.state;record=s.get('radarConfirmed') or {}
-        d=record.get('side') if record.get('start')==start else None
-        score=record.get('score') if d else None
+        d=self.signal.get('direction') if self.signal and record.get('start')==start else None
+        score=self.signal.get('score') if d else None
         if score is None:d=None
         s['locked']=s['activePos']['direction'] if s['activePos'] else d
         if self.intent and self.intent['direction']!=d:self.intent=None
