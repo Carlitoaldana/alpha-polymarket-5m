@@ -1575,7 +1575,7 @@ from collections import deque
 class PaperEngine:
     def __init__(self, feed):
         self.feed=feed; self.lock=threading.RLock(); self.trades=deque(); self.samples=deque(); self.bids={}; self.asks={}; self.candle={}; self.bookAt=self.tradeAt=self.polyAt=0; self.btc=0; self.quotes={}; self.market=None; self.signal=None; self.entryStatus='Conectando'; self.error='Conectando'; self.notice=''; self.storageError=''; self.seen=deque(maxlen=1000); self.ack=None
-        # Cerebro V5 — resolución de ronda + microflujo, reset por ronda
+        # Cerebro V4 — microestructura pura, reset por ronda
         self.strength_ema=None
         self.vel_prev=None
         self.vel_prev_at=0
@@ -1757,109 +1757,74 @@ class PaperEngine:
             self.handle_exit(pos,now)
         self.try_entry(start,now)
 
-    def resolution_context(self, start, now, f):
-        """Contexto oficial de la ronda; jamás usar Coinbase contra un target Polymarket."""
-        remaining = start + 300 - now
-        o = f.get('oracle') or {}
-        if f.get('start') != start or remaining <= 0 or not o or f.get('tick_stuck'):
-            return None
-        try:
-            target = float(f['target'])
-            btc = float(o['value'])
-            ts = float(o['timestamp']) / 1000.0
-            recv = float(o['received_at']) / 1000.0
-        except (KeyError, TypeError, ValueError):
-            return None
-        age = now - ts
-        if not (math.isfinite(target) and math.isfinite(btc) and target > 0 and btc > 0
-                and start <= ts < start + 300 and -2 <= age < 18
-                and -2 <= now - recv < 6):
-            return None
-        # La incertidumbre incluye el retraso del dato oficial. Disminuye al cerrar.
-        horizon = min(300.0, remaining + max(0.0, age))
-        sigma = 12.0 + 28.0 * math.sqrt(horizon / 300.0)
-        # Ajustar en rondas volátiles usando variaciones Coinbase de esta ronda,
-        # nunca su nivel de precio absoluto para decidir UP/DOWN.
-        buckets = {}
-        for t, price in self.samples:
-            if max(start, now - 45.0) <= t <= now:
-                buckets[int(t)] = float(price)
-        points = sorted(buckets.items())
-        increments = [(p1 - p0) ** 2 / (t1 - t0)
-                      for (t0, p0), (t1, p1) in zip(points, points[1:])
-                      if 1 <= t1 - t0 <= 5]
-        if len(increments) >= 8:
-            observed = math.sqrt(sum(increments) / len(increments) * horizon)
-            sigma = max(sigma, observed)
-        return dict(start=start, btc=btc, target=target, dist=btc-target,
-                    remaining=remaining, sigma=sigma)
-
-    def publish_resolution(self, start, ctx, flow, indicators, book_ok):
-        """Una sola estimación para el radar y el filtro económico de entrada."""
-        s = self.state
-        remaining = ctx['remaining']
-        # El microflujo puede inclinar la decisión cerca del target, pero no
-        # reemplazar una ventaja territorial grande. Su influencia disminuye
-        # de forma continua con el tiempo; no hay bloqueo por último minuto.
-        flow_weight = 0.9 * math.sqrt(remaining / 300.0)
-        z = ctx['dist'] / max(1.0, ctx['sigma']) + flow_weight * flow
-        strength = math.tanh(0.675 * z)
-        p_up = max(0.02, min(0.98, (1.0 + strength) / 2.0))
-        record = s.get('radarConfirmed') or {}
-        prev = record.get('side') if record.get('start') == start else None
-        side = 'UP' if strength > 0 else 'DOWN' if strength < 0 else None
-        # Solo conservar una dirección débil si sigue del mismo lado.
-        # Nunca mantener una dirección contraria a la estimación actual.
-        if abs(strength) < (0.09 if side == prev else 0.16):
-            side = None
-        score = min(98, max(50, round(100 * (p_up if side == 'UP' else 1-p_up)))) if side else None
-        if side:
-            new_rec = dict(start=start, side=side, score=score)
-            if s.get('radarConfirmed') != new_rec:
-                s['radarConfirmed'] = new_rec
-                self.save()
-        status = '' if book_ok else 'SIN LIBRO VIGENTE · SOLO TARGET'
-        if not side:
-            status = 'CERCA DEL TARGET · SIN VENTAJA CLARA' if book_ok else status
-        self.signal = dict(
-            direction=side, score=score,
-            label=(f"{side} · Fuerza {score}/100" if side else 'Sin ventaja clara de resolución'),
-            ind=indicators + [
-                ['Edge', f"{ctx['dist']:+.1f}$", math.tanh(ctx['dist']/ctx['sigma'])],
-                ['Str', f'{strength:+.2f}', strength],
-            ],
-            status=status, actionable=bool(side and book_ok),
-            p_up=p_up, context=ctx,
-        )
-        self.error = ''
-        if not book_ok or not side:
-            self.entryStatus = status
-
     def update_signal(self,start,now,f):
-        """Microflujo de la ronda subordinado a distancia oficial y tiempo."""
-        ctx = self.resolution_context(start, now, f)
-        if ctx is None:
-            self.signal = None
-            self.error = f.get('error') or 'Esperando BTC/target oficial vigente'
-            self.entryStatus = self.error
-            # Sin contexto no se debe conservar una intención ejecutable.
-            self.intent = None
-            return
+        """
+        Cerebro V4 — microestructura de mercado (sin peso dominante del target).
 
+        Componentes (solo ronda actual):
+          OFI   = Order Flow Imbalance del libro Coinbase (top niveles, $ notional)
+          CVD   = delta de volumen ejecutado corto (~12–18 s)
+          MICRO = lean del microprice vs mid (presión inmediata de liquidez)
+          VEL   = velocidad de BTC (~8–12 s)
+          ACCEL = cambio de velocidad (aceleración)
+          LIQ   = presión de liquidez (grosor relativo bids vs asks)
+          POLY  = desequilibrio de precios UP/DOWN en Polymarket (solo confirmación suave)
+
+        El target oficial NO decide la dirección. Solo se usa de forma secundaria
+        y débil cuando queda poco tiempo y el movimiento es extremo.
+
+        Sin esperas artificiales ni confirmaciones por timer.
+        Histeresis mínima por umbrales de fuerza para evitar flip-flop de ruido.
+        Todo se reinicia en el rollover de ronda.
+        """
+        s = self.state
+        o = f.get('oracle')
+        target = f.get('target')
         clamp = lambda x: max(-1.0, min(1.0, float(x)))
+
         book_ok = (
-            0 <= now - self.bookAt < 5
-            and 0 <= now - self.tradeAt < 5
+            now - self.bookAt < 5
+            and now - self.tradeAt < 5
+            and f.get('start') == start
             and len(self.samples) >= 3
             and self.bookAt >= start
             and self.tradeAt >= start
+            and start <= now < start + 300
             and self.bids and self.asks
         )
+
+        def keep_confirmed(status):
+            record = s.get('radarConfirmed') or {}
+            if record.get('start') == start and record.get('side'):
+                self.signal = dict(
+                    direction=record['side'],
+                    score=record.get('score'),
+                    label=f"{record['side']} · Fuerza {record.get('score', '--')}/100",
+                    ind=[],
+                    status=status,
+                )
+                return True
+            return False
+
         if not book_ok:
-            self.strength_ema = None
-            self.publish_resolution(start, ctx, 0.0,
-                                    [['Obi', '--', 0.0], ['Cvd', '--', 0.0], ['Mom', '--', 0.0]], False)
+            if not keep_confirmed('DATOS TEMPORALES'):
+                self.error = f.get('error') or 'Esperando libro / muestras de ronda'
+                self.entryStatus = self.error
             return
+
+        # BTC oficial solo para edge débil y UI; la dirección sale del flujo
+        btc_val = None
+        if o and o.get('value') is not None and o.get('timestamp') is not None:
+            btc_age = now - o['timestamp'] / 1000.0
+            recv_age = now - (o.get('received_at', 0) / 1000.0) if o.get('received_at') else 999
+            btc_fresh = (
+                -2 <= btc_age < 18
+                and recv_age < 6
+                and not f.get('tick_stuck')
+                and o['timestamp'] / 1000 >= start
+            )
+            if btc_fresh:
+                btc_val = float(o['value'])
 
         # ---------- 1) OFI / Order Flow Imbalance (notional top levels) ----------
         bid_levels = sorted(self.bids.items(), key=lambda x: -x[0])[:8]
@@ -1921,38 +1886,105 @@ class PaperEngine:
 
         # ---------- 6) Polymarket UP/DOWN (confirmación suave) ----------
         poly_n = 0.0
-        if (self.market and self.market.get('slug') == f'btc-updown-5m-{start}'
-                and 0 <= now - self.polyAt < 5
-                and 'UP' in self.quotes and 'DOWN' in self.quotes):
+        if self.quotes and 'UP' in self.quotes and 'DOWN' in self.quotes:
             up_bid = self.quotes['UP'].get('bid')
             down_bid = self.quotes['DOWN'].get('bid')
             if isinstance(up_bid, (int, float)) and isinstance(down_bid, (int, float)):
                 poly_raw = ((up_bid - 50.0) - (down_bid - 50.0)) / 50.0
                 poly_n = clamp(poly_raw)
 
-        # El flujo solo aporta contexto de movimiento, no una segunda
-        # predicción independiente del resultado de la ronda.
-        raw = clamp((
-            0.26 * clamp(ofi * 1.8)
-            + 0.22 * clamp(cvd_n * 1.4)
-            + 0.16 * micro_lean
-            + 0.18 * vel_n
-            + 0.08 * accel_n
-            + 0.06 * liq_n
-            + 0.04 * poly_n
-        ))
+        # ---------- 7) Edge al target: SOLO secundario y débil ----------
+        edge_n = 0.0
+        remaining = max(1.0, start + 300 - now)
+        if btc_val is not None and target is not None:
+            dist = btc_val - float(target)
+            scale = 35.0 + 25.0 * (remaining / 300.0)
+            edge_n = clamp(dist / scale)
+
+        # ---------- Composición (microestructura dominante) ----------
+        t_frac = max(0.0, min(1.0, (300.0 - remaining) / 280.0))
+        w_ofi   = 0.26
+        w_cvd   = 0.22
+        w_micro = 0.16
+        w_vel   = 0.18 + 0.04 * t_frac
+        w_accel = 0.08
+        w_liq   = 0.06
+        w_poly  = 0.04
+        w_edge  = 0.04 + 0.06 * t_frac
+        wsum = w_ofi + w_cvd + w_micro + w_vel + w_accel + w_liq + w_poly + w_edge
+        w_ofi, w_cvd, w_micro, w_vel, w_accel, w_liq, w_poly, w_edge = (
+            x / wsum for x in (w_ofi, w_cvd, w_micro, w_vel, w_accel, w_liq, w_poly, w_edge)
+        )
+
+        raw = (
+            w_ofi   * clamp(ofi * 1.8)
+            + w_cvd   * clamp(cvd_n * 1.4)
+            + w_micro * micro_lean
+            + w_vel   * vel_n
+            + w_accel * accel_n
+            + w_liq   * liq_n
+            + w_poly  * poly_n
+            + w_edge  * edge_n
+        )
+        raw = clamp(raw)
+
         if self.strength_ema is None:
             self.strength_ema = raw
         else:
             alpha = 0.42 if abs(raw) > 0.22 else 0.28
             self.strength_ema += alpha * (raw - self.strength_ema)
-        # No suavizar ni atrasar la distancia oficial: el target se evalúa en
-        # cada lectura nueva; solo se suaviza el ruido del microflujo.
-        self.publish_resolution(start, ctx, self.strength_ema, [
-            ['Obi', f'{50 + 50 * ofi:.0f}% BIDS', ofi],
-            ['Cvd', f'${cvd:.0f}', clamp(cvd_n)],
-            ['Mom', f'{vel:+.1f}$', vel_n],
-        ], True)
+        strength = self.strength_ema
+
+        # ---------- Decisión con histeresis (sin timer de confirmación) ----------
+        ENTER = 0.16
+        HOLD  = 0.09
+        FLIP  = 0.24
+
+        record = s.get('radarConfirmed') or {}
+        confirmed = record['side'] if record.get('start') == start else None
+
+        direction = None
+        if abs(strength) >= ENTER:
+            direction = 'UP' if strength > 0 else 'DOWN'
+        elif confirmed and abs(strength) >= HOLD:
+            if (confirmed == 'UP' and strength > -HOLD) or (confirmed == 'DOWN' and strength < HOLD):
+                direction = confirmed
+
+        if confirmed and direction and direction != confirmed:
+            if abs(strength) < FLIP:
+                direction = confirmed
+
+        if not direction and confirmed and abs(strength) >= HOLD * 0.7:
+            direction = confirmed
+
+        score = None
+        if direction:
+            signed = strength if direction == 'UP' else -strength
+            score = max(55, min(98, int(52 + 46 * max(0.0, signed) + 0.5)))
+
+        if direction and score is not None:
+            new_rec = dict(start=start, side=direction, score=score)
+            if s.get('radarConfirmed') != new_rec:
+                s['radarConfirmed'] = new_rec
+                self.save()
+
+        self.signal = dict(
+            direction=direction,
+            score=score,
+            label=(f"{direction} · Fuerza {score}/100" if direction else "Esperando señal del cerebro"),
+            ind=[
+                ['Obi', f'{50 + 50 * ofi:.0f}% BIDS', ofi],
+                ['Cvd', f'${cvd:.0f}', clamp(cvd_n)],
+                ['Mom', f'{vel:+.1f}$', vel_n],
+                ['Edge', f'{(btc_val - float(target)):+.1f}$' if (btc_val is not None and target is not None) else '--', edge_n],
+                ['Str', f'{strength:+.2f}', strength],
+            ],
+            status='' if direction else 'MICROFLUJO',
+        )
+        if not direction:
+            self.entryStatus = 'Esperando señal del cerebro'
+        else:
+            self.error = ''
 
     @staticmethod
     def terms(m):
@@ -2040,9 +2072,9 @@ class PaperEngine:
 
     def _block_still_active(self, direction, start, now, score, aligned, ask):
         """
-        Tras cualquier salida defensiva perdedora (MISTAKE/FLIP/DEFENSE/REV/EXHAUST):
-        no reentrar en la misma dirección mientras sea la misma tesis fallida.
-        Contrato más barato o señal residual NO cuentan como oportunidad nueva.
+        Tras MISTAKE/FLIP perdedor: no reentrar en la misma dirección mientras
+        los fundamentales sigan en contra. El flujo residual de la señal fallida
+        NO desbloquea (evita el ciclo 41¢→8¢→10¢→5¢).
         """
         b = self.entry_block
         if not b or b.get('round') != start:
@@ -2056,7 +2088,7 @@ class PaperEngine:
         tgt = f.get('target')
         btc = o.get('value')
         if btc is None or tgt is None:
-            b['status'] = f"Tras {b.get('reason', 'defensa')} · sin BTC/target"
+            b['status'] = 'Tras tesis rota · sin BTC/target'
             return True
         dist = float(btc) - float(tgt)
         signed_now = dist if direction == 'UP' else -dist
@@ -2065,46 +2097,22 @@ class PaperEngine:
             pd = float(b['dist'])
             signed_prev = pd if direction == 'UP' else -pd
 
-        # Recuperación fundamental real (no "sigue barato")
-        fundamental_ok = signed_now > 2.0  # ya a favor del lado, no solo "menos mal"
-        improved = (
-            signed_prev is not None
-            and (signed_now - signed_prev) >= 18.0
-            and signed_now > -5.0
-        )
-
+        fundamental_ok = signed_now > -3.0
+        improved = signed_prev is not None and (signed_now - signed_prev) >= 15.0 and signed_now > -8.0
         live = self.signal or {}
         live_dir = live.get('direction')
         live_score = live.get('score')
         signal_ok = (
             live_dir == direction
             and isinstance(live_score, (int, float))
-            and live_score >= 82
+            and live_score >= 80
         )
-        # score debe superar claramente el de la entrada fallida
-        score_lift = True
-        if b.get('score') is not None and score is not None:
-            score_lift = float(score) >= float(b['score']) + 8
-
-        # Precio más bajo en la misma dirección = misma tesis deteriorada, no edge nuevo
-        cheaper_same_thesis = False
-        if ask is not None and b.get('ask') is not None:
-            cheaper_same_thesis = float(ask) <= float(b['ask']) + 2.0
-
-        if cheaper_same_thesis and not fundamental_ok:
-            b['status'] = (
-                f"Tras {b.get('reason', 'defensa')} · mismo lado más barato "
-                f"no es oportunidad nueva (ask {ask}¢, signed_dist={signed_now:+.1f}$)"
-            )
-            return True
-
-        if (fundamental_ok or improved) and signal_ok and score_lift and aligned is not None and aligned >= 0.24:
+        if (fundamental_ok or improved) and signal_ok and aligned is not None and aligned >= 0.22:
             self.entry_block = None
             return False
-
         b['status'] = (
-            f"Tras {b.get('reason', 'defensa')} · {direction} "
-            f"signed_dist={signed_now:+.1f}$ live={live_dir or '—'} · sin tesis nueva"
+            f'Tras tesis rota · {direction} signed_dist={signed_now:+.1f}$ '
+            f'live={live_dir or "—"} · sin recuperación fundamental'
         )
         return True
 
@@ -2116,17 +2124,22 @@ class PaperEngine:
         """
         s = self.state
         bp = self.brain_params()
+        record = s.get('radarConfirmed') or {}
         sig = self.signal or {}
         live_dir = sig.get('direction') if sig.get('direction') in ('UP', 'DOWN') else None
         live_score = sig.get('score') if isinstance(sig.get('score'), (int, float)) else None
 
-        # Ambos modos respetan la señal vigente del mismo cálculo.
-        # Clásico conserva sus límites de precio, entradas y TP.
-        d = live_dir
-        score = live_score
-        if not sig.get('actionable'):
-            d = None
-            score = None
+        # Auto opera la señal VIVA; classic usa radarConfirmed
+        if bp['mode'] == 'auto':
+            d = live_dir
+            score = live_score
+            if d and record.get('start') == start and record.get('side') == d and record.get('score') is not None:
+                score = max(float(score or 0), float(record['score']))
+        else:
+            d = record.get('side') if record.get('start') == start else None
+            score = record.get('score') if d else None
+            if score is None:
+                d = None
 
         s['locked'] = s['activePos']['direction'] if s['activePos'] else d
         if self.intent and self.intent.get('direction') != d:
@@ -2153,11 +2166,14 @@ class PaperEngine:
         status = None
         edge_meta = {}
 
-        # Mismo contexto oficial que acaba de producir la señal del radar.
-        ctx = sig.get('context') or {}
-        target = ctx.get('target')
-        btc = ctx.get('btc')
-        dist = ctx.get('dist')
+        # Contexto oficial BTC / target (necesario para Auto)
+        f = self.feed.snapshot()
+        target = f.get('target')
+        o = f.get('oracle') or {}
+        btc = o.get('value')
+        dist = None  # BTC - target; >0 favorece UP
+        if target is not None and btc is not None:
+            dist = float(btc) - float(target)
 
         # Velocidad BTC (~10s) en $ hacia el target
         btc_vel = 0.0
@@ -2184,7 +2200,7 @@ class PaperEngine:
         elif not s['test500'] and self.goal_progress()['reached']:
             status = 'Meta de ganancias alcanzada'
         elif d not in ('UP', 'DOWN'):
-            status = sig.get('status') or self.error or 'Esperando señal del cerebro'
+            status = 'Esperando señal del cerebro'
         elif not self.market or self.market['slug'] != f'btc-updown-5m-{start}' or not 0 <= now - self.polyAt < 5 or not q:
             status = 'Esperando cotización vigente'
         elif remaining <= 3:
@@ -2243,51 +2259,41 @@ class PaperEngine:
                     # Velocidad firmada: positiva = BTC se mueve a favor de la posición
                     signed_vel = btc_vel if d == 'UP' else -btc_vel
 
-                    # La señal y la evaluación económica usan la MISMA
-                    # estimación de resolución; no pueden contradecirse.
-                    sigma = float(ctx['sigma'])
-                    p_up = float(sig['p_up'])
-                    p_resolve = p_up if d == 'UP' else 1.0 - p_up
-
-                    # --- Dirección correcta ≠ oportunidad rentable ---
-                    upside_c = max(0.0, 100.0 - float(ask))  # recorrido máximo a 100¢
-                    downside_c = float(ask)  # pérdida si el contrato va a 0
-                    # EV resolución (¢/contrato) tras fee de compra
-                    ev_resolve_c = p_resolve * 100.0 - float(ask) - fee_buy_c
-                    # p mínima para EV≥0 tras fees (breakeven)
-                    p_be = (float(ask) + fee_buy_c) / 100.0 if float(ask) + fee_buy_c < 100 else 1.0
-                    # colchón de seguridad sobre breakeven (agotamiento de tendencia / reversión)
-                    # a mayor ask, más cerca del techo → más riesgo de dar back
-                    exhaust_penalty = max(0.0, (float(ask) - 50.0) / 50.0)  # 0 en 50¢ … ~1 cerca de 100¢
-                    # p exigida crece cuando queda poco recorrido
-                    p_needed = min(0.97, p_be + 0.04 + 0.10 * exhaust_penalty)
-
-                    conf = max(0.0, min(1.0, ((score or 50) - 50) / 50.0))
-                    # recorrido de scalp REALISTA: no asumir que siempre llega a 100
-                    # con poco upside el scalp se agota aunque la dirección sea correcta
-                    room_frac = upside_c / max(1.0, float(ask))  # beneficio/riesgo en ¢
-                    usable = upside_c * min(1.0, p_resolve) * (0.30 + 0.45 * conf)
+                    # Movimiento típico restante (heurística de microestructura 5m, no predicción mágica)
+                    # escala con sqrt(tiempo) y un rango razonable de ruido BTC intradía corto
+                    sigma = 12.0 + 28.0 * ((remaining / 300.0) ** 0.5)
+                    # z: cuántas "sigmas" falta por recuperar (negativo = ya a favor)
+                    z = -signed_dist / max(1.0, sigma)
+                    # Probabilidad aproximada de resolución favorable (logistic sobre z)
+                    # z>0 significa que falta que el precio se mueva a favor
+                    import math as _m
+                    p_resolve = 1.0 / (1.0 + _m.exp(max(-12.0, min(12.0, z * 1.35 - signed_vel / 18.0))))
+                    # Impulso de flujo refuerza o penaliza
                     if aligned is not None:
-                        usable *= max(0.25, min(1.15, 0.65 + aligned))
+                        p_resolve = max(0.02, min(0.98, p_resolve + 0.10 * aligned))
+
+                    # EV si se lleva a resolución (¢ por contrato, tras fee compra)
+                    # pago 100¢ si gana, 0 si pierde; coste = ask + fee_buy
+                    ev_resolve_c = p_resolve * 100.0 - float(ask) - fee_buy_c
+
+                    # Scalp: solo tiene sentido si el mark puede subir YA por flujo a favor
+                    # y el mercado no está "muerto" contra la tesis
+                    # upside de scalp usable: no el 100-ask completo si p_resolve es minúscula
+                    upside_c = max(0.0, 100.0 - float(ask))
+                    conf = max(0.0, min(1.0, ((score or 50) - 50) / 50.0))
+                    # recorrido plausible de mark ~ proporcional a p_resolve y flujo, no al chicharro
+                    usable = upside_c * p_resolve * (0.35 + 0.50 * conf)
+                    if aligned is not None:
+                        usable *= max(0.25, min(1.2, 0.65 + aligned))
+                    # con poco tiempo y en contra del target, castigar fuerte
                     if signed_dist < 0 and remaining < 150:
                         usable *= max(0.05, remaining / 150.0) * max(0.08, p_resolve)
-                    # tiempo corto + poco upside: la oportunidad de scalp se cierra
-                    if remaining < 40:
-                        usable *= 0.55
                     edge_scalp_c = usable - fee_rt_c - 0.5 * max(0.0, spread_c)
 
+                    # Mercado coherente: el ask no debería estar "regalado" si la tesis es sólida
+                    # ni "caro" sin edge; comparamos ask con p_resolve*100
                     fair_c = p_resolve * 100.0
-                    mispricing = fair_c - float(ask)
-
-                    # Riesgo/beneficio económico (ganancia máx. vs pérdida máx. en ¢)
-                    # Arriesgar ~ask para ganar ~upside; RR < 1 en asks altos
-                    risk_reward = upside_c / max(1.0, downside_c)
-
-                    # Expectancy neta de un round-trip fallido vs éxito (asimetría)
-                    # Si fallas pierdes casi ask; si aciertas ganas upside - fees
-                    net_win_c = upside_c - fee_rt_c
-                    net_lose_c = downside_c  # simplificado
-                    exp_c = p_resolve * net_win_c - (1.0 - p_resolve) * net_lose_c * 0.85
+                    mispricing = fair_c - float(ask)  # >0 = ask barato vs modelo
 
                     press = self.pressure_up()
                     book_ok = True
@@ -2306,14 +2312,10 @@ class PaperEngine:
                         signed_dist=round(signed_dist, 2),
                         remaining=round(remaining, 1),
                         p_resolve=round(p_resolve, 4),
-                        p_needed=round(p_needed, 4),
                         fair_c=round(fair_c, 2),
                         mispricing=round(mispricing, 2),
                         ev_resolve_c=round(ev_resolve_c, 2),
                         edge_scalp_c=round(edge_scalp_c, 2),
-                        risk_reward=round(risk_reward, 4),
-                        exp_c=round(exp_c, 2),
-                        upside_c=round(upside_c, 2),
                         btc_vel=round(btc_vel, 2),
                         signed_vel=round(signed_vel, 2),
                         sigma=round(sigma, 2),
@@ -2321,7 +2323,7 @@ class PaperEngine:
                         spread_c=round(spread_c, 2),
                     )
 
-                    # Rechazos: oportunidad agotada o no rentable (sin tope fijo de ¢)
+                    # Rechazos por oportunidad irreal (no por precio mínimo fijo)
                     if signed_dist < -8 and remaining < 180 and p_resolve < 0.22:
                         status = (
                             f'Sin camino realista · BTC {dist:+.1f}$ vs target · '
@@ -2329,27 +2331,7 @@ class PaperEngine:
                         )
                     elif p_resolve < 0.12:
                         status = f'Probabilidad de éxito demasiado baja · p≈{p_resolve*100:.1f}%'
-                    elif upside_c <= fee_rt_c + 1.0:
-                        status = (
-                            f'Oportunidad agotada · upside {upside_c:.1f}¢ ≤ fees {fee_rt_c:.1f}¢'
-                        )
-                    elif risk_reward < 0.12 and exp_c < min_edge:
-                        # p.ej. ask alto: ganar centavos arriesgando casi todo el stake
-                        status = (
-                            f'Oportunidad agotada · RR {risk_reward:.3f} · '
-                            f'upside {upside_c:.1f}¢ vs riesgo {downside_c:.1f}¢'
-                        )
-                    elif p_resolve < p_needed and edge_scalp_c < min_edge * 1.5:
-                        status = (
-                            f'Sin margen de seguridad · p≈{p_resolve*100:.0f}% < '
-                            f'necesario {p_needed*100:.0f}% · upside {upside_c:.1f}¢'
-                        )
-                    elif exp_c < 0.5 and edge_scalp_c < min_edge:
-                        status = (
-                            f'Expectancy insuficiente · exp {exp_c:.1f}¢ · '
-                            f'scalp {edge_scalp_c:.1f}¢ · p≈{p_resolve*100:.0f}%'
-                        )
-                    elif ev_resolve_c < 0 and edge_scalp_c < min_edge:
+                    elif ev_resolve_c < -2.0 and edge_scalp_c < min_edge:
                         status = (
                             f'EV negativo · EV {ev_resolve_c:.1f}¢ · scalp {edge_scalp_c:.1f}¢ · '
                             f'p≈{p_resolve*100:.1f}%'
@@ -2540,12 +2522,18 @@ class PaperEngine:
         else:
             book_aligned = None
 
-        # Contexto oficial vigente, misma referencia que el cerebro.
+        # Contexto de ronda / target (oficial)
         start = int(p.get('round') or (int(now) // 300 * 300))
         remaining = max(1.0, start + 300 - now)
         bp_mode_auto = (self.brain_params().get('mode') == 'auto')
-        ctx = self.resolution_context(start, now, self.feed.snapshot())
-        dist_target = ctx['dist'] if ctx else None
+        f = self.feed.snapshot()
+        target = f.get('target')
+        o = f.get('oracle') or {}
+        btc = o.get('value')
+        dist_target = None
+        if target is not None and btc is not None:
+            dist_target = float(btc) - float(target)
+            # positivo = BTC por encima del target (favorece UP)
 
         # Tolerancia al ruido: escala con volatilidad observada del mark
         # En mercados nerviosos exige más evidencia para cerrar en contra
@@ -2775,9 +2763,7 @@ class PaperEngine:
             abiertaUTC=datetime.datetime.fromtimestamp(p['opened'],datetime.timezone.utc).isoformat(),
             cierreUTC=datetime.datetime.now(datetime.timezone.utc).isoformat(),limite=p['limit'],presupuesto=p['budget']))
         # Tras tesis rota: invalidar la misma oportunidad (dirección + contexto), sin timer
-        # Toda salida defensiva invalida la oportunidad fallida (no solo MISTAKE/FLIP)
-        defensive = reason in ('MISTAKE', 'FLIP', 'DEFENSE', 'REV', 'EXHAUST')
-        if defensive and net <= 0:
+        if reason in ('MISTAKE', 'FLIP') and net <= 0:
             f = self.feed.snapshot()
             o = f.get('oracle') or {}
             tgt = f.get('target')
@@ -2790,12 +2776,12 @@ class PaperEngine:
                 dist=dist,
                 score=p.get('signalScore'),
                 ask=p.get('entryCents'),
-                exit_cents=price,
                 p_resolve=em.get('p_resolve'),
                 reason=reason,
                 closed_net=net,
             )
             self.intent = None
+            # La señal confirmada de esta ronda ya no justifica reentrar sola
             rec = s.get('radarConfirmed') or {}
             if rec.get('start') == p.get('round') and rec.get('side') == p.get('direction'):
                 s.pop('radarConfirmed', None)
@@ -2850,17 +2836,30 @@ class PaperEngine:
         start=int(now)//300*300
         if self.state['roundNumber']!=start:
             return None,None
-        ctx=self.resolution_context(start,now,f)
-        sig=self.signal
-        if ctx and sig and (sig.get('context') or {}).get('start')==start:
-            return sig,None
-        # Última lectura solo informativa: nunca habilita una compra.
         record=self.state.get('radarConfirmed') or {}
-        if not ctx and record.get('start')==start and record.get('side'):
-            return dict(direction=record['side'],score=record.get('score'),
-                        status='ÚLTIMA LECTURA · NO OPERABLE',
-                        label='Esperando BTC/target oficial vigente',ind=[]),None
-        return None,None
+        if record.get('start')!=start:
+            return (self.signal if self.signal and not self.signal.get('direction') else None),None
+        side=record['side']
+        o=f.get('oracle')
+        target=f.get('target')
+        left=start+300-now
+        valid=bool(o and target and f['start']==start and
+                   start<=o['timestamp']/1000<start+300 and
+                   -2<=now-o['timestamp']/1000<min(12,left/2) and
+                   now-o.get('received_at',0)/1000<5 and not f.get('tick_stuck'))
+        fresh=valid and now-self.tradeAt<5 and now-self.bookAt<5 and bool(self.signal)
+        score=record.get('score')
+        if score is not None:
+            score=min(99,score)
+        # No inventar un porcentaje al abrir una BD de una versión antigua.
+        # Desde la primera lectura válida, conservarlo hasta el cambio de ronda.
+        if fresh and score is not None:
+            return dict(direction=side,score=score,label=f'{side} · Fuerza actual {score}/100',
+                        ind=self.signal['ind'],status=''),None
+        msg=f'Última señal confirmada · {side}'
+        if score is not None:
+            msg+=f' · Fuerza {score}/100'
+        return dict(direction=side,score=score,status='ÚLTIMA LECTURA',label=msg,ind=[]),None
 
     def pressure_up(self):
         if time.time()-self.bookAt>=5 or not self.bids or not self.asks: return None
