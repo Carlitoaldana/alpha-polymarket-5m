@@ -1959,74 +1959,243 @@ class PaperEngine:
         return dict(remaining=left,percent=pct,reached=not left)
 
     def try_entry(self,start,now):
-        s=self.state;record=s.get('radarConfirmed') or {}
-        d=record.get('side') if record.get('start')==start else None
-        score=record.get('score') if d else None
-        if score is None:d=None
-        s['locked']=s['activePos']['direction'] if s['activePos'] else d
-        if self.intent and self.intent['direction']!=d:self.intent=None
-        q=self.quotes.get(d,{})
-        stake=round(s['assignedCapital']*s['stakePct']/100,2)
-        price=q.get('ask',100)
-        if s['activePos']:status='Posición abierta'
-        elif self.storageError:status=self.storageError
-        elif not s['botRunning']:status='Bot pausado · pulsa INICIAR'
-        elif s['test500'] and len(s['history'])+len(s['pendingPositions'])>=500:status='Prueba de 500 · esperando cierres' if s['pendingPositions'] else 'Prueba completada'
-        elif not s['test500'] and self.goal_progress()['reached']:status='Meta de ganancias alcanzada'
-        elif s['entriesThisRound']>=s['maxEntriesPerRound']:status='Máximo de entradas de esta ronda alcanzado'
-        elif d not in ('UP','DOWN'):status='Esperando señal del cerebro'
-        elif not self.market or self.market['slug']!=f'btc-updown-5m-{start}' or not 0<=now-self.polyAt<5 or not q:status='Esperando cotización vigente'
-        elif start+300-now<=5:status='Ronda por finalizar'
-        elif not 0<price<100 or price>s['maxEntryPriceCents'] or price>=s['takeProfitCents']:status=f"Esperando precio de entrada · {d} {price:.1f}¢ · límite {s['maxEntryPriceCents']}¢"
-        elif not 0<stake<=self.available():status='Saldo insuficiente para la apuesta'
-        else:
-            if self.intent is None:
-                self.intent=dict(at=now,ref=price,score=score,direction=d)
-            order=self.intent
-            if order['direction']!=d or now-order['at']>5:
-                self.intent=None
-                self.entryStatus='Renovando cotización'
-                return
-            if min(now,q['at'])<order['at']+.5:
-                self.entryStatus='Confirmando precio'
-                return
-            self.intent=None
-            rate=self.market['rate']
-            fill=self.fill(q['asks'],rate,budget=stake,limit=min(s['maxEntryPriceCents'],s['takeProfitCents']-.000001))
-            if not fill or fill['qty']<self.market['minimum']:
-                self.entryStatus='Sin liquidez suficiente o por debajo del mínimo'
-                return
-            avg=fill['avg']
-            s['activePos']=dict(direction=d,slug=self.market['slug'],round=start,stopPct=s['stopLossPct'],
-                entryCents=avg,stopCents=avg*(1-s['stopLossPct']/100) if s['stopLossPct'] else 0,
-                targetCents=s['takeProfitCents'],stakeUsd=round(fill['gross']+fill['fee'],6),
-                contracts=fill['qty'],currentCents=q['bid'],openTime=self.clock('%H:%M:%S'),
-                rate=rate,buyFee=fill['fee'],principal=fill['gross'],signalScore=score,
-                ref=order['ref'],delayMs=round(1000*(now-order['at'])),opened=now,limit=s['maxEntryPriceCents'],budget=stake)
-            s['entriesThisRound']+=1;self.save()
-            self.entryStatus=self.storageError or f'Compra {d} · {avg:.2f}¢'
-            return
-        self.intent=None
-        self.entryStatus=status
+        """
+        Scalper autónomo: el cerebro decide dirección, timing y si el precio
+        ejecutable ofrece margen suficiente (recorrido, comisiones, liquidez, riesgo).
 
+        Sin tope de entradas por ronda ni techo/suelo de precio fijado por el usuario.
+        Tras un cierre, el mismo ciclo puede reabrir de inmediato si el edge es válido.
+        """
+        s = self.state
+        record = s.get('radarConfirmed') or {}
+        d = record.get('side') if record.get('start') == start else None
+        score = record.get('score') if d else None
+        if score is None:
+            d = None
+        s['locked'] = s['activePos']['direction'] if s['activePos'] else d
+        if self.intent and self.intent.get('direction') != d:
+            self.intent = None
+
+        q = self.quotes.get(d, {}) if d else {}
+        stake = round(s['assignedCapital'] * s['stakePct'] / 100.0, 2)
+        ask = q.get('ask', 100)
+        bid = q.get('bid', -1)
+
+        strength = None
+        sig = self.signal or {}
+        for row in (sig.get('ind') or []):
+            if row and row[0] == 'Str' and len(row) >= 3:
+                try:
+                    strength = float(row[2])
+                except (TypeError, ValueError):
+                    pass
+                break
+        aligned = None
+        if strength is not None and d in ('UP', 'DOWN'):
+            aligned = strength if d == 'UP' else -strength
+
+        remaining = start + 300 - now
+        status = None
+
+        if s['activePos']:
+            status = 'Posición abierta'
+        elif self.storageError:
+            status = self.storageError
+        elif not s['botRunning']:
+            status = 'Bot pausado · pulsa INICIAR'
+        elif s['test500'] and len(s['history']) + len(s['pendingPositions']) >= 500:
+            status = 'Prueba de 500 · esperando cierres' if s['pendingPositions'] else 'Prueba completada'
+        elif not s['test500'] and self.goal_progress()['reached']:
+            status = 'Meta de ganancias alcanzada'
+        elif d not in ('UP', 'DOWN'):
+            status = 'Esperando señal del cerebro'
+        elif not self.market or self.market['slug'] != f'btc-updown-5m-{start}' or not 0 <= now - self.polyAt < 5 or not q:
+            status = 'Esperando cotización vigente'
+        elif remaining <= 3:
+            status = 'Ronda por finalizar'
+        elif not isinstance(ask, (int, float)) or not (0 < ask < 100):
+            status = f'Sin precio ejecutable · ask {ask}'
+        elif not 0 < stake <= self.available():
+            status = 'Saldo insuficiente para la apuesta'
+        elif score is None or score < 62:
+            status = f'Señal débil · fuerza {score or "--"}'
+        elif aligned is not None and aligned < 0.14:
+            status = 'Impulso insuficiente para entrada'
+        else:
+            rate = float(self.market['rate'] or 0)
+            spread_c = (ask - bid) if isinstance(bid, (int, float)) and bid >= 0 else 50.0
+
+            # --- Margen autónomo (no es un techo manual fijo) ---
+            # Recorrido potencial hasta resolución favorable ≈ (100 - ask) ¢
+            upside_c = max(0.0, 100.0 - float(ask))
+            # Coste round-trip aproximado en ¢ por contrato (fee compra + fee venta a mid plausible)
+            # fee ≈ rate * p * (1-p) en $ por $1 nocional → en ¢: 100 * rate * (p/100)*(1-p/100)
+            p = float(ask) / 100.0
+            fee_buy_c = 100.0 * rate * p * (1.0 - p)
+            # venta asumida cerca del ask actual o algo mejor; peor caso venta al bid
+            p_exit = max(0.01, min(0.99, (float(bid) if isinstance(bid, (int, float)) and bid > 0 else float(ask) * 0.9) / 100.0))
+            fee_sell_c = 100.0 * rate * p_exit * (1.0 - p_exit)
+            fee_rt_c = fee_buy_c + fee_sell_c
+            spread_cost_c = max(0.0, spread_c)
+
+            # Edge neto en ¢ si el contrato se resolviera a favor (techo teórico)
+            edge_resolve_c = upside_c - fee_buy_c
+            # Edge de scalp: recorrido plausible antes de fees/spread
+            # Con score alto se asume más recorrido usable; con poco tiempo, menos
+            conf = max(0.0, min(1.0, ((score or 50) - 50) / 50.0))
+            time_frac = max(0.0, min(1.0, remaining / 300.0))
+            # recorrido usable estimado (no predicción de cierre de ronda: tramo de impulso)
+            usable_upside_c = upside_c * (0.25 + 0.55 * conf) * (0.45 + 0.55 * time_frac)
+            if aligned is not None:
+                usable_upside_c *= max(0.35, min(1.15, 0.7 + aligned))
+
+            edge_scalp_c = usable_upside_c - fee_rt_c - 0.5 * spread_cost_c
+
+            # Riesgo: a asks muy altos el downside hasta 0 es casi el stake entero
+            # y el upside es mínimo → rechazar aunque haya señal
+            risk_reward = (upside_c / max(1.0, float(ask))) if ask > 0 else 0.0
+
+            # Liquidez: profundidad del ask
+            asks = q.get('asks') or []
+            depth = 0.0
+            try:
+                for lvl in asks[:5]:
+                    depth += float(lvl.get('size') or 0)
+            except Exception:
+                depth = 0.0
+            min_qty = float(self.market.get('minimum') or 1)
+
+            if upside_c < max(3.0, fee_rt_c * 2.5):
+                status = f'Sin margen · upside {upside_c:.1f}¢ tras fees'
+            elif edge_resolve_c < 2.0:
+                status = f'Margen de resolución insuficiente · {edge_resolve_c:.1f}¢'
+            elif edge_scalp_c < 1.2 and score < 88:
+                status = f'Edge de scalp bajo · {edge_scalp_c:.1f}¢'
+            elif risk_reward < 0.08 and score < 90:
+                # p.ej. ask 93+ → upside/ask muy pobre salvo señal extrema
+                status = f'Riesgo/recompensa pobre · RR {risk_reward:.3f}'
+            elif spread_c > 10 and score < 82:
+                status = f'Spread amplio {spread_c:.1f}¢ · esperando liquidez'
+            elif depth > 0 and depth < min_qty:
+                status = 'Profundidad insuficiente en el ask'
+            else:
+                status = None
+                # adjuntar métricas al intent
+                edge_meta = dict(
+                    upside_c=round(upside_c, 2),
+                    edge_scalp_c=round(edge_scalp_c, 2),
+                    edge_resolve_c=round(edge_resolve_c, 2),
+                    fee_rt_c=round(fee_rt_c, 3),
+                    risk_reward=round(risk_reward, 4),
+                    spread_c=round(spread_c, 2),
+                )
+
+        if status is not None:
+            self.intent = None
+            self.entryStatus = status
+            return
+
+        if self.intent is None:
+            self.intent = dict(
+                at=now,
+                ref=ask,
+                score=score,
+                direction=d,
+                reason='SCALP',
+                strength=aligned,
+                edge=edge_meta,
+            )
+        order = self.intent
+        if order['direction'] != d:
+            self.intent = None
+            self.entryStatus = 'Señal cambió · cancelando intent'
+            return
+        if q.get('at') is not None and q['at'] + 0.05 < order['at']:
+            self.entryStatus = 'Esperando libro fresco'
+            return
+
+        # Revalidar ask: si el precio empeoró tanto que ya no hay margen, abortar
+        live_ask = q.get('ask', ask)
+        if isinstance(live_ask, (int, float)) and live_ask > order['ref'] + max(2.0, 0.15 * (100 - order['ref'])):
+            self.intent = None
+            self.entryStatus = f'Ask se deterioró {order["ref"]:.1f}→{live_ask:.1f}¢'
+            return
+
+        rate = self.market['rate']
+        # Límite de fill = ask de mercado + holgura mínima de libro (no techo manual de usuario)
+        fill_cap = min(96.0, float(live_ask) + 1.5)
+        fill = self.fill(q['asks'], rate, budget=stake, limit=fill_cap)
+        if not fill or fill['qty'] < self.market['minimum']:
+            self.intent = None
+            self.entryStatus = 'Sin liquidez suficiente o por debajo del mínimo'
+            return
+
+        avg = fill['avg']
+        # Rechazo final si el fill medio destruye el margen
+        upside_fill = 100.0 - avg
+        if upside_fill < 3.5:
+            self.intent = None
+            self.entryStatus = f'Fill sin margen · {avg:.1f}¢'
+            return
+
+        entry_reason = 'SCALP'
+        if score >= 85 and aligned is not None and aligned >= 0.28:
+            entry_reason = 'IMPULSE'
+        elif remaining < 60:
+            entry_reason = 'LATE_SCALP'
+        em = order.get('edge') or {}
+        if em.get('edge_scalp_c', 0) >= 8 and score >= 75:
+            entry_reason = 'EDGE'
+
+        s['activePos'] = dict(
+            direction=d,
+            slug=self.market['slug'],
+            round=start,
+            stopPct=s.get('stopLossPct') or 0,
+            entryCents=avg,
+            stopCents=(avg * (1 - s['stopLossPct'] / 100.0) if s.get('stopLossPct') else 0),
+            targetCents=s.get('takeProfitCents') or 99,
+            stakeUsd=round(fill['gross'] + fill['fee'], 6),
+            contracts=fill['qty'],
+            currentCents=q.get('bid', avg),
+            openTime=self.clock('%H:%M:%S'),
+            rate=rate,
+            buyFee=fill['fee'],
+            principal=fill['gross'],
+            signalScore=score,
+            ref=order['ref'],
+            delayMs=round(1000 * (now - order['at'])),
+            opened=now,
+            limit=None,
+            budget=stake,
+            entryReason=entry_reason,
+            edgeMeta=em,
+            peakNet=None,
+            peakCents=None,
+        )
+        s['entriesThisRound'] = s.get('entriesThisRound', 0) + 1
+        self.intent = None
+        self.save()
+        self.entryStatus = self.storageError or (
+            f'Compra {d} · {avg:.2f}¢ · {entry_reason} · edge {em.get("edge_scalp_c", "?")}¢'
+        )
     @staticmethod
     def clock(fmt):return datetime.datetime.now(ZoneInfo('America/New_York')).strftime(fmt)
 
     def handle_exit(self,p,now):
         """
-        Gestión de salida reactiva (sin esperas artificiales).
+        Salida adaptativa al ruido de Polymarket BTC 5m.
 
-        Prioridad:
-          1) Take Profit configurado
-          2) Stop Loss configurado (si está activo)
-          3) Protección dinámica de ganancias:
-             - Trail sobre el pico de PnL neto no realizado
-             - Reversión fuerte del cerebro (dirección opuesta + fuerza alta)
-             - Agotamiento: presión del libro y fuerza a favor se colapsan
-               mientras se devuelve una parte material del pico
+        Distingue oscilación temporal vs pérdida real de fuerza usando:
+          - volatilidad reciente del mark (¢ de la posición)
+          - velocidad del mark y del impulso BTC (cerebro)
+          - presión compradora/vendedora del libro
+          - distancia al target oficial y tiempo restante
+          - pico de PnL neto (comisiones incluidas)
 
-        Usa liquidez de bids disponible ya. Latencia de ejecución se registra
-        en demoraVentaMs al cerrar.
+        No usa umbrales fijos de "X %" del contrato: los tolera según
+        la volatilidad observada de esta posición. Prioriza proteger
+        ganancias materiales y evita cerrar en rojo por ruido.
         """
         q = self.quotes[p['direction']]
         cur = q['bid']
@@ -2034,15 +2203,22 @@ class PaperEngine:
             return
         p['currentCents'] = cur
 
-        # --- PnL neto estimado al bid actual (después de comisión de venta) ---
         rate = float(p.get('rate') or 0)
-        # fee unitaria aproximada en $ por contrato a precio cur/100
         unit_fee = rate * (cur / 100.0) * (1.0 - cur / 100.0)
         est_gross = p['contracts'] * (cur / 100.0) - p['principal']
         est_sell_fee = p['contracts'] * unit_fee
         est_net = est_gross - p['buyFee'] - est_sell_fee
 
-        # Pico de ganancia neta y de precio (trail)
+        # --- Serie corta del mark de esta posición (ruido vs tendencia) ---
+        marks = p.get('markSeries')
+        if not isinstance(marks, list):
+            marks = []
+        marks.append((now, float(cur), float(est_net)))
+        # conservar ~20 s de historia
+        cutoff = now - 20.0
+        marks = [m for m in marks if m[0] >= cutoff][-40:]
+        p['markSeries'] = marks
+
         peak_net = p.get('peakNet')
         if peak_net is None or est_net > peak_net:
             p['peakNet'] = est_net
@@ -2052,7 +2228,20 @@ class PaperEngine:
             p['peakCents'] = cur
             peak_cents = cur
 
-        # Señal viva del cerebro (ya actualizada en este ciclo)
+        # Volatilidad y velocidad del mark (¢)
+        vol_c = 0.0
+        vel_c = 0.0
+        if len(marks) >= 4:
+            cents_list = [m[1] for m in marks]
+            mean_c = sum(cents_list) / len(cents_list)
+            var = sum((c - mean_c) ** 2 for c in cents_list) / max(1, len(cents_list) - 1)
+            vol_c = var ** 0.5
+            # velocidad: cambio reciente vs hace ~3–6 s
+            older = next((m for m in marks if now - m[0] >= 3.0), marks[0])
+            dt = max(0.25, now - older[0])
+            vel_c = (cur - older[1]) / dt  # ¢ por segundo
+
+        # Señal del cerebro
         sig = self.signal or {}
         sig_dir = sig.get('direction')
         sig_score = sig.get('score')
@@ -2064,115 +2253,171 @@ class PaperEngine:
                 except (TypeError, ValueError):
                     pass
                 break
-        # Fuerza firmada respecto a la posición abierta
         if strength is not None:
             aligned = strength if p['direction'] == 'UP' else -strength
             opposed = -aligned
         else:
             aligned = opposed = None
 
-        # Presión de libro a favor / en contra de la posición
-        press = self.pressure_up()  # % UP 0–100 o None
+        press = self.pressure_up()
         if press is not None:
-            if p['direction'] == 'UP':
-                book_aligned = (press - 50.0) / 50.0   # +1 = fuerte UP
-            else:
-                book_aligned = (50.0 - press) / 50.0
+            book_aligned = ((press - 50.0) / 50.0) if p['direction'] == 'UP' else ((50.0 - press) / 50.0)
         else:
             book_aligned = None
 
+        # Contexto de ronda / target (oficial)
+        start = int(p.get('round') or (int(now) // 300 * 300))
+        remaining = max(1.0, start + 300 - now)
+        f = self.feed.snapshot()
+        target = f.get('target')
+        o = f.get('oracle') or {}
+        btc = o.get('value')
+        dist_target = None
+        if target is not None and btc is not None:
+            dist_target = float(btc) - float(target)
+            # positivo = BTC por encima del target (favorece UP)
+
+        # Tolerancia al ruido: escala con volatilidad observada del mark
+        # En mercados nerviosos exige más evidencia para cerrar en contra
+        noise_floor = max(1.2, 0.55 * vol_c + 0.35 * abs(vel_c) * 2.0)
+        # giveback en $ tolerado antes de considerar "pérdida de fuerza"
+        stake = max(0.01, float(p.get('stakeUsd') or 1.0))
+        min_edge_usd = max(0.25, 0.03 * stake)
+
+        giveback = (peak_net - est_net) if peak_net is not None else 0.0
+        # giveback en ¢ desde el pico de precio
+        giveback_c = (peak_cents - cur) if peak_cents is not None else 0.0
+
         reason = None
-        # 1) TP hard
-        if cur >= p['targetCents']:
+        # 1) TP configurado (techo suave opcional del usuario)
+        if cur >= p.get('targetCents', 99):
             reason = 'TP'
-        # 2) SL hard
-        elif p.get('stopPct') and 0 <= cur <= p['stopCents']:
+        # 2) SL configurado
+        elif p.get('stopPct') and 0 <= cur <= p.get('stopCents', -1):
             reason = 'SL'
         else:
-            # 3) Protección dinámica — solo si hay ganancia material o hubo un pico claro
-            min_protect_usd = max(0.35, 0.04 * float(p['stakeUsd']))  # no reaccionar a ruido de centavos
-            giveback = (peak_net - est_net) if peak_net is not None else 0.0
-            giveback_pct = (giveback / peak_net) if peak_net and peak_net > 0.05 else 0.0
+            # --- Diagnóstico de reversión real vs ruido ---
+            # Movimiento del mark en dirección adversa (¢/s)
+            adverse_vel = -vel_c  # positivo = mark cayendo para la posición
 
-            # Reversión fuerte: cerebro en dirección opuesta con fuerza alta
-            hard_rev = (
+            # Coherencia: cerebro + libro empujan en contra
+            brain_against = (
                 sig_dir in ('UP', 'DOWN')
                 and sig_dir != p['direction']
                 and isinstance(sig_score, (int, float))
-                and sig_score >= 78
                 and opposed is not None
-                and opposed >= 0.22
             )
-            # Trail: se devolvió una fracción material del pico de ganancia
-            trail_hit = (
-                peak_net is not None
-                and peak_net >= min_protect_usd
-                and (
-                    (giveback >= max(0.55, 0.35 * peak_net) and giveback_pct >= 0.28)
-                    or (peak_net >= 1.5 * min_protect_usd and giveback_pct >= 0.40)
+            book_against = book_aligned is not None and book_aligned < 0
+
+            # Magnitud de "pérdida de fuerza" relativa a volatilidad
+            # Si vol_c es alto, una caída de pocos ¢ es ruido; si es bajo, es señal
+            structural = giveback_c >= max(noise_floor * 1.35, 2.0) or (
+                peak_net is not None and peak_net > min_edge_usd and giveback >= max(min_edge_usd, 0.30 * peak_net)
+            )
+
+            # Target: si BTC aún favorece la posición, exigir más evidencia para salir
+            target_supports = False
+            if dist_target is not None:
+                if p['direction'] == 'UP' and dist_target > 0:
+                    target_supports = True
+                elif p['direction'] == 'DOWN' and dist_target < 0:
+                    target_supports = True
+
+            # Tiempo: al final de ronda, proteger más rápido si hay ganancia
+            late = remaining < 45
+
+            # REVERSIÓN ESTRUCTURAL: cerebro fuerte en contra + mark adverso + no es micro-ruido
+            hard_rev = (
+                brain_against
+                and isinstance(sig_score, (int, float)) and sig_score >= 72
+                and opposed is not None and opposed >= 0.18
+                and structural
+                and adverse_vel >= -0.15  # no exigir velocidad si ya hay drawdown estructural
+            )
+            # Si el target aún apoya la posición, solo REV con score muy alto y giveback claro
+            if hard_rev and target_supports and not late:
+                hard_rev = (
+                    sig_score >= 84
+                    and opposed >= 0.26
+                    and giveback_c >= max(noise_floor * 1.8, 3.0)
                 )
-            )
-            # Agotamiento: estaba ganando, fuerza a favor se colapsa + libro en contra + giveback
+
+            # TRAIL adaptativo: proteger pico cuando el giveback supera el ruido típico
+            trail_hit = False
+            if peak_net is not None and peak_net >= min_edge_usd and est_net >= 0:
+                # fracción de pico tolerada crece con volatilidad
+                tol_frac = min(0.55, 0.22 + 0.04 * vol_c)
+                if late:
+                    tol_frac *= 0.75
+                trail_hit = giveback >= max(min_edge_usd, tol_frac * peak_net) and giveback_c >= noise_floor * 0.9
+
+            # EXHAUST: impulso a favor se apaga, libro en contra, se devuelve pico, sin ser un tick aislado
             exhaust = (
                 peak_net is not None
-                and peak_net >= min_protect_usd
+                and peak_net >= min_edge_usd
                 and est_net > 0
-                and giveback >= max(0.40, 0.22 * peak_net)
+                and giveback >= max(min_edge_usd * 0.8, 0.18 * peak_net)
+                and giveback_c >= noise_floor * 0.75
                 and aligned is not None
-                and aligned < 0.06
-                and book_aligned is not None
-                and book_aligned < -0.12
+                and aligned < 0.05
+                and book_against
+                and len(marks) >= 5
             )
-            # Si aún hay ganancia neta positiva y reversión dura → proteger YA
-            if hard_rev and est_net >= min_protect_usd * 0.6:
-                reason = 'REV'
-            elif hard_rev and peak_net is not None and peak_net >= min_protect_usd and giveback >= 0.25 * peak_net:
-                reason = 'REV'
-            elif trail_hit:
+
+            # Nunca cerrar en pérdida neta solo por ruido de un tick
+            # (salvo SL explícito del usuario, ya cubierto arriba)
+            if hard_rev:
+                if est_net >= min_edge_usd * 0.5 or (
+                    peak_net is not None and peak_net >= min_edge_usd and giveback >= 0.35 * peak_net
+                ):
+                    reason = 'REV'
+            if reason is None and trail_hit:
                 reason = 'TRAIL'
-            elif exhaust:
+            if reason is None and exhaust:
                 reason = 'EXHAUST'
+
+            # Últimos segundos con ganancia material: asegurar si el mark ya dio back ruido+
+            if reason is None and late and peak_net is not None and peak_net >= min_edge_usd and est_net > 0:
+                if giveback >= 0.45 * peak_net and giveback_c >= noise_floor:
+                    reason = 'TRAIL'
+
+        detail = dict(
+            peakNet=round(peak_net, 4) if peak_net is not None else None,
+            estNet=round(est_net, 4),
+            sigDir=sig_dir,
+            sigScore=sig_score,
+            volC=round(vol_c, 2),
+            velC=round(vel_c, 2),
+            givebackC=round(giveback_c, 2),
+            noise=round(noise_floor, 2),
+            remaining=round(remaining, 1),
+        )
 
         if not p.get('sell'):
             if reason:
-                p['sell'] = dict(
-                    reason=reason,
-                    at=now,
-                    ref=cur,
-                    peakNet=round(peak_net, 4) if peak_net is not None else None,
-                    estNet=round(est_net, 4),
-                    sigDir=sig_dir,
-                    sigScore=sig_score,
-                )
+                p['sell'] = dict(reason=reason, at=now, ref=cur, **detail)
                 self.save()
             else:
-                # Persistir picos sin generar orden
-                if p.get('peakNet') != peak_net or p.get('peakCents') != peak_cents:
-                    self.save()
+                # persistir serie / picos
+                self.save()
             return
 
         order = p['sell']
-        # Sin espera artificial: solo asegurar que el book no es anterior al intent
-        # (evita fill con snapshot obsoleto de >0.5s respecto al disparo)
         if q.get('at') is not None and q['at'] + 0.05 < order['at']:
             return
         reason = order['reason']
-        # TP intenta no vender por debajo del objetivo; el resto toma liquidez
         limit = p['targetCents'] if reason == 'TP' else 0
         fill = self.fill(q['bids'], p['rate'], quantity=p['contracts'], limit=limit)
         if not fill:
             if reason == 'TP':
-                # Sin liquidez al TP: cancelar intent y reevaluar (trail/SL pueden tomar el relevo)
                 p.pop('sell', None)
-                if p.get('stopPct') and 0 <= cur <= p['stopCents']:
+                if p.get('stopPct') and 0 <= cur <= p.get('stopCents', -1):
                     p['sell'] = dict(reason='SL', at=now, ref=cur)
                 self.save()
-            # Protective exits: reintentar el próximo tick con liquidez fresca
             return
         self.record_close(p, fill['avg'], reason, fill)
         self.state['activePos'] = None
         self.save()
-
 
     def record_close(self,p,price,reason,fill=None):
         s=self.state
@@ -2195,6 +2440,12 @@ class PaperEngine:
             netoAlDisparo=order.get('estNet') if order else None,
             senalAlCierre=order.get('sigDir') if order else None,
             fuerzaAlCierre=order.get('sigScore') if order else None,
+            motivoEntrada=p.get('entryReason'),
+            edgeEntrada=p.get('edgeMeta'),
+            volatilidadMark=order.get('volC') if order else None,
+            velocidadMark=order.get('velC') if order else None,
+            ruidoTolerado=order.get('noise') if order else None,
+            givebackCents=order.get('givebackC') if order else None,
             abiertaUTC=datetime.datetime.fromtimestamp(p['opened'],datetime.timezone.utc).isoformat(),
             cierreUTC=datetime.datetime.now(datetime.timezone.utc).isoformat(),limite=p['limit'],presupuesto=p['budget']))
         if (len(s['history'])>=500 if s['test500'] else self.goal_progress()['reached']):
