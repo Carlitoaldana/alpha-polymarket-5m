@@ -1110,7 +1110,7 @@ HTML_APP = r"""<!DOCTYPE html>
     }
     function renderRoundHistory(){
       const total=roundHistoryData.length,wins=roundHistoryData.filter(r=>r.resultado==='GANADA').length;
-      const reasons={'TP':'Take Profit','SL':'Stop Loss','SL (deslizamiento)':'Stop Loss','MANUAL':'Cierre manual','EXPIRE_WIN':'Liquidación oficial','EXPIRE_LOSS':'Liquidación oficial','TRAIL':'Trail ganancia','REV':'Reversión','EXHAUST':'Agotamiento','MISTAKE':'Tesis rota'};
+      const reasons={'TP':'Take Profit','SL':'Stop Loss','SL (deslizamiento)':'Stop Loss','MANUAL':'Cierre manual','EXPIRE_WIN':'Liquidación oficial','EXPIRE_LOSS':'Liquidación oficial','TRAIL':'Trail ganancia','REV':'Reversión','EXHAUST':'Agotamiento','MISTAKE':'Tesis rota','FLIP':'Señal invertida','DEFENSE':'Corte de pérdida'};
       $('roundHistoryBody').innerHTML=roundHistoryData.slice(0,historyLimit).map(r=>`<article class="rounded-xl border border-[#26343d] bg-[#0b1014] px-3 py-2 flex items-center justify-between gap-2">
         <div class="min-w-0 flex-1"><div class="text-xs font-bold text-[#f1f5f9]">BTC · <span style="color:${r.senal==='UP'?'#00e5a0':'#ff4d5a'}">${r.senal}</span> · ${reasons[r.motivo]||r.motivo}</div>
         <div class="text-[11px] text-[#94a3b8] mt-1">${cents(r.entry)} → ${cents(r.exit)} · ${r.fecha||''} ${r.cierre||r.hora} · Comisión $${r.comisiones.toFixed(3)}</div></div>
@@ -2072,69 +2072,48 @@ class PaperEngine:
 
     def _block_still_active(self, direction, start, now, score, aligned, ask):
         """
-        True = sigue bloqueada la reentrada en esa dirección.
-        Se levanta solo con evidencia de mercado distinta (no con el paso del tiempo).
+        Tras MISTAKE/FLIP perdedor: no reentrar en la misma dirección mientras
+        los fundamentales sigan en contra. El flujo residual de la señal fallida
+        NO desbloquea (evita el ciclo 41¢→8¢→10¢→5¢).
         """
         b = self.entry_block
         if not b or b.get('round') != start:
             self.entry_block = None
             return False
         if b.get('direction') != direction:
-            # Otra dirección: no aplica el bloqueo de la tesis anterior
             return False
 
         f = self.feed.snapshot()
         o = f.get('oracle') or {}
         tgt = f.get('target')
         btc = o.get('value')
-        dist = (float(btc) - float(tgt)) if (btc is not None and tgt is not None) else None
-        prev_dist = b.get('dist')
-
-        signed_now = None
+        if btc is None or tgt is None:
+            b['status'] = 'Tras tesis rota · sin BTC/target'
+            return True
+        dist = float(btc) - float(tgt)
+        signed_now = dist if direction == 'UP' else -dist
         signed_prev = None
-        if dist is not None:
-            signed_now = dist if direction == 'UP' else -dist
-        if prev_dist is not None:
-            signed_prev = prev_dist if direction == 'UP' else -prev_dist
+        if b.get('dist') is not None:
+            pd = float(b['dist'])
+            signed_prev = pd if direction == 'UP' else -pd
 
-        # Evidencia nueva suficiente para reabrir la misma dirección
-        recovered = False
-        reasons = []
-        if signed_now is not None and signed_prev is not None:
-            # Mejora material vs target (al menos ~$12 o cruza a favorable)
-            if signed_now - signed_prev >= 12.0 or (signed_prev < 0 and signed_now > 3.0):
-                recovered = True
-                reasons.append('dist')
-        if score is not None and b.get('score') is not None:
-            if score >= (b['score'] + 10) and score >= 78:
-                recovered = True
-                reasons.append('score')
-        if aligned is not None and aligned >= 0.28:
-            # impulso claro a favor, no el residuo de la señal que falló
-            if b.get('closed_net', 0) is not None:
-                recovered = recovered or aligned >= 0.32
-            if aligned >= 0.32:
-                recovered = True
-                reasons.append('flow')
-
-        # Misma zona de precio + mismos fundamentales = misma oportunidad inválida
-        same_ask_zone = False
-        if ask is not None and b.get('ask') is not None:
-            same_ask_zone = abs(float(ask) - float(b['ask'])) < 4.0
-
-        still_adverse = signed_now is not None and signed_now < -8
-
-        if recovered and not (still_adverse and same_ask_zone and 'dist' not in reasons):
+        fundamental_ok = signed_now > -3.0
+        improved = signed_prev is not None and (signed_now - signed_prev) >= 15.0 and signed_now > -8.0
+        live = self.signal or {}
+        live_dir = live.get('direction')
+        live_score = live.get('score')
+        signal_ok = (
+            live_dir == direction
+            and isinstance(live_score, (int, float))
+            and live_score >= 80
+        )
+        if (fundamental_ok or improved) and signal_ok and aligned is not None and aligned >= 0.22:
             self.entry_block = None
             return False
-
-        # Mensaje diagnóstico
-        extra = []
-        if signed_now is not None:
-            extra.append(f'dist_signed={signed_now:+.1f}')
-        if score is not None:
-            extra.append(f'score={score}')
-        b['status'] = 'Tras tesis rota · sin evidencia nueva (' + ', '.join(extra) + ')'
+        b['status'] = (
+            f'Tras tesis rota · {direction} signed_dist={signed_now:+.1f}$ '
+            f'live={live_dir or "—"} · sin recuperación fundamental'
+        )
         return True
 
     def try_entry(self,start,now):
@@ -2144,11 +2123,24 @@ class PaperEngine:
         Modo classic conserva precio máx. / entradas / TP del usuario.
         """
         s = self.state
+        bp = self.brain_params()
         record = s.get('radarConfirmed') or {}
-        d = record.get('side') if record.get('start') == start else None
-        score = record.get('score') if d else None
-        if score is None:
-            d = None
+        sig = self.signal or {}
+        live_dir = sig.get('direction') if sig.get('direction') in ('UP', 'DOWN') else None
+        live_score = sig.get('score') if isinstance(sig.get('score'), (int, float)) else None
+
+        # Auto opera la señal VIVA; classic usa radarConfirmed
+        if bp['mode'] == 'auto':
+            d = live_dir
+            score = live_score
+            if d and record.get('start') == start and record.get('side') == d and record.get('score') is not None:
+                score = max(float(score or 0), float(record['score']))
+        else:
+            d = record.get('side') if record.get('start') == start else None
+            score = record.get('score') if d else None
+            if score is None:
+                d = None
+
         s['locked'] = s['activePos']['direction'] if s['activePos'] else d
         if self.intent and self.intent.get('direction') != d:
             self.intent = None
@@ -2159,7 +2151,6 @@ class PaperEngine:
         bid = q.get('bid', -1)
 
         strength = None
-        sig = self.signal or {}
         for row in (sig.get('ind') or []):
             if row and row[0] == 'Str' and len(row) >= 3:
                 try:
@@ -2172,7 +2163,6 @@ class PaperEngine:
             aligned = strength if d == 'UP' else -strength
 
         remaining = start + 300 - now
-        bp = self.brain_params()
         status = None
         edge_meta = {}
 
@@ -2574,6 +2564,25 @@ class PaperEngine:
         if reason is None and p.get('stopPct') and 0 <= cur <= p.get('stopCents', -1):
             reason = 'SL'
 
+        # Auto: supervisión continua antes del trail lento
+        if reason is None and mode == 'auto':
+            live = self.signal or {}
+            live_dir = live.get('direction')
+            live_score = live.get('score')
+            opposed_live = live_dir in ('UP', 'DOWN') and live_dir != p['direction']
+            max_loss = -max(0.35, 0.15 * stake)
+            signed_dist = None
+            if dist_target is not None:
+                signed_dist = dist_target if p['direction'] == 'UP' else -dist_target
+            if opposed_live and isinstance(live_score, (int, float)) and live_score >= 65:
+                reason = 'FLIP'
+            elif signed_dist is not None and signed_dist < -12 and remaining < 180:
+                reason = 'MISTAKE' if est_net <= 0 else 'REV'
+            elif signed_dist is not None and signed_dist < -25:
+                reason = 'MISTAKE' if est_net <= 0 else 'REV'
+            elif est_net <= max_loss:
+                reason = 'DEFENSE'
+
         if reason is None:
             # --- Diagnóstico de reversión real vs ruido ---
             # Movimiento del mark en dirección adversa (¢/s)
@@ -2754,7 +2763,7 @@ class PaperEngine:
             abiertaUTC=datetime.datetime.fromtimestamp(p['opened'],datetime.timezone.utc).isoformat(),
             cierreUTC=datetime.datetime.now(datetime.timezone.utc).isoformat(),limite=p['limit'],presupuesto=p['budget']))
         # Tras tesis rota: invalidar la misma oportunidad (dirección + contexto), sin timer
-        if reason == 'MISTAKE':
+        if reason in ('MISTAKE', 'FLIP') and net <= 0:
             f = self.feed.snapshot()
             o = f.get('oracle') or {}
             tgt = f.get('target')
