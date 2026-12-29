@@ -1110,7 +1110,7 @@ HTML_APP = r"""<!DOCTYPE html>
     }
     function renderRoundHistory(){
       const total=roundHistoryData.length,wins=roundHistoryData.filter(r=>r.resultado==='GANADA').length;
-      const reasons={'TP':'Take Profit','SL':'Stop Loss','SL (deslizamiento)':'Stop Loss','MANUAL':'Cierre manual','EXPIRE_WIN':'Liquidación oficial','EXPIRE_LOSS':'Liquidación oficial','TRAIL':'Trail ganancia','REV':'Reversión','EXHAUST':'Agotamiento'};
+      const reasons={'TP':'Take Profit','SL':'Stop Loss','SL (deslizamiento)':'Stop Loss','MANUAL':'Cierre manual','EXPIRE_WIN':'Liquidación oficial','EXPIRE_LOSS':'Liquidación oficial','TRAIL':'Trail ganancia','REV':'Reversión','EXHAUST':'Agotamiento','MISTAKE':'Tesis rota'};
       $('roundHistoryBody').innerHTML=roundHistoryData.slice(0,historyLimit).map(r=>`<article class="rounded-xl border border-[#26343d] bg-[#0b1014] px-3 py-2 flex items-center justify-between gap-2">
         <div class="min-w-0 flex-1"><div class="text-xs font-bold text-[#f1f5f9]">BTC · <span style="color:${r.senal==='UP'?'#00e5a0':'#ff4d5a'}">${r.senal}</span> · ${reasons[r.motivo]||r.motivo}</div>
         <div class="text-[11px] text-[#94a3b8] mt-1">${cents(r.entry)} → ${cents(r.exit)} · ${r.fecha||''} ${r.cierre||r.hora} · Comisión $${r.comisiones.toFixed(3)}</div></div>
@@ -2070,11 +2070,9 @@ class PaperEngine:
 
     def try_entry(self,start,now):
         """
-        Scalper autónomo: el cerebro decide dirección, timing y si el precio
-        ejecutable ofrece margen suficiente (recorrido, comisiones, liquidez, riesgo).
-
-        Sin tope de entradas por ronda ni techo/suelo de precio fijado por el usuario.
-        Tras un cierre, el mismo ciclo puede reabrir de inmediato si el edge es válido.
+        Entrada del scalper. En modo Auto la decisión NO es "precio barato = bueno".
+        Evalúa valor esperado realista: target, tiempo, impulso BTC, flujo, liquidez y fees.
+        Modo classic conserva precio máx. / entradas / TP del usuario.
         """
         s = self.state
         record = s.get('radarConfirmed') or {}
@@ -2105,9 +2103,31 @@ class PaperEngine:
             aligned = strength if d == 'UP' else -strength
 
         remaining = start + 300 - now
-        status = None
-
         bp = self.brain_params()
+        status = None
+        edge_meta = {}
+
+        # Contexto oficial BTC / target (necesario para Auto)
+        f = self.feed.snapshot()
+        target = f.get('target')
+        o = f.get('oracle') or {}
+        btc = o.get('value')
+        dist = None  # BTC - target; >0 favorece UP
+        if target is not None and btc is not None:
+            dist = float(btc) - float(target)
+
+        # Velocidad BTC (~10s) en $ hacia el target
+        btc_vel = 0.0
+        if len(self.samples) >= 2:
+            past = None
+            for t, p in reversed(self.samples):
+                if now - t >= 8.0:
+                    past = p
+                    break
+            if past is None:
+                past = self.samples[0][1]
+            btc_vel = float(self.btc or btc or past) - float(past)
+
         if s['activePos']:
             status = 'Posición abierta'
         elif self.storageError:
@@ -2143,38 +2163,12 @@ class PaperEngine:
         else:
             rate = float(self.market['rate'] or 0)
             spread_c = (ask - bid) if isinstance(bid, (int, float)) and bid >= 0 else 50.0
-
-            # --- Margen autónomo (no es un techo manual fijo) ---
-            # Recorrido potencial hasta resolución favorable ≈ (100 - ask) ¢
-            upside_c = max(0.0, 100.0 - float(ask))
-            # Coste round-trip aproximado en ¢ por contrato (fee compra + fee venta a mid plausible)
-            # fee ≈ rate * p * (1-p) en $ por $1 nocional → en ¢: 100 * rate * (p/100)*(1-p/100)
             p = float(ask) / 100.0
             fee_buy_c = 100.0 * rate * p * (1.0 - p)
-            # venta asumida cerca del ask actual o algo mejor; peor caso venta al bid
-            p_exit = max(0.01, min(0.99, (float(bid) if isinstance(bid, (int, float)) and bid > 0 else float(ask) * 0.9) / 100.0))
+            p_exit = max(0.01, min(0.99, (float(bid) if isinstance(bid, (int, float)) and bid > 0 else float(ask) * 0.85) / 100.0))
             fee_sell_c = 100.0 * rate * p_exit * (1.0 - p_exit)
             fee_rt_c = fee_buy_c + fee_sell_c
-            spread_cost_c = max(0.0, spread_c)
 
-            # Edge neto en ¢ si el contrato se resolviera a favor (techo teórico)
-            edge_resolve_c = upside_c - fee_buy_c
-            # Edge de scalp: recorrido plausible antes de fees/spread
-            # Con score alto se asume más recorrido usable; con poco tiempo, menos
-            conf = max(0.0, min(1.0, ((score or 50) - 50) / 50.0))
-            time_frac = max(0.0, min(1.0, remaining / 300.0))
-            # recorrido usable estimado (no predicción de cierre de ronda: tramo de impulso)
-            usable_upside_c = upside_c * (0.25 + 0.55 * conf) * (0.45 + 0.55 * time_frac)
-            if aligned is not None:
-                usable_upside_c *= max(0.35, min(1.15, 0.7 + aligned))
-
-            edge_scalp_c = usable_upside_c - fee_rt_c - 0.5 * spread_cost_c
-
-            # Riesgo: a asks muy altos el downside hasta 0 es casi el stake entero
-            # y el upside es mínimo → rechazar aunque haya señal
-            risk_reward = (upside_c / max(1.0, float(ask))) if ask > 0 else 0.0
-
-            # Liquidez: profundidad del ask
             asks = q.get('asks') or []
             depth = 0.0
             try:
@@ -2184,32 +2178,115 @@ class PaperEngine:
                 depth = 0.0
             min_qty = float(self.market.get('minimum') or 1)
 
-            # En modo clásico el margen lo acota el precio máx.; en auto exige edge configurado
-            min_edge = bp['min_edge'] if bp['mode'] == 'auto' else 0.4
-            if bp['mode'] == 'auto' and upside_c < max(3.0, fee_rt_c * 2.5):
-                status = f'Sin margen · upside {upside_c:.1f}¢ tras fees'
-            elif bp['mode'] == 'auto' and edge_resolve_c < max(1.5, min_edge * 0.8):
-                status = f'Margen de resolución insuficiente · {edge_resolve_c:.1f}¢'
-            elif bp['mode'] == 'auto' and edge_scalp_c < min_edge and score < 88:
-                status = f'Edge de scalp bajo · {edge_scalp_c:.1f}¢ < {min_edge:.1f}¢'
-            elif bp['mode'] == 'auto' and risk_reward < 0.08 and score < 90:
-                status = f'Riesgo/recompensa pobre · RR {risk_reward:.3f}'
-            elif spread_c > 10 and score < 82:
-                status = f'Spread amplio {spread_c:.1f}¢ · esperando liquidez'
-            elif depth > 0 and depth < min_qty:
-                status = 'Profundidad insuficiente en el ask'
+            if bp['mode'] == 'classic':
+                # Solo liquidez básica; el rango de precio ya se validó arriba
+                if spread_c > 12 and score < 80:
+                    status = f'Spread amplio {spread_c:.1f}¢ · esperando liquidez'
+                elif depth > 0 and depth < min_qty:
+                    status = 'Profundidad insuficiente en el ask'
+                else:
+                    status = None
+                    edge_meta = dict(mode='classic', ask=round(float(ask), 2), spread_c=round(spread_c, 2))
             else:
-                status = None
-                edge_meta = dict(
-                    upside_c=round(upside_c, 2),
-                    edge_scalp_c=round(edge_scalp_c, 2),
-                    edge_resolve_c=round(edge_resolve_c, 2),
-                    fee_rt_c=round(fee_rt_c, 3),
-                    risk_reward=round(risk_reward, 4),
-                    spread_c=round(spread_c, 2),
-                    mode=bp['mode'],
-                    min_edge=round(min_edge, 2),
-                )
+                # ========== AUTO: valor esperado, no "barato = bueno" ==========
+                if dist is None or target is None or btc is None:
+                    status = 'Sin target/BTC oficial · no se evalúa oportunidad'
+                else:
+                    # Distancia firmada a favor de la dirección elegida
+                    # UP gana si BTC > target al cierre; DOWN si BTC < target
+                    signed_dist = dist if d == 'UP' else -dist
+                    # Velocidad firmada: positiva = BTC se mueve a favor de la posición
+                    signed_vel = btc_vel if d == 'UP' else -btc_vel
+
+                    # Movimiento típico restante (heurística de microestructura 5m, no predicción mágica)
+                    # escala con sqrt(tiempo) y un rango razonable de ruido BTC intradía corto
+                    sigma = 12.0 + 28.0 * ((remaining / 300.0) ** 0.5)
+                    # z: cuántas "sigmas" falta por recuperar (negativo = ya a favor)
+                    z = -signed_dist / max(1.0, sigma)
+                    # Probabilidad aproximada de resolución favorable (logistic sobre z)
+                    # z>0 significa que falta que el precio se mueva a favor
+                    import math as _m
+                    p_resolve = 1.0 / (1.0 + _m.exp(max(-12.0, min(12.0, z * 1.35 - signed_vel / 18.0))))
+                    # Impulso de flujo refuerza o penaliza
+                    if aligned is not None:
+                        p_resolve = max(0.02, min(0.98, p_resolve + 0.10 * aligned))
+
+                    # EV si se lleva a resolución (¢ por contrato, tras fee compra)
+                    # pago 100¢ si gana, 0 si pierde; coste = ask + fee_buy
+                    ev_resolve_c = p_resolve * 100.0 - float(ask) - fee_buy_c
+
+                    # Scalp: solo tiene sentido si el mark puede subir YA por flujo a favor
+                    # y el mercado no está "muerto" contra la tesis
+                    # upside de scalp usable: no el 100-ask completo si p_resolve es minúscula
+                    upside_c = max(0.0, 100.0 - float(ask))
+                    conf = max(0.0, min(1.0, ((score or 50) - 50) / 50.0))
+                    # recorrido plausible de mark ~ proporcional a p_resolve y flujo, no al chicharro
+                    usable = upside_c * p_resolve * (0.35 + 0.50 * conf)
+                    if aligned is not None:
+                        usable *= max(0.25, min(1.2, 0.65 + aligned))
+                    # con poco tiempo y en contra del target, castigar fuerte
+                    if signed_dist < 0 and remaining < 150:
+                        usable *= max(0.05, remaining / 150.0) * max(0.08, p_resolve)
+                    edge_scalp_c = usable - fee_rt_c - 0.5 * max(0.0, spread_c)
+
+                    # Mercado coherente: el ask no debería estar "regalado" si la tesis es sólida
+                    # ni "caro" sin edge; comparamos ask con p_resolve*100
+                    fair_c = p_resolve * 100.0
+                    mispricing = fair_c - float(ask)  # >0 = ask barato vs modelo
+
+                    press = self.pressure_up()
+                    book_ok = True
+                    if press is not None:
+                        book_aligned = ((press - 50.0) / 50.0) if d == 'UP' else ((50.0 - press) / 50.0)
+                        if book_aligned < -0.25 and aligned is not None and aligned < 0.25:
+                            book_ok = False
+                    else:
+                        book_aligned = None
+
+                    min_edge = bp['min_edge']
+                    edge_meta = dict(
+                        mode='auto',
+                        ask=round(float(ask), 2),
+                        dist=round(dist, 2),
+                        signed_dist=round(signed_dist, 2),
+                        remaining=round(remaining, 1),
+                        p_resolve=round(p_resolve, 4),
+                        fair_c=round(fair_c, 2),
+                        mispricing=round(mispricing, 2),
+                        ev_resolve_c=round(ev_resolve_c, 2),
+                        edge_scalp_c=round(edge_scalp_c, 2),
+                        btc_vel=round(btc_vel, 2),
+                        signed_vel=round(signed_vel, 2),
+                        sigma=round(sigma, 2),
+                        fee_rt_c=round(fee_rt_c, 3),
+                        spread_c=round(spread_c, 2),
+                    )
+
+                    # Rechazos por oportunidad irreal (no por precio mínimo fijo)
+                    if signed_dist < -8 and remaining < 180 and p_resolve < 0.22:
+                        status = (
+                            f'Sin camino realista · BTC {dist:+.1f}$ vs target · '
+                            f'{remaining:.0f}s · p≈{p_resolve*100:.1f}%'
+                        )
+                    elif p_resolve < 0.12:
+                        status = f'Probabilidad de éxito demasiado baja · p≈{p_resolve*100:.1f}%'
+                    elif ev_resolve_c < -2.0 and edge_scalp_c < min_edge:
+                        status = (
+                            f'EV negativo · EV {ev_resolve_c:.1f}¢ · scalp {edge_scalp_c:.1f}¢ · '
+                            f'p≈{p_resolve*100:.1f}%'
+                        )
+                    elif edge_scalp_c < min_edge and mispricing < 1.5:
+                        status = f'Sin edge de scalp · {edge_scalp_c:.1f}¢ (mín {min_edge:.1f}¢)'
+                    elif signed_vel < -5 and signed_dist < 0 and remaining < 120:
+                        status = f'Impulso BTC en contra · vel {btc_vel:+.1f}$ · dist {dist:+.1f}$'
+                    elif not book_ok:
+                        status = 'Libro en contra de la tesis · esperando flujo'
+                    elif spread_c > 12 and score < 82:
+                        status = f'Spread amplio {spread_c:.1f}¢ · esperando liquidez'
+                    elif depth > 0 and depth < min_qty:
+                        status = 'Profundidad insuficiente en el ask'
+                    else:
+                        status = None
 
         if status is not None:
             self.intent = None
@@ -2218,13 +2295,8 @@ class PaperEngine:
 
         if self.intent is None:
             self.intent = dict(
-                at=now,
-                ref=ask,
-                score=score,
-                direction=d,
-                reason='SCALP',
-                strength=aligned,
-                edge=edge_meta,
+                at=now, ref=ask, score=score, direction=d,
+                reason='SCALP', strength=aligned, edge=edge_meta,
             )
         order = self.intent
         if order['direction'] != d:
@@ -2235,7 +2307,6 @@ class PaperEngine:
             self.entryStatus = 'Esperando libro fresco'
             return
 
-        # Revalidar ask: si el precio empeoró tanto que ya no hay margen, abortar
         live_ask = q.get('ask', ask)
         if isinstance(live_ask, (int, float)) and live_ask > order['ref'] + max(2.0, 0.15 * (100 - order['ref'])):
             self.intent = None
@@ -2243,7 +2314,6 @@ class PaperEngine:
             return
 
         rate = self.market['rate']
-        bp = self.brain_params()
         if bp['mode'] == 'classic':
             fill_cap = min(float(s.get('maxEntryPriceCents', 55)), float(s.get('takeProfitCents', 80)) - 0.0001)
         else:
@@ -2255,54 +2325,47 @@ class PaperEngine:
             return
 
         avg = fill['avg']
-        # Rechazo final si el fill medio destruye el margen
-        upside_fill = 100.0 - avg
-        if upside_fill < 3.5:
-            self.intent = None
-            self.entryStatus = f'Fill sin margen · {avg:.1f}¢'
-            return
+        # En Auto: revalidar EV con el precio fill real
+        if bp['mode'] == 'auto' and edge_meta.get('p_resolve') is not None:
+            p_res = float(edge_meta['p_resolve'])
+            fee_b = 100.0 * float(rate) * (avg / 100.0) * (1.0 - avg / 100.0)
+            ev_f = p_res * 100.0 - avg - fee_b
+            if ev_f < -3.0 and p_res < 0.35:
+                self.intent = None
+                self.entryStatus = f'Fill sin EV · {avg:.1f}¢ · EV {ev_f:.1f}¢ · p≈{p_res*100:.1f}%'
+                return
 
         entry_reason = 'SCALP'
-        if score >= 85 and aligned is not None and aligned >= 0.28:
+        if bp['mode'] == 'auto' and edge_meta.get('mispricing', 0) >= 4 and edge_meta.get('p_resolve', 0) >= 0.4:
+            entry_reason = 'EDGE'
+        elif score >= 85 and aligned is not None and aligned >= 0.28:
             entry_reason = 'IMPULSE'
         elif remaining < 60:
             entry_reason = 'LATE_SCALP'
-        em = order.get('edge') or {}
-        if em.get('edge_scalp_c', 0) >= 8 and score >= 75:
-            entry_reason = 'EDGE'
 
         s['activePos'] = dict(
-            direction=d,
-            slug=self.market['slug'],
-            round=start,
+            direction=d, slug=self.market['slug'], round=start,
             stopPct=s.get('stopLossPct') or 0,
             entryCents=avg,
             stopCents=(avg * (1 - s['stopLossPct'] / 100.0) if s.get('stopLossPct') else 0),
             targetCents=s.get('takeProfitCents') or 99,
             stakeUsd=round(fill['gross'] + fill['fee'], 6),
-            contracts=fill['qty'],
-            currentCents=q.get('bid', avg),
-            openTime=self.clock('%H:%M:%S'),
-            rate=rate,
-            buyFee=fill['fee'],
-            principal=fill['gross'],
-            signalScore=score,
-            ref=order['ref'],
-            delayMs=round(1000 * (now - order['at'])),
-            opened=now,
-            limit=None,
-            budget=stake,
-            entryReason=entry_reason,
-            edgeMeta=em,
-            peakNet=None,
-            peakCents=None,
+            contracts=fill['qty'], currentCents=q.get('bid', avg),
+            openTime=self.clock('%H:%M:%S'), rate=rate, buyFee=fill['fee'],
+            principal=fill['gross'], signalScore=score, ref=order['ref'],
+            delayMs=round(1000 * (now - order['at'])), opened=now, limit=None,
+            budget=stake, entryReason=entry_reason, edgeMeta=edge_meta or order.get('edge'),
+            peakNet=None, peakCents=None,
         )
         s['entriesThisRound'] = s.get('entriesThisRound', 0) + 1
         self.intent = None
         self.save()
+        pshow = edge_meta.get('p_resolve')
         self.entryStatus = self.storageError or (
-            f'Compra {d} · {avg:.2f}¢ · {entry_reason} · {bp["mode"]} · edge {em.get("edge_scalp_c", "?")}¢'
+            f'Compra {d} · {avg:.2f}¢ · {entry_reason} · {bp["mode"]}'
+            + (f' · p≈{pshow*100:.0f}%' if isinstance(pshow, float) else '')
         )
+
     @staticmethod
     def clock(fmt):return datetime.datetime.now(ZoneInfo('America/New_York')).strftime(fmt)
 
@@ -2392,6 +2455,7 @@ class PaperEngine:
         # Contexto de ronda / target (oficial)
         start = int(p.get('round') or (int(now) // 300 * 300))
         remaining = max(1.0, start + 300 - now)
+        bp_mode_auto = (self.brain_params().get('mode') == 'auto')
         f = self.feed.snapshot()
         target = f.get('target')
         o = f.get('oracle') or {}
@@ -2451,12 +2515,27 @@ class PaperEngine:
             late = remaining < 45
 
             # REVERSIÓN ESTRUCTURAL: cerebro fuerte en contra + mark adverso + no es micro-ruido
+            # Tesis rota por fundamentales (target/tiempo) aunque el mark aún no haya colapsado del todo
+            fund_break = False
+            if dist_target is not None and bp_mode_auto:
+                signed_dist_pos = dist_target if p['direction'] == 'UP' else -dist_target
+                if signed_dist_pos < -15 and remaining < 150:
+                    fund_break = True
+                elif signed_dist_pos < -40 and remaining < 200:
+                    fund_break = True
+
             hard_rev = (
                 brain_against
                 and isinstance(sig_score, (int, float)) and sig_score >= 72
                 and opposed is not None and opposed >= 0.18
                 and structural
-                and adverse_vel >= -0.15  # no exigir velocidad si ya hay drawdown estructural
+                and adverse_vel >= -0.15
+            ) or (
+                fund_break and (
+                    (brain_against and opposed is not None and opposed >= 0.12)
+                    or (est_net < 0 and giveback_c >= noise_floor * 0.5)
+                    or (peak_net is not None and peak_net < min_edge_usd and est_net < 0)
+                )
             )
             # Si el target aún apoya la posición, solo REV con score muy alto y giveback claro
             if hard_rev and target_supports and not late:
@@ -2493,9 +2572,11 @@ class PaperEngine:
             # Nunca cerrar en pérdida neta solo por ruido de un tick
             # (salvo SL explícito del usuario, ya cubierto arriba)
             if hard_rev:
-                if est_net >= min_edge_usd * 0.5 or (
+                if fund_break and est_net <= 0:
+                    reason = 'MISTAKE'
+                elif est_net >= min_edge_usd * 0.5 or (
                     peak_net is not None and peak_net >= min_edge_usd and giveback >= 0.35 * peak_net
-                ):
+                ) or fund_break:
                     reason = 'REV'
             if reason is None and trail_hit:
                 reason = 'TRAIL'
