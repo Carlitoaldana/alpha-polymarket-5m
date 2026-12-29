@@ -1582,6 +1582,7 @@ class PaperEngine:
         self.pressure_ema=None
         self.ofi_at=0
         self.ofi_ema=None
+        self.entry_block=None
         self.state=dict(history=[],accountCash=200.,assignedCapital=200.,metaBalance=300.,stakePct=5,maxEntriesPerRound=1,maxEntryPriceCents=55,takeProfitCents=80,stopLossPct=0,test500=True,activePos=None,roundNumber=0,botRunning=False,entriesThisRound=0,locked=None,pendingPositions=[],brainMode='auto',brainEnabled=True,sensitivity=3,minScore=62,minEdgeCents=1.2,trailProfile='balanced',multiEntry=True)
         path=pathlib.Path(os.getenv('JC_DATA_DIR','data')) ; path.mkdir(parents=True,exist_ok=True)
         self.db=sqlite3.connect(path/'jc_paper_net_500_v1.sqlite3',check_same_thread=False); self.db.execute('CREATE TABLE IF NOT EXISTS state (id INTEGER PRIMARY KEY, payload TEXT NOT NULL)'); row=self.db.execute('SELECT payload FROM state WHERE id=1').fetchone()
@@ -1697,6 +1698,7 @@ class PaperEngine:
             self.pressure_ema=None
             self.ofi_at=0
             self.ofi_ema=None
+            self.entry_block=None
             s.pop('radarConfirmed',None)
             self.trades=deque(x for x in self.trades if start<=x[0]<start+300)
             self.samples=deque(x for x in self.samples if start<=x[0]<start+300)
@@ -2068,6 +2070,73 @@ class PaperEngine:
             multi=multi,
         )
 
+    def _block_still_active(self, direction, start, now, score, aligned, ask):
+        """
+        True = sigue bloqueada la reentrada en esa dirección.
+        Se levanta solo con evidencia de mercado distinta (no con el paso del tiempo).
+        """
+        b = self.entry_block
+        if not b or b.get('round') != start:
+            self.entry_block = None
+            return False
+        if b.get('direction') != direction:
+            # Otra dirección: no aplica el bloqueo de la tesis anterior
+            return False
+
+        f = self.feed.snapshot()
+        o = f.get('oracle') or {}
+        tgt = f.get('target')
+        btc = o.get('value')
+        dist = (float(btc) - float(tgt)) if (btc is not None and tgt is not None) else None
+        prev_dist = b.get('dist')
+
+        signed_now = None
+        signed_prev = None
+        if dist is not None:
+            signed_now = dist if direction == 'UP' else -dist
+        if prev_dist is not None:
+            signed_prev = prev_dist if direction == 'UP' else -prev_dist
+
+        # Evidencia nueva suficiente para reabrir la misma dirección
+        recovered = False
+        reasons = []
+        if signed_now is not None and signed_prev is not None:
+            # Mejora material vs target (al menos ~$12 o cruza a favorable)
+            if signed_now - signed_prev >= 12.0 or (signed_prev < 0 and signed_now > 3.0):
+                recovered = True
+                reasons.append('dist')
+        if score is not None and b.get('score') is not None:
+            if score >= (b['score'] + 10) and score >= 78:
+                recovered = True
+                reasons.append('score')
+        if aligned is not None and aligned >= 0.28:
+            # impulso claro a favor, no el residuo de la señal que falló
+            if b.get('closed_net', 0) is not None:
+                recovered = recovered or aligned >= 0.32
+            if aligned >= 0.32:
+                recovered = True
+                reasons.append('flow')
+
+        # Misma zona de precio + mismos fundamentales = misma oportunidad inválida
+        same_ask_zone = False
+        if ask is not None and b.get('ask') is not None:
+            same_ask_zone = abs(float(ask) - float(b['ask'])) < 4.0
+
+        still_adverse = signed_now is not None and signed_now < -8
+
+        if recovered and not (still_adverse and same_ask_zone and 'dist' not in reasons):
+            self.entry_block = None
+            return False
+
+        # Mensaje diagnóstico
+        extra = []
+        if signed_now is not None:
+            extra.append(f'dist_signed={signed_now:+.1f}')
+        if score is not None:
+            extra.append(f'score={score}')
+        b['status'] = 'Tras tesis rota · sin evidencia nueva (' + ', '.join(extra) + ')'
+        return True
+
     def try_entry(self,start,now):
         """
         Entrada del scalper. En modo Auto la decisión NO es "precio barato = bueno".
@@ -2160,6 +2229,8 @@ class PaperEngine:
             status = f'Señal débil · score {score or "--"} < {bp["min_score"]:.0f}'
         elif aligned is not None and aligned < bp['min_aligned']:
             status = 'Impulso insuficiente para entrada'
+        elif bp['mode'] == 'auto' and self.entry_block and self._block_still_active(d, start, now, score, aligned, ask):
+            status = self.entry_block.get('status') or 'Oportunidad invalidada · esperando evidencia nueva'
         else:
             rate = float(self.market['rate'] or 0)
             spread_c = (ask - bid) if isinstance(bid, (int, float)) and bid >= 0 else 50.0
@@ -2682,6 +2753,30 @@ class PaperEngine:
             givebackCents=order.get('givebackC') if order else None,
             abiertaUTC=datetime.datetime.fromtimestamp(p['opened'],datetime.timezone.utc).isoformat(),
             cierreUTC=datetime.datetime.now(datetime.timezone.utc).isoformat(),limite=p['limit'],presupuesto=p['budget']))
+        # Tras tesis rota: invalidar la misma oportunidad (dirección + contexto), sin timer
+        if reason == 'MISTAKE':
+            f = self.feed.snapshot()
+            o = f.get('oracle') or {}
+            tgt = f.get('target')
+            btc = o.get('value')
+            dist = (float(btc) - float(tgt)) if (btc is not None and tgt is not None) else None
+            em = p.get('edgeMeta') or {}
+            self.entry_block = dict(
+                round=p.get('round'),
+                direction=p.get('direction'),
+                dist=dist,
+                score=p.get('signalScore'),
+                ask=p.get('entryCents'),
+                p_resolve=em.get('p_resolve'),
+                reason=reason,
+                closed_net=net,
+            )
+            self.intent = None
+            # La señal confirmada de esta ronda ya no justifica reentrar sola
+            rec = s.get('radarConfirmed') or {}
+            if rec.get('start') == p.get('round') and rec.get('side') == p.get('direction'):
+                s.pop('radarConfirmed', None)
+
         if (len(s['history'])>=500 if s['test500'] else self.goal_progress()['reached']):
             s['botRunning']=False
             self.intent=None
