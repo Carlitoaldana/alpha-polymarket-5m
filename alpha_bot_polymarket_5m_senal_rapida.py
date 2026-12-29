@@ -1096,7 +1096,7 @@ HTML_APP = r"""<!DOCTYPE html>
       const rows=roundHistoryData.slice().reverse();
       if(!rows.length)return '';
       const cols=Object.keys(rows[0]).filter(k=>k!=='pnl');
-      const cell=v=>'"'+String(v??'').replaceAll('"','""')+'"';
+      const cell=v=>'"'+(v!=null && typeof v==='object'?JSON.stringify(v):String(v??'')).replaceAll('"','""')+'"';
       return [cols.join(','),...rows.map(r=>cols.map(k=>cell(r[k])).join(','))].join('\r\n');
     }
     function downloadHistory(){
@@ -1698,6 +1698,7 @@ class PaperEngine:
             self.ofi_at=0
             self.ofi_ema=None
             s.pop('radarConfirmed',None)
+            s.pop('failedAuto',None)
             self.trades=deque(x for x in self.trades if start<=x[0]<start+300)
             self.samples=deque(x for x in self.samples if start<=x[0]<start+300)
             self.candle={k:v for k,v in self.candle.items() if start<=10*k<start+300}
@@ -2068,6 +2069,25 @@ class PaperEngine:
             multi=multi,
         )
 
+    @staticmethod
+    def auto_exhausted(ask, dist, vel, sigma, remaining):
+        # Umbral adaptativo: precio extremo + target adverso, con exigencia
+        # de recuperación creciente conforme disminuye el tiempo.
+        extreme = ask <= max(1.0, 5.0 * (1.0 - remaining / 300.0))
+        return extreme and dist < 0 and (ask <= 1.0 or vel <= 0 or -dist > max(vel, sigma * 0.25))
+
+    @staticmethod
+    def auto_recovered(failed, start, dist, vel, score, aligned, ask, sigma):
+        if failed.get('round') != start:
+            return True
+        old = failed.get('dist')
+        if old is None:
+            return dist >= 0 and vel > 0 and aligned is not None and aligned >= 0.20
+        improvement = dist - old
+        return (improvement >= max(2.0, sigma * 0.25) and vel > 0
+                and aligned is not None and aligned >= 0.20
+                and (dist >= 0 or (ask > failed.get('price', 0) and score >= failed.get('score', 0))))
+
     def try_entry(self,start,now):
         """
         Entrada del scalper. En modo Auto la decisión NO es "precio barato = bueno".
@@ -2078,6 +2098,10 @@ class PaperEngine:
         record = s.get('radarConfirmed') or {}
         d = record.get('side') if record.get('start') == start else None
         score = record.get('score') if d else None
+        if self.brain_params()['mode'] == 'auto':
+            live = self.signal or {}
+            d = live.get('direction') if not live.get('status') else None
+            score = live.get('score') if d else None
         if score is None:
             d = None
         s['locked'] = s['activePos']['direction'] if s['activePos'] else d
@@ -2113,7 +2137,7 @@ class PaperEngine:
         o = f.get('oracle') or {}
         btc = o.get('value')
         dist = None  # BTC - target; >0 favorece UP
-        if target is not None and btc is not None:
+        if f.get('start') == start and target is not None and btc is not None:
             dist = float(btc) - float(target)
 
         # Velocidad BTC (~10s) en $ hacia el target
@@ -2262,8 +2286,17 @@ class PaperEngine:
                         spread_c=round(spread_c, 2),
                     )
 
-                    # Rechazos por oportunidad irreal (no por precio mínimo fijo)
-                    if signed_dist < -8 and remaining < 180 and p_resolve < 0.22:
+                    edge_meta.update(score=score, aligned=aligned, book_aligned=book_aligned, bid=bid)
+                    failed = (s.get('failedAuto') or {}).get(d) or {}
+                    # Recuperación material frente al contexto de la salida fallida.
+                    recovered = self.auto_recovered(failed, start, signed_dist, signed_vel, score, aligned, ask, sigma)
+                    # Un contrato adverso casi liquidado requiere evidencia de recuperación,
+                    # no basta un score de flujo ni un EV heurístico elevado.
+                    if not recovered:
+                        status = 'Auto · tesis fallida sin recuperación nueva'
+                    elif self.auto_exhausted(ask, signed_dist, signed_vel, sigma, remaining):
+                        status = 'Auto · contrato adverso casi liquidado'
+                    elif signed_dist < -8 and remaining < 180 and p_resolve < 0.22:
                         status = (
                             f'Sin camino realista · BTC {dist:+.1f}$ vs target · '
                             f'{remaining:.0f}s · p≈{p_resolve*100:.1f}%'
@@ -2649,6 +2682,10 @@ class PaperEngine:
                     p['sell'] = dict(reason='SL', at=now, ref=cur)
                 self.save()
             return
+        if reason == 'TP' and mode == 'auto' and fill['gross'] - fill['fee'] <= p['principal'] + p['buyFee']:
+            p.pop('sell', None)
+            self.save()
+            return
         self.record_close(p, fill['avg'], reason, fill)
         self.state['activePos'] = None
         self.save()
@@ -2660,6 +2697,15 @@ class PaperEngine:
         fees=round(p['buyFee']+sellfee,5)
         net=round(gross-fees,6)
         s['accountCash']=round(s['accountCash']+net,6)
+        if net < 0 and (p.get('brainMode') or s.get('brainMode')) == 'auto' and p['round'] == s.get('roundNumber'):
+            f = self.feed.snapshot()
+            o = f.get('oracle') or {}
+            dist = None
+            if f.get('start') == p['round'] and f.get('target') is not None and o.get('value') is not None:
+                dist = float(o['value']) - float(f['target'])
+                if p['direction'] == 'DOWN': dist = -dist
+            s.setdefault('failedAuto', {})[p['direction']] = dict(round=p['round'], dist=dist, price=price, score=p.get('signalScore') or 0)
+            self.intent = None
         order=p.get('sell') if fill else None
         demora_ms = round((time.time()-order['at'])*1000) if order and order.get('at') else None
         s['history'].insert(0,dict(hora=p['openTime'],fecha=self.clock('%Y-%m-%d'),cierre=self.clock('%H:%M:%S'),
