@@ -745,6 +745,77 @@ HTML_APP = r"""<!DOCTYPE html>
           </div>
         </div>
 
+      </div>
+
+      <div class="hud-panel hud-panel-gold p-4 sm:p-6">
+        <h2 class="font-mono-tech text-sm font-bold tracking-[0.16em] text-[#ffb830] uppercase pb-3 mb-4 border-b border-[#1d2730]">
+          CEREBRO · SEÑALES Y SCALPER
+        </h2>
+        <p class="font-mono-tech text-[11px] text-[#94a3b8] mb-4">
+          Elige el motor que controla entradas y salidas. Los cambios se guardan en el servidor de simulación.
+        </p>
+        <div class="flex flex-col divide-y divide-[#1d2730]/80">
+          <div class="py-3.5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
+            <div>
+              <div class="text-sm font-semibold text-[#f1f5f9]">Motor de señales</div>
+              <div class="font-mono-tech text-[11px] text-[#94a3b8] mt-1">Clásico respeta precio máx. / entradas / TP. Auto decide margen y salidas dinámicas.</div>
+            </div>
+            <select id="cfgBrainMode" class="hud-select w-full sm:w-52">
+              <option value="classic">Cerebro clásico</option>
+              <option value="auto" selected>Cerebro Auto (scalper)</option>
+            </select>
+          </div>
+          <div class="py-3.5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
+            <div class="text-sm font-semibold text-[#f1f5f9]">Cerebro activo</div>
+            <select id="cfgBrainEnabled" class="hud-select w-full sm:w-52">
+              <option value="1" selected>Activado</option>
+              <option value="0">Desactivado (solo manual / pausa lógica)</option>
+            </select>
+          </div>
+          <div class="py-3.5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
+            <div>
+              <div class="text-sm font-semibold text-[#f1f5f9]">Sensibilidad de señales</div>
+              <div class="font-mono-tech text-[11px] text-[#94a3b8] mt-1">Más sensible = entra antes; menos = exige más fuerza.</div>
+            </div>
+            <select id="cfgSensitivity" class="hud-select w-full sm:w-52">
+              <option value="1">1 · Muy selectivo</option>
+              <option value="2">2 · Selectivo</option>
+              <option value="3" selected>3 · Equilibrado</option>
+              <option value="4">4 · Sensible</option>
+              <option value="5">5 · Muy sensible</option>
+            </select>
+          </div>
+          <div class="py-3.5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
+            <div class="text-sm font-semibold text-[#f1f5f9]">Fuerza mínima de entrada (score)</div>
+            <input id="cfgMinScore" type="number" value="62" min="50" max="95" step="1" class="hud-input w-full sm:w-52 text-right" />
+          </div>
+          <div class="py-3.5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
+            <div>
+              <div class="text-sm font-semibold text-[#f1f5f9]">Edge mínimo de scalp (¢)</div>
+              <div class="font-mono-tech text-[11px] text-[#94a3b8] mt-1">Solo modo Auto. Rechaza entradas con margen estimado menor.</div>
+            </div>
+            <input id="cfgMinEdge" type="number" value="1.2" min="0.2" max="20" step="0.1" class="hud-input w-full sm:w-52 text-right" />
+          </div>
+          <div class="py-3.5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
+            <div class="text-sm font-semibold text-[#f1f5f9]">Perfil de salida / trail</div>
+            <select id="cfgTrailProfile" class="hud-select w-full sm:w-52">
+              <option value="conservative">Conservador (protege antes)</option>
+              <option value="balanced" selected>Equilibrado</option>
+              <option value="aggressive">Agresivo (deja correr más)</option>
+            </select>
+          </div>
+          <div class="py-3.5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
+            <div>
+              <div class="text-sm font-semibold text-[#f1f5f9]">Multi-entrada en la ronda (Auto)</div>
+              <div class="font-mono-tech text-[11px] text-[#94a3b8] mt-1">En clásico siempre aplica el máx. de entradas configurado arriba.</div>
+            </div>
+            <select id="cfgMultiEntry" class="hud-select w-full sm:w-52">
+              <option value="1" selected>Permitir varias por ronda</option>
+              <option value="0">Una por ronda</option>
+            </select>
+          </div>
+        </div>
+
         <button type="button" onclick="saveConfig()" class="tac-btn btn-iniciar w-full mt-5 py-3.5 text-sm">
           GUARDAR Y APLICAR AJUSTES
         </button>
@@ -882,7 +953,15 @@ HTML_APP = r"""<!DOCTYPE html>
         renderRoundHistory();
       }
       ({accountCash,assignedCapital,metaBalance,stakePct,maxEntriesPerRound,maxEntryPriceCents,takeProfitCents,stopLossPct,activePos,roundNumber,botRunning}=v);
-      if(!initialized || (pendingCommand==null && f.ack && f.ack!==window.settingsAck)){window.settingsAck=f.ack;initialized=true;$('cfgTest').value=v.test500?'500':'goal';for(const [id,value] of Object.entries({cfgCapital:assignedCapital,cfgMeta:metaBalance,cfgStakePct:stakePct,cfgMaxEntries:maxEntriesPerRound,cfgMaxPrice:maxEntryPriceCents,cfgTakeProfit:takeProfitCents,cfgStopLoss:stopLossPct}))$(id).value=value;renderRoundHistory();}
+      if(!initialized || (pendingCommand==null && f.ack && f.ack!==window.settingsAck)){window.settingsAck=f.ack;initialized=true;$('cfgTest').value=v.test500?'500':'goal';for(const [id,value] of Object.entries({cfgCapital:assignedCapital,cfgMeta:metaBalance,cfgStakePct:stakePct,cfgMaxEntries:maxEntriesPerRound,cfgMaxPrice:maxEntryPriceCents,cfgTakeProfit:takeProfitCents,cfgStopLoss:stopLossPct}))$(id).value=value;
+        if(v.brainMode)$('cfgBrainMode').value=v.brainMode;
+        if(v.brainEnabled!=null)$('cfgBrainEnabled').value=v.brainEnabled? '1':'0';
+        if(v.sensitivity!=null)$('cfgSensitivity').value=String(v.sensitivity);
+        if(v.minScore!=null)$('cfgMinScore').value=v.minScore;
+        if(v.minEdgeCents!=null)$('cfgMinEdge').value=v.minEdgeCents;
+        if(v.trailProfile)$('cfgTrailProfile').value=v.trailProfile;
+        if(v.multiEntry!=null)$('cfgMultiEntry').value=v.multiEntry? '1':'0';
+        renderRoundHistory();}
       $('historyStorageStatus').textContent=f.storageError||'Guardado en servidor';$('statusText').textContent=botRunning?'EN LÍNEA':'PAUSADO';$('accountCashVal').textContent='$'+accountCash.toFixed(2);const goalPct=f.goal.percent;$('goalProgressPct').textContent=goalPct.toFixed(2)+'%';$('goalProgressTarget').textContent='Meta $'+metaBalance.toFixed(2);$('goalProgressBar').style.width=goalPct+'%';$('goalProgressTrack').setAttribute('aria-valuenow',goalPct.toFixed(2));$('goalProgressRemaining').textContent=f.goal.reached?'Meta alcanzada':'Faltan $'+f.goal.remaining.toFixed(2);$('cfgCashDisplay').textContent='$'+f.available.toFixed(2);$('activeStakeSummary').textContent=stakePct+'%';$('activeMaxEntries').textContent=maxEntriesPerRound;
       $('trialStatus').textContent=(v.test500?roundHistoryData.length+' / 500 cierres':'Fin por meta')+' · Disponible $'+f.available.toFixed(2)+' · '+v.pendingPositions.length+' pendientes';
       $('roundIdBadge').textContent='BTC-5M '+roundLabel(roundNumber);
@@ -1121,7 +1200,7 @@ HTML_APP = r"""<!DOCTYPE html>
 
     function setBotState(state){sendCommand(state==='EN LÍNEA'?'start':'pause');}
     function toggleAccountMode(){showToast('Solo PAPER');}
-    function saveConfig(){sendCommand('config',{test500:$('cfgTest').value==='500',assignedCapital:Number($('cfgCapital').value),metaBalance:Number($('cfgMeta').value),stakePct:Number($('cfgStakePct').value),maxEntriesPerRound:Number($('cfgMaxEntries').value),maxEntryPriceCents:Number($('cfgMaxPrice').value),takeProfitCents:Number($('cfgTakeProfit').value),stopLossPct:Number($('cfgStopLoss').value)});}
+    function saveConfig(){sendCommand('config',{test500:$('cfgTest').value==='500',assignedCapital:Number($('cfgCapital').value),metaBalance:Number($('cfgMeta').value),stakePct:Number($('cfgStakePct').value),maxEntriesPerRound:Number($('cfgMaxEntries').value),maxEntryPriceCents:Number($('cfgMaxPrice').value),takeProfitCents:Number($('cfgTakeProfit').value),stopLossPct:Number($('cfgStopLoss').value),brainMode:$('cfgBrainMode').value,brainEnabled:$('cfgBrainEnabled').value==='1',sensitivity:Number($('cfgSensitivity').value),minScore:Number($('cfgMinScore').value),minEdgeCents:Number($('cfgMinEdge').value),trailProfile:$('cfgTrailProfile').value,multiEntry:$('cfgMultiEntry').value==='1'});}
     let checkRequested=null;
     function connectPolymarket() {
       if(!bootToken || pendingCommand || commandQueue.length){showToast('Esperando al servidor');return;}
@@ -1503,7 +1582,7 @@ class PaperEngine:
         self.pressure_ema=None
         self.ofi_at=0
         self.ofi_ema=None
-        self.state=dict(history=[],accountCash=200.,assignedCapital=200.,metaBalance=300.,stakePct=5,maxEntriesPerRound=1,maxEntryPriceCents=55,takeProfitCents=80,stopLossPct=0,test500=True,activePos=None,roundNumber=0,botRunning=False,entriesThisRound=0,locked=None,pendingPositions=[])
+        self.state=dict(history=[],accountCash=200.,assignedCapital=200.,metaBalance=300.,stakePct=5,maxEntriesPerRound=1,maxEntryPriceCents=55,takeProfitCents=80,stopLossPct=0,test500=True,activePos=None,roundNumber=0,botRunning=False,entriesThisRound=0,locked=None,pendingPositions=[],brainMode='auto',brainEnabled=True,sensitivity=3,minScore=62,minEdgeCents=1.2,trailProfile='balanced',multiEntry=True)
         path=pathlib.Path(os.getenv('JC_DATA_DIR','data')) ; path.mkdir(parents=True,exist_ok=True)
         self.db=sqlite3.connect(path/'jc_paper_net_500_v1.sqlite3',check_same_thread=False); self.db.execute('CREATE TABLE IF NOT EXISTS state (id INTEGER PRIMARY KEY, payload TEXT NOT NULL)'); row=self.db.execute('SELECT payload FROM state WHERE id=1').fetchone()
         if row:self.state.update(json.loads(row[0]))
@@ -1958,6 +2037,37 @@ class PaperEngine:
         pct=100 if not left else min(99.99,max(0,round(100*(1-left/s['metaBalance']),2)))
         return dict(remaining=left,percent=pct,reached=not left)
 
+    def brain_params(self):
+        """Parámetros efectivos del cerebro según config guardada del usuario."""
+        s = self.state
+        mode = s.get('brainMode') or 'auto'
+        enabled = s.get('brainEnabled', True)
+        sens = int(s.get('sensitivity') or 3)
+        sens = max(1, min(5, sens))
+        # sensibilidad: 1 exige más, 5 más permisivo
+        # factor 0.75 .. 1.25 sobre umbrales de fuerza/score
+        score_adj = (3 - sens) * 4  # +8 en sens1, -8 en sens5
+        strength_adj = (3 - sens) * 0.025
+        min_score = float(s.get('minScore') or 62) + score_adj
+        min_score = max(50, min(95, min_score))
+        min_aligned = 0.14 + strength_adj
+        min_edge = float(s.get('minEdgeCents') or 1.2)
+        # sensibilidad también modula edge mínimo
+        min_edge = min_edge * (1.0 + (3 - sens) * 0.12)
+        trail = s.get('trailProfile') or 'balanced'
+        trail_scale = {'conservative': 0.72, 'balanced': 1.0, 'aggressive': 1.35}.get(trail, 1.0)
+        multi = bool(s.get('multiEntry', True)) if mode == 'auto' else False
+        return dict(
+            mode=mode,
+            enabled=bool(enabled),
+            sens=sens,
+            min_score=min_score,
+            min_aligned=min_aligned,
+            min_edge=min_edge,
+            trail_scale=trail_scale,
+            multi=multi,
+        )
+
     def try_entry(self,start,now):
         """
         Scalper autónomo: el cerebro decide dirección, timing y si el precio
@@ -1997,12 +2107,15 @@ class PaperEngine:
         remaining = start + 300 - now
         status = None
 
+        bp = self.brain_params()
         if s['activePos']:
             status = 'Posición abierta'
         elif self.storageError:
             status = self.storageError
         elif not s['botRunning']:
             status = 'Bot pausado · pulsa INICIAR'
+        elif not bp['enabled']:
+            status = 'Cerebro desactivado en Configuración'
         elif s['test500'] and len(s['history']) + len(s['pendingPositions']) >= 500:
             status = 'Prueba de 500 · esperando cierres' if s['pendingPositions'] else 'Prueba completada'
         elif not s['test500'] and self.goal_progress()['reached']:
@@ -2017,9 +2130,15 @@ class PaperEngine:
             status = f'Sin precio ejecutable · ask {ask}'
         elif not 0 < stake <= self.available():
             status = 'Saldo insuficiente para la apuesta'
-        elif score is None or score < 62:
-            status = f'Señal débil · fuerza {score or "--"}'
-        elif aligned is not None and aligned < 0.14:
+        elif bp['mode'] == 'classic' and s.get('entriesThisRound', 0) >= s.get('maxEntriesPerRound', 1):
+            status = 'Máximo de entradas de esta ronda (clásico)'
+        elif bp['mode'] == 'auto' and not bp['multi'] and s.get('entriesThisRound', 0) >= 1:
+            status = 'Multi-entrada desactivada · ya operó esta ronda'
+        elif bp['mode'] == 'classic' and (not (0 < ask <= s.get('maxEntryPriceCents', 55)) or ask >= s.get('takeProfitCents', 80)):
+            status = f'Clásico · precio {ask:.1f}¢ fuera de rango (máx {s.get("maxEntryPriceCents")}¢)'
+        elif score is None or score < bp['min_score']:
+            status = f'Señal débil · score {score or "--"} < {bp["min_score"]:.0f}'
+        elif aligned is not None and aligned < bp['min_aligned']:
             status = 'Impulso insuficiente para entrada'
         else:
             rate = float(self.market['rate'] or 0)
@@ -2065,14 +2184,15 @@ class PaperEngine:
                 depth = 0.0
             min_qty = float(self.market.get('minimum') or 1)
 
-            if upside_c < max(3.0, fee_rt_c * 2.5):
+            # En modo clásico el margen lo acota el precio máx.; en auto exige edge configurado
+            min_edge = bp['min_edge'] if bp['mode'] == 'auto' else 0.4
+            if bp['mode'] == 'auto' and upside_c < max(3.0, fee_rt_c * 2.5):
                 status = f'Sin margen · upside {upside_c:.1f}¢ tras fees'
-            elif edge_resolve_c < 2.0:
+            elif bp['mode'] == 'auto' and edge_resolve_c < max(1.5, min_edge * 0.8):
                 status = f'Margen de resolución insuficiente · {edge_resolve_c:.1f}¢'
-            elif edge_scalp_c < 1.2 and score < 88:
-                status = f'Edge de scalp bajo · {edge_scalp_c:.1f}¢'
-            elif risk_reward < 0.08 and score < 90:
-                # p.ej. ask 93+ → upside/ask muy pobre salvo señal extrema
+            elif bp['mode'] == 'auto' and edge_scalp_c < min_edge and score < 88:
+                status = f'Edge de scalp bajo · {edge_scalp_c:.1f}¢ < {min_edge:.1f}¢'
+            elif bp['mode'] == 'auto' and risk_reward < 0.08 and score < 90:
                 status = f'Riesgo/recompensa pobre · RR {risk_reward:.3f}'
             elif spread_c > 10 and score < 82:
                 status = f'Spread amplio {spread_c:.1f}¢ · esperando liquidez'
@@ -2080,7 +2200,6 @@ class PaperEngine:
                 status = 'Profundidad insuficiente en el ask'
             else:
                 status = None
-                # adjuntar métricas al intent
                 edge_meta = dict(
                     upside_c=round(upside_c, 2),
                     edge_scalp_c=round(edge_scalp_c, 2),
@@ -2088,6 +2207,8 @@ class PaperEngine:
                     fee_rt_c=round(fee_rt_c, 3),
                     risk_reward=round(risk_reward, 4),
                     spread_c=round(spread_c, 2),
+                    mode=bp['mode'],
+                    min_edge=round(min_edge, 2),
                 )
 
         if status is not None:
@@ -2122,8 +2243,11 @@ class PaperEngine:
             return
 
         rate = self.market['rate']
-        # Límite de fill = ask de mercado + holgura mínima de libro (no techo manual de usuario)
-        fill_cap = min(96.0, float(live_ask) + 1.5)
+        bp = self.brain_params()
+        if bp['mode'] == 'classic':
+            fill_cap = min(float(s.get('maxEntryPriceCents', 55)), float(s.get('takeProfitCents', 80)) - 0.0001)
+        else:
+            fill_cap = min(96.0, float(live_ask) + 1.5)
         fill = self.fill(q['asks'], rate, budget=stake, limit=fill_cap)
         if not fill or fill['qty'] < self.market['minimum']:
             self.intent = None
@@ -2177,7 +2301,7 @@ class PaperEngine:
         self.intent = None
         self.save()
         self.entryStatus = self.storageError or (
-            f'Compra {d} · {avg:.2f}¢ · {entry_reason} · edge {em.get("edge_scalp_c", "?")}¢'
+            f'Compra {d} · {avg:.2f}¢ · {entry_reason} · {bp["mode"]} · edge {em.get("edge_scalp_c", "?")}¢'
         )
     @staticmethod
     def clock(fmt):return datetime.datetime.now(ZoneInfo('America/New_York')).strftime(fmt)
@@ -2344,12 +2468,14 @@ class PaperEngine:
 
             # TRAIL adaptativo: proteger pico cuando el giveback supera el ruido típico
             trail_hit = False
+            bp = self.brain_params()
+            tscale = float(bp.get('trail_scale') or 1.0)
             if peak_net is not None and peak_net >= min_edge_usd and est_net >= 0:
-                # fracción de pico tolerada crece con volatilidad
-                tol_frac = min(0.55, 0.22 + 0.04 * vol_c)
+                # fracción de pico tolerada crece con volatilidad; perfil trail del usuario
+                tol_frac = min(0.55, 0.22 + 0.04 * vol_c) * tscale
                 if late:
                     tol_frac *= 0.75
-                trail_hit = giveback >= max(min_edge_usd, tol_frac * peak_net) and giveback_c >= noise_floor * 0.9
+                trail_hit = giveback >= max(min_edge_usd, tol_frac * peak_net) and giveback_c >= noise_floor * (0.85 / max(0.5, tscale))
 
             # EXHAUST: impulso a favor se apaga, libro en contra, se devuelve pico, sin ser un tick aislado
             exhaust = (
@@ -2473,16 +2599,24 @@ class PaperEngine:
                 else:self.notice='Bot pausado · sin posición vigente'
                 self.save()
             elif a=='config' and not s['activePos'] and not s['botRunning']:
-                v=c.get('config',{});bounds=dict(assignedCapital=(1,1e9),metaBalance=(1,1e9),stakePct=(.01,100),maxEntriesPerRound=(1,100),maxEntryPriceCents=(1,99),takeProfitCents=(1,100),stopLossPct=(0,100))
-                if all(isinstance(v.get(k),(int,float)) and lo<=v[k]<=hi for k,(lo,hi) in bounds.items()):
+                v=c.get('config',{});bounds=dict(assignedCapital=(1,1e9),metaBalance=(1,1e9),stakePct=(.01,100),maxEntriesPerRound=(1,100),maxEntryPriceCents=(1,99),takeProfitCents=(1,100),stopLossPct=(0,100),sensitivity=(1,5),minScore=(50,95),minEdgeCents=(0.2,20))
+                nums_ok=all(isinstance(v.get(k),(int,float)) and lo<=float(v[k])<=hi for k,(lo,hi) in bounds.items())
+                mode=str(v.get('brainMode',s.get('brainMode','auto')))
+                trail=str(v.get('trailProfile',s.get('trailProfile','balanced')))
+                if nums_ok and mode in ('classic','auto') and trail in ('conservative','balanced','aggressive'):
                     if v['assignedCapital']!=s['assignedCapital'] and (s['history'] or s['pendingPositions']):
                         self.notice='Capital inicial fijo durante la prueba';self.ack=c.get('id');return
                     if v['maxEntryPriceCents']>=v['takeProfitCents'] or not float(v['maxEntriesPerRound']).is_integer():
                         self.notice='Revisa el límite, el TP y las entradas por ronda';self.ack=c.get('id');return
                     s['test500']=bool(v.get('test500',s['test500']))
                     if v['assignedCapital']!=s['assignedCapital']:s['accountCash']=v['assignedCapital']
-                    v['metaBalance']=round(v['metaBalance'],2)
-                    s.update({k:v[k] for k in bounds});self.save();self.notice='Ajustes guardados '+self.clock('%H:%M:%S')
+                    v['metaBalance']=round(float(v['metaBalance']),2)
+                    s.update({k: (int(v[k]) if k in ('maxEntriesPerRound','maxEntryPriceCents','takeProfitCents','stopLossPct','sensitivity','minScore') else float(v[k])) for k in bounds})
+                    s['brainMode']=mode
+                    s['brainEnabled']=bool(v.get('brainEnabled', True))
+                    s['trailProfile']=trail
+                    s['multiEntry']=bool(v.get('multiEntry', True))
+                    self.save();self.notice='Ajustes guardados '+self.clock('%H:%M:%S')+' · cerebro '+mode
                 else:self.notice='Ajustes inválidos. Revisa los valores.'
             else:self.notice='Pausa el bot y cierra la posición antes de cambiar ajustes' if a=='config' else 'Orden no disponible'
             self.ack=c.get('id')
