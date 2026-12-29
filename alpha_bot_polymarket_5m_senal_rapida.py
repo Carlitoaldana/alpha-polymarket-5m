@@ -1031,7 +1031,7 @@ HTML_APP = r"""<!DOCTYPE html>
     }
     function renderRoundHistory(){
       const total=roundHistoryData.length,wins=roundHistoryData.filter(r=>r.resultado==='GANADA').length;
-      const reasons={'TP':'Take Profit','SL':'Stop Loss','SL (deslizamiento)':'Stop Loss','MANUAL':'Cierre manual','EXPIRE_WIN':'Liquidación oficial','EXPIRE_LOSS':'Liquidación oficial'};
+      const reasons={'TP':'Take Profit','SL':'Stop Loss','SL (deslizamiento)':'Stop Loss','MANUAL':'Cierre manual','EXPIRE_WIN':'Liquidación oficial','EXPIRE_LOSS':'Liquidación oficial','TRAIL':'Trail ganancia','REV':'Reversión','EXHAUST':'Agotamiento'};
       $('roundHistoryBody').innerHTML=roundHistoryData.slice(0,historyLimit).map(r=>`<article class="rounded-xl border border-[#26343d] bg-[#0b1014] px-3 py-2 flex items-center justify-between gap-2">
         <div class="min-w-0 flex-1"><div class="text-xs font-bold text-[#f1f5f9]">BTC · <span style="color:${r.senal==='UP'?'#00e5a0':'#ff4d5a'}">${r.senal}</span> · ${reasons[r.motivo]||r.motivo}</div>
         <div class="text-[11px] text-[#94a3b8] mt-1">${cents(r.entry)} → ${cents(r.exit)} · ${r.fecha||''} ${r.cierre||r.hora} · Comisión $${r.comisiones.toFixed(3)}</div></div>
@@ -1670,10 +1670,10 @@ class PaperEngine:
         self.rollover(start)
         s=self.state;now=time.time();f=self.feed.snapshot();pos=s['activePos']
         self.error='';self.signal=None
+        self.update_signal(start,now,f)
         if (pos and self.market and pos['slug']==self.market['slug']
                 and 0<=now-self.polyAt<5 and pos['direction'] in self.quotes):
             self.handle_exit(pos,now)
-        self.update_signal(start,now,f)
         self.try_entry(start,now)
 
     def update_signal(self,start,now,f):
@@ -2013,27 +2013,166 @@ class PaperEngine:
     def clock(fmt):return datetime.datetime.now(ZoneInfo('America/New_York')).strftime(fmt)
 
     def handle_exit(self,p,now):
-        q=self.quotes[p['direction']];cur=q['bid']
-        p['currentCents']=cur
+        """
+        Gestión de salida reactiva (sin esperas artificiales).
+
+        Prioridad:
+          1) Take Profit configurado
+          2) Stop Loss configurado (si está activo)
+          3) Protección dinámica de ganancias:
+             - Trail sobre el pico de PnL neto no realizado
+             - Reversión fuerte del cerebro (dirección opuesta + fuerza alta)
+             - Agotamiento: presión del libro y fuerza a favor se colapsan
+               mientras se devuelve una parte material del pico
+
+        Usa liquidez de bids disponible ya. Latencia de ejecución se registra
+        en demoraVentaMs al cerrar.
+        """
+        q = self.quotes[p['direction']]
+        cur = q['bid']
+        if not (isinstance(cur, (int, float)) and 0 <= cur <= 100):
+            return
+        p['currentCents'] = cur
+
+        # --- PnL neto estimado al bid actual (después de comisión de venta) ---
+        rate = float(p.get('rate') or 0)
+        # fee unitaria aproximada en $ por contrato a precio cur/100
+        unit_fee = rate * (cur / 100.0) * (1.0 - cur / 100.0)
+        est_gross = p['contracts'] * (cur / 100.0) - p['principal']
+        est_sell_fee = p['contracts'] * unit_fee
+        est_net = est_gross - p['buyFee'] - est_sell_fee
+
+        # Pico de ganancia neta y de precio (trail)
+        peak_net = p.get('peakNet')
+        if peak_net is None or est_net > peak_net:
+            p['peakNet'] = est_net
+            peak_net = est_net
+        peak_cents = p.get('peakCents')
+        if peak_cents is None or cur > peak_cents:
+            p['peakCents'] = cur
+            peak_cents = cur
+
+        # Señal viva del cerebro (ya actualizada en este ciclo)
+        sig = self.signal or {}
+        sig_dir = sig.get('direction')
+        sig_score = sig.get('score')
+        strength = None
+        for row in (sig.get('ind') or []):
+            if row and row[0] == 'Str' and len(row) >= 3:
+                try:
+                    strength = float(row[2])
+                except (TypeError, ValueError):
+                    pass
+                break
+        # Fuerza firmada respecto a la posición abierta
+        if strength is not None:
+            aligned = strength if p['direction'] == 'UP' else -strength
+            opposed = -aligned
+        else:
+            aligned = opposed = None
+
+        # Presión de libro a favor / en contra de la posición
+        press = self.pressure_up()  # % UP 0–100 o None
+        if press is not None:
+            if p['direction'] == 'UP':
+                book_aligned = (press - 50.0) / 50.0   # +1 = fuerte UP
+            else:
+                book_aligned = (50.0 - press) / 50.0
+        else:
+            book_aligned = None
+
+        reason = None
+        # 1) TP hard
+        if cur >= p['targetCents']:
+            reason = 'TP'
+        # 2) SL hard
+        elif p.get('stopPct') and 0 <= cur <= p['stopCents']:
+            reason = 'SL'
+        else:
+            # 3) Protección dinámica — solo si hay ganancia material o hubo un pico claro
+            min_protect_usd = max(0.35, 0.04 * float(p['stakeUsd']))  # no reaccionar a ruido de centavos
+            giveback = (peak_net - est_net) if peak_net is not None else 0.0
+            giveback_pct = (giveback / peak_net) if peak_net and peak_net > 0.05 else 0.0
+
+            # Reversión fuerte: cerebro en dirección opuesta con fuerza alta
+            hard_rev = (
+                sig_dir in ('UP', 'DOWN')
+                and sig_dir != p['direction']
+                and isinstance(sig_score, (int, float))
+                and sig_score >= 78
+                and opposed is not None
+                and opposed >= 0.22
+            )
+            # Trail: se devolvió una fracción material del pico de ganancia
+            trail_hit = (
+                peak_net is not None
+                and peak_net >= min_protect_usd
+                and (
+                    (giveback >= max(0.55, 0.35 * peak_net) and giveback_pct >= 0.28)
+                    or (peak_net >= 1.5 * min_protect_usd and giveback_pct >= 0.40)
+                )
+            )
+            # Agotamiento: estaba ganando, fuerza a favor se colapsa + libro en contra + giveback
+            exhaust = (
+                peak_net is not None
+                and peak_net >= min_protect_usd
+                and est_net > 0
+                and giveback >= max(0.40, 0.22 * peak_net)
+                and aligned is not None
+                and aligned < 0.06
+                and book_aligned is not None
+                and book_aligned < -0.12
+            )
+            # Si aún hay ganancia neta positiva y reversión dura → proteger YA
+            if hard_rev and est_net >= min_protect_usd * 0.6:
+                reason = 'REV'
+            elif hard_rev and peak_net is not None and peak_net >= min_protect_usd and giveback >= 0.25 * peak_net:
+                reason = 'REV'
+            elif trail_hit:
+                reason = 'TRAIL'
+            elif exhaust:
+                reason = 'EXHAUST'
+
         if not p.get('sell'):
-            reason='TP' if cur>=p['targetCents'] else ('SL' if p['stopPct'] and 0<=cur<=p['stopCents'] else None)
             if reason:
-                p['sell']=dict(reason=reason,at=now,ref=cur)
+                p['sell'] = dict(
+                    reason=reason,
+                    at=now,
+                    ref=cur,
+                    peakNet=round(peak_net, 4) if peak_net is not None else None,
+                    estNet=round(est_net, 4),
+                    sigDir=sig_dir,
+                    sigScore=sig_score,
+                )
                 self.save()
+            else:
+                # Persistir picos sin generar orden
+                if p.get('peakNet') != peak_net or p.get('peakCents') != peak_cents:
+                    self.save()
             return
-        order=p['sell']
-        if min(now,q['at'])<order['at']+.5:return
-        reason=order['reason']
-        fill=self.fill(q['bids'],p['rate'],quantity=p['contracts'],limit=p['targetCents'] if reason=='TP' else 0)
+
+        order = p['sell']
+        # Sin espera artificial: solo asegurar que el book no es anterior al intent
+        # (evita fill con snapshot obsoleto de >0.5s respecto al disparo)
+        if q.get('at') is not None and q['at'] + 0.05 < order['at']:
+            return
+        reason = order['reason']
+        # TP intenta no vender por debajo del objetivo; el resto toma liquidez
+        limit = p['targetCents'] if reason == 'TP' else 0
+        fill = self.fill(q['bids'], p['rate'], quantity=p['contracts'], limit=limit)
         if not fill:
-            if reason=='TP':
-                p.pop('sell')
-                if p['stopPct'] and 0<=cur<=p['stopCents']:p['sell']=dict(reason='SL',at=now,ref=cur)
+            if reason == 'TP':
+                # Sin liquidez al TP: cancelar intent y reevaluar (trail/SL pueden tomar el relevo)
+                p.pop('sell', None)
+                if p.get('stopPct') and 0 <= cur <= p['stopCents']:
+                    p['sell'] = dict(reason='SL', at=now, ref=cur)
                 self.save()
+            # Protective exits: reintentar el próximo tick con liquidez fresca
             return
-        self.record_close(p,fill['avg'],reason,fill)
-        self.state['activePos']=None
+        self.record_close(p, fill['avg'], reason, fill)
+        self.state['activePos'] = None
         self.save()
+
 
     def record_close(self,p,price,reason,fill=None):
         s=self.state
@@ -2043,14 +2182,20 @@ class PaperEngine:
         net=round(gross-fees,6)
         s['accountCash']=round(s['accountCash']+net,6)
         order=p.get('sell') if fill else None
+        demora_ms = round((time.time()-order['at'])*1000) if order and order.get('at') else None
         s['history'].insert(0,dict(hora=p['openTime'],fecha=self.clock('%Y-%m-%d'),cierre=self.clock('%H:%M:%S'),
             ronda=p['slug'],motivo=reason,stop=round(p['stopCents'],3) if p['stopPct'] else 'OFF',
             objetivo=p['targetCents'],senal=p['direction'],entry=p['entryCents'],exit=price,net=net,
             resultado='GANADA' if net>0 else ('PERDIDA' if net<0 else 'EMPATE'),inversion=p['stakeUsd'],pnl=f"{net:+.2f} USD",
             bruto=gross,tarifa=p['rate'],comisionCompra=p['buyFee'],comisionVenta=sellfee,comisiones=fees,
             saldo=s['accountCash'],contratos=p['contracts'],score=p['signalScore'],precioInicial=p['ref'],
-            demoraCompraMs=p['delayMs'],demoraVentaMs=round((time.time()-order['at'])*1000) if order else None,
-            referenciaVenta=order['ref'] if order else None,abiertaUTC=datetime.datetime.fromtimestamp(p['opened'],datetime.timezone.utc).isoformat(),
+            demoraCompraMs=p['delayMs'],demoraVentaMs=demora_ms,
+            referenciaVenta=order['ref'] if order else None,
+            picoNeto=order.get('peakNet') if order else p.get('peakNet'),
+            netoAlDisparo=order.get('estNet') if order else None,
+            senalAlCierre=order.get('sigDir') if order else None,
+            fuerzaAlCierre=order.get('sigScore') if order else None,
+            abiertaUTC=datetime.datetime.fromtimestamp(p['opened'],datetime.timezone.utc).isoformat(),
             cierreUTC=datetime.datetime.now(datetime.timezone.utc).isoformat(),limite=p['limit'],presupuesto=p['budget']))
         if (len(s['history'])>=500 if s['test500'] else self.goal_progress()['reached']):
             s['botRunning']=False
