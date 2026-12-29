@@ -1110,7 +1110,7 @@ HTML_APP = r"""<!DOCTYPE html>
     }
     function renderRoundHistory(){
       const total=roundHistoryData.length,wins=roundHistoryData.filter(r=>r.resultado==='GANADA').length;
-      const reasons={'TP':'Take Profit','SL':'Stop Loss','SL (deslizamiento)':'Stop Loss','MANUAL':'Cierre manual','EXPIRE_WIN':'Liquidación oficial','EXPIRE_LOSS':'Liquidación oficial','TRAIL':'Trail ganancia','REV':'Reversión','EXHAUST':'Agotamiento','MISTAKE':'Tesis rota','FLIP':'Señal invertida','DEFENSE':'Corte de pérdida'};
+      const reasons={'TP':'Take Profit','SL':'Stop Loss','SL (deslizamiento)':'Stop Loss','MANUAL':'Cierre manual','EXPIRE_WIN':'Liquidación oficial','EXPIRE_LOSS':'Liquidación oficial','TRAIL':'Trail ganancia','REV':'Reversión','EXHAUST':'Agotamiento','MISTAKE':'Tesis rota'};
       $('roundHistoryBody').innerHTML=roundHistoryData.slice(0,historyLimit).map(r=>`<article class="rounded-xl border border-[#26343d] bg-[#0b1014] px-3 py-2 flex items-center justify-between gap-2">
         <div class="min-w-0 flex-1"><div class="text-xs font-bold text-[#f1f5f9]">BTC · <span style="color:${r.senal==='UP'?'#00e5a0':'#ff4d5a'}">${r.senal}</span> · ${reasons[r.motivo]||r.motivo}</div>
         <div class="text-[11px] text-[#94a3b8] mt-1">${cents(r.entry)} → ${cents(r.exit)} · ${r.fecha||''} ${r.cierre||r.hora} · Comisión $${r.comisiones.toFixed(3)}</div></div>
@@ -1582,7 +1582,6 @@ class PaperEngine:
         self.pressure_ema=None
         self.ofi_at=0
         self.ofi_ema=None
-        self.entry_block=None
         self.state=dict(history=[],accountCash=200.,assignedCapital=200.,metaBalance=300.,stakePct=5,maxEntriesPerRound=1,maxEntryPriceCents=55,takeProfitCents=80,stopLossPct=0,test500=True,activePos=None,roundNumber=0,botRunning=False,entriesThisRound=0,locked=None,pendingPositions=[],brainMode='auto',brainEnabled=True,sensitivity=3,minScore=62,minEdgeCents=1.2,trailProfile='balanced',multiEntry=True)
         path=pathlib.Path(os.getenv('JC_DATA_DIR','data')) ; path.mkdir(parents=True,exist_ok=True)
         self.db=sqlite3.connect(path/'jc_paper_net_500_v1.sqlite3',check_same_thread=False); self.db.execute('CREATE TABLE IF NOT EXISTS state (id INTEGER PRIMARY KEY, payload TEXT NOT NULL)'); row=self.db.execute('SELECT payload FROM state WHERE id=1').fetchone()
@@ -1698,7 +1697,6 @@ class PaperEngine:
             self.pressure_ema=None
             self.ofi_at=0
             self.ofi_ema=None
-            self.entry_block=None
             s.pop('radarConfirmed',None)
             self.trades=deque(x for x in self.trades if start<=x[0]<start+300)
             self.samples=deque(x for x in self.samples if start<=x[0]<start+300)
@@ -2070,52 +2068,6 @@ class PaperEngine:
             multi=multi,
         )
 
-    def _block_still_active(self, direction, start, now, score, aligned, ask):
-        """
-        Tras MISTAKE/FLIP perdedor: no reentrar en la misma dirección mientras
-        los fundamentales sigan en contra. El flujo residual de la señal fallida
-        NO desbloquea (evita el ciclo 41¢→8¢→10¢→5¢).
-        """
-        b = self.entry_block
-        if not b or b.get('round') != start:
-            self.entry_block = None
-            return False
-        if b.get('direction') != direction:
-            return False
-
-        f = self.feed.snapshot()
-        o = f.get('oracle') or {}
-        tgt = f.get('target')
-        btc = o.get('value')
-        if btc is None or tgt is None:
-            b['status'] = 'Tras tesis rota · sin BTC/target'
-            return True
-        dist = float(btc) - float(tgt)
-        signed_now = dist if direction == 'UP' else -dist
-        signed_prev = None
-        if b.get('dist') is not None:
-            pd = float(b['dist'])
-            signed_prev = pd if direction == 'UP' else -pd
-
-        fundamental_ok = signed_now > -3.0
-        improved = signed_prev is not None and (signed_now - signed_prev) >= 15.0 and signed_now > -8.0
-        live = self.signal or {}
-        live_dir = live.get('direction')
-        live_score = live.get('score')
-        signal_ok = (
-            live_dir == direction
-            and isinstance(live_score, (int, float))
-            and live_score >= 80
-        )
-        if (fundamental_ok or improved) and signal_ok and aligned is not None and aligned >= 0.22:
-            self.entry_block = None
-            return False
-        b['status'] = (
-            f'Tras tesis rota · {direction} signed_dist={signed_now:+.1f}$ '
-            f'live={live_dir or "—"} · sin recuperación fundamental'
-        )
-        return True
-
     def try_entry(self,start,now):
         """
         Entrada del scalper. En modo Auto la decisión NO es "precio barato = bueno".
@@ -2123,24 +2075,11 @@ class PaperEngine:
         Modo classic conserva precio máx. / entradas / TP del usuario.
         """
         s = self.state
-        bp = self.brain_params()
         record = s.get('radarConfirmed') or {}
-        sig = self.signal or {}
-        live_dir = sig.get('direction') if sig.get('direction') in ('UP', 'DOWN') else None
-        live_score = sig.get('score') if isinstance(sig.get('score'), (int, float)) else None
-
-        # Auto opera la señal VIVA; classic usa radarConfirmed
-        if bp['mode'] == 'auto':
-            d = live_dir
-            score = live_score
-            if d and record.get('start') == start and record.get('side') == d and record.get('score') is not None:
-                score = max(float(score or 0), float(record['score']))
-        else:
-            d = record.get('side') if record.get('start') == start else None
-            score = record.get('score') if d else None
-            if score is None:
-                d = None
-
+        d = record.get('side') if record.get('start') == start else None
+        score = record.get('score') if d else None
+        if score is None:
+            d = None
         s['locked'] = s['activePos']['direction'] if s['activePos'] else d
         if self.intent and self.intent.get('direction') != d:
             self.intent = None
@@ -2151,6 +2090,7 @@ class PaperEngine:
         bid = q.get('bid', -1)
 
         strength = None
+        sig = self.signal or {}
         for row in (sig.get('ind') or []):
             if row and row[0] == 'Str' and len(row) >= 3:
                 try:
@@ -2163,6 +2103,7 @@ class PaperEngine:
             aligned = strength if d == 'UP' else -strength
 
         remaining = start + 300 - now
+        bp = self.brain_params()
         status = None
         edge_meta = {}
 
@@ -2219,8 +2160,6 @@ class PaperEngine:
             status = f'Señal débil · score {score or "--"} < {bp["min_score"]:.0f}'
         elif aligned is not None and aligned < bp['min_aligned']:
             status = 'Impulso insuficiente para entrada'
-        elif bp['mode'] == 'auto' and self.entry_block and self._block_still_active(d, start, now, score, aligned, ask):
-            status = self.entry_block.get('status') or 'Oportunidad invalidada · esperando evidencia nueva'
         else:
             rate = float(self.market['rate'] or 0)
             spread_c = (ask - bid) if isinstance(bid, (int, float)) and bid >= 0 else 50.0
@@ -2564,25 +2503,6 @@ class PaperEngine:
         if reason is None and p.get('stopPct') and 0 <= cur <= p.get('stopCents', -1):
             reason = 'SL'
 
-        # Auto: supervisión continua antes del trail lento
-        if reason is None and mode == 'auto':
-            live = self.signal or {}
-            live_dir = live.get('direction')
-            live_score = live.get('score')
-            opposed_live = live_dir in ('UP', 'DOWN') and live_dir != p['direction']
-            max_loss = -max(0.35, 0.15 * stake)
-            signed_dist = None
-            if dist_target is not None:
-                signed_dist = dist_target if p['direction'] == 'UP' else -dist_target
-            if opposed_live and isinstance(live_score, (int, float)) and live_score >= 65:
-                reason = 'FLIP'
-            elif signed_dist is not None and signed_dist < -12 and remaining < 180:
-                reason = 'MISTAKE' if est_net <= 0 else 'REV'
-            elif signed_dist is not None and signed_dist < -25:
-                reason = 'MISTAKE' if est_net <= 0 else 'REV'
-            elif est_net <= max_loss:
-                reason = 'DEFENSE'
-
         if reason is None:
             # --- Diagnóstico de reversión real vs ruido ---
             # Movimiento del mark en dirección adversa (¢/s)
@@ -2762,30 +2682,6 @@ class PaperEngine:
             givebackCents=order.get('givebackC') if order else None,
             abiertaUTC=datetime.datetime.fromtimestamp(p['opened'],datetime.timezone.utc).isoformat(),
             cierreUTC=datetime.datetime.now(datetime.timezone.utc).isoformat(),limite=p['limit'],presupuesto=p['budget']))
-        # Tras tesis rota: invalidar la misma oportunidad (dirección + contexto), sin timer
-        if reason in ('MISTAKE', 'FLIP') and net <= 0:
-            f = self.feed.snapshot()
-            o = f.get('oracle') or {}
-            tgt = f.get('target')
-            btc = o.get('value')
-            dist = (float(btc) - float(tgt)) if (btc is not None and tgt is not None) else None
-            em = p.get('edgeMeta') or {}
-            self.entry_block = dict(
-                round=p.get('round'),
-                direction=p.get('direction'),
-                dist=dist,
-                score=p.get('signalScore'),
-                ask=p.get('entryCents'),
-                p_resolve=em.get('p_resolve'),
-                reason=reason,
-                closed_net=net,
-            )
-            self.intent = None
-            # La señal confirmada de esta ronda ya no justifica reentrar sola
-            rec = s.get('radarConfirmed') or {}
-            if rec.get('start') == p.get('round') and rec.get('side') == p.get('direction'):
-                s.pop('radarConfirmed', None)
-
         if (len(s['history'])>=500 if s['test500'] else self.goal_progress()['reached']):
             s['botRunning']=False
             self.intent=None
