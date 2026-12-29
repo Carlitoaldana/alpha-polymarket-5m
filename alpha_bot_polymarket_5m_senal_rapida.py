@@ -899,7 +899,7 @@ HTML_APP = r"""<!DOCTYPE html>
       const useSpot=Number.isFinite(f.spot);
       const live=useSpot?f.spot:(f.btc!=null?f.btc:null);
       $('btcLivePrice').textContent=live==null?'ESPERANDO BTC':'$'+live.toFixed(2)+' · '+(useSpot?'Coinbase':'Polymarket');
-      const officialText=f.btcFresh?'Polymarket $'+Number(f.btc).toFixed(2):(f.btc!=null?'Polymarket atrasado':'Esperando Polymarket');
+      const officialText=f.btcFresh?'Polymarket $'+Number(f.btc).toFixed(2)+' · '+Math.max(0,Number(f.btcLag)).toFixed(1)+'s':(f.btc!=null?'Polymarket atrasado · '+Math.max(0,Number(f.btcLag)).toFixed(1)+'s':'Esperando Polymarket');
       const diff=f.btcFresh && f.target ? f.btc-f.target : null;
       $('btcTargetSub').style.color=diff==null?'#ffb830':diff<0?'#ff4d5a':'#00e5a0';
       $('btcTargetSub').textContent=officialText+' · '+(f.target?'TARGET $'+f.target.toFixed(2):'Esperando apertura')+
@@ -1367,6 +1367,7 @@ class OfficialFeed:
                 r = session.get(
                     'https://polymarket.com/api/crypto/price-history',
                     params=params,
+                    headers={'Cache-Control': 'no-cache', 'Pragma': 'no-cache'},
                     timeout=(3, 3),
                 )
                 if r.status_code == 429:
@@ -1423,8 +1424,9 @@ class OfficialFeed:
                             'lag_s': lag_s,
                             'source': 'chainlink-twap-60s',
                         }
-                    else:
-                        # Mismo tick: refrescar received_at/lag para saber que el poll sigue vivo
+                    elif series_ts == prev.get('timestamp'):
+                        # Mismo tick: conservar su antigüedad real y aceptar correcciones.
+                        prev['value'] = value
                         prev['received_at'] = recv_ms
                         prev['lag_s'] = lag_s
                     if time.time() - self._last_log > 15:
@@ -1672,7 +1674,7 @@ class PaperEngine:
                 and 0<=now-self.polyAt<5 and pos['direction'] in self.quotes):
             self.handle_exit(pos,now)
         self.update_signal(start,now,f)
-        self.try_entry(start,now)
+        self.try_entry(start,now,f)
 
     def update_signal(self,start,now,f):
         """
@@ -1725,7 +1727,7 @@ class PaperEngine:
         btc_age = now - o['timestamp'] / 1000
         recv_age = now - (o.get('received_at', 0) / 1000.0) if o.get('received_at') else 999
         btc_fresh = (
-            -2 <= btc_age < 18
+            -2 <= btc_age < min(12,(start+300-now)/2)
             and recv_age < 6
             and not f.get('tick_stuck')
             and o['timestamp'] / 1000 >= start
@@ -1866,7 +1868,7 @@ class PaperEngine:
         asks=sorted(b['asks'],key=lambda x:float(x['price']))
         bids=sorted(b['bids'],key=lambda x:-float(x['price']))
         return dict(at=ts,asks=asks,bids=bids,
-                    ask=round(float(asks[0]['price'])*100,6) if asks else 100,
+                    ask=round(float(asks[0]['price'])*100,6) if asks else None,
                     bid=round(float(bids[0]['price'])*100,6) if bids else -1)
 
     @staticmethod
@@ -1903,7 +1905,7 @@ class PaperEngine:
         pct=100 if not left else min(99.99,max(0,round(100*(1-left/s['metaBalance']),2)))
         return dict(remaining=left,percent=pct,reached=not left)
 
-    def try_entry(self,start,now):
+    def try_entry(self,start,now,f):
         s=self.state;record=s.get('radarConfirmed') or {}
         d=record.get('side') if record.get('start')==start else None
         score=record.get('score') if d else None
@@ -1912,7 +1914,12 @@ class PaperEngine:
         if self.intent and self.intent['direction']!=d:self.intent=None
         q=self.quotes.get(d,{})
         stake=round(s['assignedCapital']*s['stakePct']/100,2)
-        price=q.get('ask',100)
+        price=q.get('ask')
+        o=f.get('oracle') or {}
+        age=now-o.get('timestamp',0)/1000
+        fresh=bool(f.get('feed_alive') and not f.get('tick_stuck') and f.get('target') is not None
+                   and o.get('timestamp',0)/1000>=start and -2<=age<min(12,(start+300-now)/2)
+                   and now-o.get('received_at',0)/1000<5)
         if s['activePos']:status='Posición abierta'
         elif self.storageError:status=self.storageError
         elif not s['botRunning']:status='Bot pausado · pulsa INICIAR'
@@ -1922,6 +1929,8 @@ class PaperEngine:
         elif d not in ('UP','DOWN'):status='Esperando señal del cerebro'
         elif not self.market or self.market['slug']!=f'btc-updown-5m-{start}' or not 0<=now-self.polyAt<5 or not q:status='Esperando cotización vigente'
         elif start+300-now<=5:status='Ronda por finalizar'
+        elif not fresh:status='Precio oficial atrasado · esperando tick vigente';self.intent=None
+        elif price is None:status=f'Sin ofertas de venta · {d}';self.intent=None
         elif not 0<price<100 or price>s['maxEntryPriceCents'] or price>=s['takeProfitCents']:status=f"Esperando precio de entrada · {d} {price:.1f}¢ · límite {s['maxEntryPriceCents']}¢"
         elif not 0<stake<=self.available():status='Saldo insuficiente para la apuesta'
         else:
@@ -2085,7 +2094,7 @@ class PaperEngine:
                 recv_age=now_ts-(o.get('received_at',0)/1000.0) if o.get('received_at') else 999
                 # TWAP 60s Chainlink: lag de serie 5–15s es normal. Bloquear solo fuera de banda / stuck / poll muerto.
                 fresh=bool(
-                    -2<=lag<18
+                    -2<=lag<min(12,(int(now_ts)//300*300+300-now_ts)/2)
                     and recv_age<5
                     and not f.get('tick_stuck')
                     and o['timestamp']/1000>=int(now_ts)//300*300
