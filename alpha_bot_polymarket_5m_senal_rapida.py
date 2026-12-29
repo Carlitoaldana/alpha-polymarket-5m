@@ -423,7 +423,7 @@ HTML_APP = r"""<!DOCTYPE html>
             </svg>
             <div class="absolute inset-0 z-20 flex flex-col items-center justify-center text-center px-6 pointer-events-none">
               <div class="font-mono-tech text-[9.5px] sm:text-[10.5px] font-bold tracking-[0.22em] text-[#94a3b8]">
-                SEÑAL CEREBRO
+                TENDENCIA BTC
               </div>
               <div id="signalPill" class="core-dir-pill mt-1.5">
                 <span id="signalDir">--</span>
@@ -438,6 +438,7 @@ HTML_APP = r"""<!DOCTYPE html>
           <div class="mt-3 flex items-center justify-center gap-2">
             <button id="btnAuto" type="button" onclick="switchTab('config')" class="sig-pill active-auto">◎ CEREBRO AUTOMÁTICO</button>
           </div>
+          <div id="entryDecision" aria-live="polite" class="mt-3 max-w-[340px] text-center text-xs text-[#ffb830]">Analizando entrada</div>
           <div class="w-full max-w-[340px] mt-3.5 px-1">
             <div class="flex items-center justify-between font-mono-tech text-[11px] font-bold tracking-wider mb-1.5">
               <span id="pressureUpLabel" class="text-[#00e5a0]">--</span>
@@ -821,18 +822,41 @@ HTML_APP = r"""<!DOCTYPE html>
         showToast($('connHelperText').textContent);
       }
       quotes=f.quotes||{};
-      if(!activePos)$('openPnlCardSub').textContent=(f.entryStatus||f.error||'Esperando señal del cerebro');
+
       applyPressureUI(f.pressureUp);
-      const radarNote=$('signalStatus');
-      radarNote.textContent=activePos?'Posición '+activePos.direction+' · '+(activePos.sell?'Cierre pendiente':'Abierta'):(f.signal?.status||'');
-      radarNote.style.display=radarNote.textContent?'block':'none';
-      if(f.signal){
-        if(f.signal.direction)applySignalUI(f.signal.direction,f.signal.score);
-        else{drawProgressArc(0,'UP');$('signalDir').textContent=f.signal.direction||'ESPERA';$('signalPercent').textContent='--';
-        const tint=f.signal.direction==='UP'?'#00e5a0':f.signal.direction==='DOWN'?'#ff4d5a':'#94a3b8';
-        document.documentElement.style.setProperty('--sig-primary',tint);$('signalPill').style.color=tint;}
-        $('brainDecisionBadge').textContent=f.signal.label;for(const [id,val,num] of f.signal.ind){$('ind'+id+'Val').textContent=val;$('ind'+id+'Bar').style.width=Math.min(100,Math.abs(num)*100)+'%';$('ind'+id+'Bar').style.background=num>=0?'#00e5a0':'#ff4d5a';$('ind'+id+'Val').style.color=num>=0?'#00e5a0':'#ff4d5a';}}else{drawProgressArc(0,'UP');$('signalDir').textContent='ESPERA';$('signalPercent').textContent='--';$('brainDecisionBadge').textContent=f.error||'Esperando datos';for(const id of ['Obi','Cvd','Mom','Edge','Str']){$('ind'+id+'Val').textContent='--';$('ind'+id+'Bar').style.width='0%';}}
-      if(activePos){if(f.positionFresh && f.mark)updateActivePosition(f.mark);else{resetPositionUI();$('posDistanceText').textContent='Esperando precio de venta';$('openPnlCardVal').textContent='--';$('openPnlCardSub').textContent='Sin cotización vigente';$('posTag').textContent='POSICIÓN ABIERTA · SIN COTIZACIÓN VIGENTE';$('livePriceDisplay').textContent='--¢';}}else{resetPositionUI();$('posTag').textContent='SIN POSICIÓN · ESCANEANDO';$('openPnlCardVal').textContent='$0.00';$('openPnlCardSub').textContent=(f.entryStatus||f.error||'Esperando señal del cerebro');$('livePriceDisplay').textContent='--¢';}
+      const signal=f.signal;
+      const note=$('signalStatus');
+      note.textContent=signal?.status||'Sin datos vigentes';
+      note.style.display='block';
+      if(signal?.direction){
+        applySignalUI(signal.direction,signal.score);
+        if(Number.isFinite(signal.delta)){
+          $('signalPercent').textContent=(signal.delta>0?'+':'')+signal.delta.toFixed(2)+' USD';
+        }
+      }else{
+        drawProgressArc(0,'UP');
+        $('signalDir').textContent=signal?'NEUTRO':'SIN DATOS';
+        $('signalPercent').textContent=signal?.score===50?'50/100':'--';
+        const tint='#94a3b8';
+        document.documentElement.style.setProperty('--sig-primary',tint);
+        document.documentElement.style.setProperty('--sig-glow','rgba(148,163,184,0.25)');
+        document.documentElement.style.setProperty('--sig-sweep','rgba(148,163,184,0.2)');
+        $('signalPill').style.color=$('signalPill').style.borderColor=$('roundTimer').style.color=tint;
+        $('coreRing').setAttribute('stroke',tint);
+      }
+      $('brainDecisionBadge').textContent=signal?.label||f.error||'Esperando datos';
+      for(const id of ['Obi','Cvd','Mom','Edge','Str']){
+        $('ind'+id+'Val').textContent='--';
+        $('ind'+id+'Bar').style.width='0%';
+      }
+      for(const [id,val,num] of signal?.ind||[]){
+        $('ind'+id+'Val').textContent=val;
+        $('ind'+id+'Bar').style.width=Math.min(100,Math.abs(num)*100)+'%';
+        $('ind'+id+'Bar').style.background=$('ind'+id+'Val').style.color=num>=0?'#00e5a0':'#ff4d5a';
+      }
+      if(activePos){if(f.positionFresh && f.mark)updateActivePosition(f.mark);else{resetPositionUI();$('posDistanceText').textContent='Esperando precio de venta';$('openPnlCardVal').textContent='--';$('openPnlCardSub').textContent='Sin cotización vigente';$('posTag').textContent='POSICIÓN ABIERTA · SIN COTIZACIÓN VIGENTE';$('livePriceDisplay').textContent='--¢';}}else{resetPositionUI();$('posTag').textContent='SIN POSICIÓN · ESCANEANDO';$('openPnlCardVal').textContent='$0.00';$('openPnlCardSub').textContent='Sin posición abierta';$('livePriceDisplay').textContent='--¢';}
+      $('entryDecision').textContent=activePos?'Posición '+activePos.direction+' · '+(activePos.decision||'Abierta'):
+        !botRunning?'Compras pausadas':f.entryStatus||'Analizando entrada';
       if(f.notice&&f.notice!==window.lastNotice){window.lastNotice=f.notice;showToast(f.notice);}
     }
     // =========================================================
@@ -1360,7 +1384,7 @@ class OfficialFeed:
 def get_feed():
     return OfficialFeed()
 @st.cache_resource
-def get_net_component(version='dos_modos'):
+def get_net_component(version='radar_independiente'):
     folder=pathlib.Path(tempfile.mkdtemp(prefix='jc_edge_'))
     (folder/'index.html').write_text(HTML_APP,encoding='utf-8')
     return components.declare_component('jc_edge_net',path=str(folder))
@@ -1547,7 +1571,29 @@ class PaperEngine:
                 except Exception as exc:
                     log.warning('Liquidacion pendiente %s: %s',p.get('slug'),exc)
             time.sleep(10)
+    def radar_reading(self,now,strength,ready):
+        # Dirección informativa. Nunca participa en el envío de órdenes.
+        proposed='UP' if strength>0 else 'DOWN' if strength<0 else None
+        if ready or not self.radar_side:
+            self.radar_side=proposed
+            self.turn_at=None
+        elif proposed==self.radar_side or not proposed:
+            self.turn_at=None
+        elif self.turn_at is None:
+            self.turn_at=now
+        elif now-self.turn_at>=(1 if abs(strength)>=.12 else 2):
+            self.radar_side=proposed
+            self.turn_at=None
+        if not proposed:
+            return dict(direction=None,score=50,status='Equilibrio')
+        if self.turn_at is not None:
+            return dict(direction=self.radar_side,score=50,status='Validando giro')
+        score=min(99,round(50+50*abs(strength)))
+        return dict(direction=self.radar_side,score=score,
+                    status='Débil' if score<60 else 'Moderada' if score<75 else 'Fuerte')
+
     def reset_signal(self):
+        self.radar_side=self.turn_at=None
         self.side = self.candidate = None
         self.since = self.last_sample = self.supported_at = 0
         self.smoothed = 0.
@@ -1649,12 +1695,27 @@ class PaperEngine:
             self.supported_at=now
         elif now-self.supported_at>6 and not self.candidate:
             self.side=None
-        status='' if ready else ('Validando giro' if reversing and eligible else
-                                 'Confirmando dirección' if eligible else 'NO COMPRAR · sin tendencia conjunta')
-        shown=score if ready else None
-        self.signal=dict(direction=self.side,score=shown,ready=ready,status=status,
+        radar=self.radar_reading(now,strength,ready)
+        if ready:
+            status=''
+        elif eligible:
+            status='Confirmando giro' if reversing else 'Confirmando dirección'
+        elif sign*distance<=.25:
+            status='BTC cerca del objetivo o en dirección contraria'
+        elif not aligned:
+            status='El impulso y la dirección aún no coinciden'
+        elif score<max(70,threshold):
+            status=f'Fuerza {score}/100 · entrada desde {max(70,threshold)}/100'
+        elif len(series)<5 or rising<3 or sign*recent<=0 or sign*delta<=max(scale,.55*path):
+            status='Movimiento de BTC sin continuidad'
+        elif sign*cvd<=.10:
+            status='El volumen no confirma la dirección'
+        else:
+            status='El libro no confirma la dirección'
+        self.signal=dict(direction=self.side,score=score if ready else None,ready=ready,
+            status=status if ready else 'Sin compra · '+status,radar=radar,
             reference=float(target),oraclePrice=float(o['value']),oracleAge=now-ts,confirmed=bool(strong and self.side==side),
-            label=f'{side} · Fuerza {score}/100' if ready else status,
+            label=radar['status'],
             ind=[('Obi',f'{obi:+.2f}',obi),('Cvd',f'{cvd:+.2f}',cvd),
                  ('Mom',f'${delta:+.1f}',momentum),('Edge',f'${dist:+.2f}',distance),
                  ('Str',f'{strength:+.2f}',strength)])
@@ -2018,9 +2079,26 @@ class PaperEngine:
             else:self.notice='Orden no disponible'
             self.ack=c.get('id')
     def display_signal(self,now,f):
-        if self.state['roundNumber']!=int(now)//300*300 or now-self.last_sample>=4:
-            return None,'Esperando lecturas recientes' if self.signal else None
-        return self.signal,None
+        start=int(now)//300*300
+        if self.state['roundNumber']!=start or f.get('start')!=start:
+            return None,'Actualizando ronda'
+        o=f.get('oracle') or {}
+        ts=o.get('timestamp',0)/1000
+        target=f.get('target')
+        if not target or not o.get('value') or not start<=ts<start+300 or not -1<=now-ts<18 or f.get('tick_stuck') or not -1<=now-o.get('received_at',0)/1000<5:
+            return None,f.get('error') or 'Esperando datos vigentes de la ronda'
+        sig=self.signal
+        if (not sig or now-self.last_sample>=4 or now-self.bookAt>=5
+                or sig.get('reference')!=float(target) or sig.get('oraclePrice')!=float(o['value'])):
+            # Si falta la lectura combinada, informar solo la diferencia oficial.
+            dist=float(o['value'])-float(target)
+            return dict(direction='UP' if dist>0 else 'DOWN' if dist<0 else None,
+                        score=None,status='Solo frente al objetivo',delta=dist,
+                        label=f'BTC {dist:+.2f} USD frente al objetivo',
+                        ind=[('Edge',f'${dist:+.2f}',math.tanh(dist/10))]),'Actualizando indicadores · sin compra'
+        radar=sig['radar']
+        return dict(**radar,label=sig['label'],ind=sig['ind']),None
+
     def pressure_up(self):
         if time.time()-self.bookAt>=5 or not self.bids or not self.asks: return None
         buy=sum(p*self.bids[p] for p in sorted(self.bids,reverse=True)[:8])
@@ -2083,7 +2161,7 @@ class PaperEngine:
                 positionFresh=bool(p and books_ok and p['slug']==self.market['slug'])
             )
 @st.cache_resource
-def get_net_engine(version='dos_modos'):
+def get_net_engine(version='radar_independiente'):
     return PaperEngine(get_feed())
 engine=get_net_engine()
 payload=engine.snapshot()
