@@ -1670,22 +1670,25 @@ class PaperEngine:
         reversing=self.side and self.side!=side
         # Más exigente cuando los flujos se contradicen o el precio cruza el objetivo.
         disagreement=abs(momentum-cvd)/2
-        threshold=61+round(6*disagreement+5*(1-abs(distance)))+(5 if reversing else 0)
+        # Umbral más bajo → más entradas (antes: 61 + 6*dis + 5*(1-dist) + 5 si giro)
+        threshold=52+round(4*disagreement+3*(1-abs(distance)))+(3 if reversing else 0)
         aligned=dist*strength>0 and raw*strength>0
         sign=1 if side=='UP' else -1
         path=sum(steps[-8:])
         recent=series[-1]-series[max(0,len(series)-4)]
-        # Un solo salto o una sucesión lateral no bastan para abrir posición.
+        # Continuidad menos exigente: menos ticks, menos subidas, CVD/OBI/distancia más blandos
         rising=sum(sign*(b-a)>0 for a,b in list(zip(series,series[1:]))[-8:])
-        coherent=(len(series)>=5 and rising>=3 and sign*recent>0
-                  and sign*delta>max(scale,.55*path) and sign*cvd>.10
-                  and sign*obi>0 and sign*distance>.25)
-        strong=aligned and score>=max(70,threshold)
+        coherent=(len(series)>=4 and rising>=2 and sign*recent>0
+                  and sign*delta>max(scale*.7,.40*path) and sign*cvd>.05
+                  and sign*obi>-0.05 and sign*distance>.12)
+        # Score mínimo bajado de 70 → 58
+        strong=aligned and score>=max(58,threshold)
         eligible=strong and coherent
         if eligible and side!=self.side:
-            if self.candidate!=side or now-self.since>4:
+            if self.candidate!=side or now-self.since>3:
                 self.candidate,self.since=side,now
-            elif now-self.since >= (2 if reversing else 1):
+            # Confirmación más rápida (antes 2s giro / 1s normal)
+            elif now-self.since >= (1 if reversing else 0.6):
                 self.side=side
                 self.candidate=None
         else:
@@ -1693,22 +1696,22 @@ class PaperEngine:
         ready=eligible and self.side==side
         if ready:
             self.supported_at=now
-        elif now-self.supported_at>6 and not self.candidate:
+        elif now-self.supported_at>5 and not self.candidate:
             self.side=None
         radar=self.radar_reading(now,strength,ready)
         if ready:
             status=''
         elif eligible:
             status='Confirmando giro' if reversing else 'Confirmando dirección'
-        elif sign*distance<=.25:
+        elif sign*distance<=.12:
             status='BTC cerca del objetivo o en dirección contraria'
         elif not aligned:
             status='El impulso y la dirección aún no coinciden'
-        elif score<max(70,threshold):
-            status=f'Fuerza {score}/100 · entrada desde {max(70,threshold)}/100'
-        elif len(series)<5 or rising<3 or sign*recent<=0 or sign*delta<=max(scale,.55*path):
+        elif score<max(58,threshold):
+            status=f'Fuerza {score}/100 · entrada desde {max(58,threshold)}/100'
+        elif len(series)<4 or rising<2 or sign*recent<=0 or sign*delta<=max(scale*.7,.40*path):
             status='Movimiento de BTC sin continuidad'
-        elif sign*cvd<=.10:
+        elif sign*cvd<=.05:
             status='El volumen no confirma la dirección'
         else:
             status='El libro no confirma la dirección'
@@ -1818,10 +1821,10 @@ class PaperEngine:
             return wait('Límite de compras de esta ronda alcanzado')
         if not sig.get('ready'):
             return wait(sig.get('status') or self.entryStatus)
-        if sig['oracleAge']>min(10,(start+300-now)/4):
+        if sig['oracleAge']>min(14,(start+300-now)/3):
             return wait('Precio oficial atrasado para abrir posición')
 
-        if start+300-now<=3:
+        if start+300-now<=2:
             return wait('Ronda por finalizar')
         if not self.market or self.market['slug']!=f'btc-updown-5m-{start}' or not 0<=now-self.polyAt<5:
             return wait('Esperando libro de la ronda')
@@ -1831,9 +1834,9 @@ class PaperEngine:
         opposite=self.quotes['DOWN' if d=='UP' else 'UP']
         if q['ask']<=0 or opposite['bid']<=0 or opposite['ask']>=100:
             return wait('Libro incompleto · sin compra')
-        if auto and opposite['bid']-q['ask']>25:
+        if auto and opposite['bid']-q['ask']>35:
             return wait('El contrato contrario domina el mercado')
-        if abs(q['at']-opposite['at'])>1.5:
+        if abs(q['at']-opposite['at'])>2.5:
             return wait('Libros desincronizados')
         limit=q['ask'] if auto else s['maxEntryPriceCents']
         if q['ask']>limit:
@@ -1857,25 +1860,29 @@ class PaperEngine:
             noise,trend,last=self.movement(d)
             tape=self.tape[d]
             recent=list(tape)[-6:]
-            if (len(recent)<4 or recent[-1][0]-recent[0][0]<1 or recent[-1][0]!=q['at']
-                    or any(b[0]-a[0]>3 for a,b in zip(recent,recent[1:]))):
+            # Menos exigente con el tape del contrato
+            if (len(recent)<3 or recent[-1][0]-recent[0][0]<0.6 or recent[-1][0]!=q['at']
+                    or any(b[0]-a[0]>4 for a,b in zip(recent,recent[1:]))):
                 return wait('Leyendo el movimiento del contrato')
             changes=[b[1]-a[1] for a,b in zip(recent,recent[1:])]
-            if (sum(x>0 for x in changes)<2 or last<0 or trend<=.6*sum(map(abs,changes))
-                    or room<=2*friction+noise or q['ask']-q['bid']>trend/2):
+            # Acepta menos avance y menos margen tras comisiones
+            if (sum(x>0 for x in changes)<1 or last<0 or trend<=.35*sum(map(abs,changes))
+                    or room<=1.2*friction+noise*0.7 or q['ask']-q['bid']>max(trend,0.3)):
                 return wait('Esperando avance con margen tras comisiones')
-            if trend<=friction+noise*.5:
+            if trend<=friction*0.7+noise*.3:
                 return wait('El avance todavía no cubre el coste de operar')
             gate=s['reentry'].get(d)
             if gate:
-                if gate['price']-gate['low']<gate['pullback'] or q['bid']<=gate['low']+noise or last<=0:
+                # Reentrada más fácil tras un cierre
+                if gate['price']-gate['low']<gate['pullback']*0.6 or q['bid']<=gate['low']+noise*0.5 or last<=0:
                     return wait('Sin nueva entrada · esperando retroceso y recuperación')
-            if start+300-now<max(4,friction/max(.1,trend)*(tape[-1][0]-tape[max(0,len(tape)-6)][0])):
+            if start+300-now<max(2.5,friction/max(.15,trend)*(tape[-1][0]-tape[max(0,len(tape)-6)][0])*0.7):
                 return wait('Poco tiempo para recuperar costes al ritmo actual')
-            if self.intent and abs(buy['avg']-self.intent['ref'])>max(noise*2,friction):
+            if self.intent and abs(buy['avg']-self.intent['ref'])>max(noise*3,friction*1.5,1.5):
                 return wait('Cambio brusco de precio · reevaluando')
         margin=room-friction
-        if not self.intent or self.intent['direction']!=d or now-self.intent['at']>4:
+        # Intent más corto: confirma con el siguiente tick más rápido
+        if not self.intent or self.intent['direction']!=d or now-self.intent['at']>2.5:
             self.intent=dict(direction=d,at=now,ref=q['ask'])
             self.entryStatus='Verificando compra con el siguiente libro'
             sig['status']=self.entryStatus
