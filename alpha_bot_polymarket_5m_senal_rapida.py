@@ -1495,12 +1495,14 @@ from collections import deque
 
 class PaperEngine:
     def __init__(self, feed):
-        self.feed=feed; self.lock=threading.RLock(); self.trades=deque(); self.samples=deque(); self.bids={}; self.asks={}; self.candle={}; self.bookAt=self.tradeAt=self.polyAt=0; self.btc=0; self.quotes={}; self.market=None; self.signal=None; self.entryStatus='Conectando'; self.error='Conectando'; self.notice=''; self.storageError=''; self.seen=deque(maxlen=1000); self.obi_filtered=None; self.obi_at=0; self.ack=None
-        # Cerebro limpio V3 — estado mínimo por ronda
+        self.feed=feed; self.lock=threading.RLock(); self.trades=deque(); self.samples=deque(); self.bids={}; self.asks={}; self.candle={}; self.bookAt=self.tradeAt=self.polyAt=0; self.btc=0; self.quotes={}; self.market=None; self.signal=None; self.entryStatus='Conectando'; self.error='Conectando'; self.notice=''; self.storageError=''; self.seen=deque(maxlen=1000); self.ack=None
+        # Cerebro V4 — microestructura pura, reset por ronda
         self.strength_ema=None
-        self.candidate=None
-        self.candidate_since=0
+        self.vel_prev=None
+        self.vel_prev_at=0
         self.pressure_ema=None
+        self.ofi_at=0
+        self.ofi_ema=None
         self.state=dict(history=[],accountCash=200.,assignedCapital=200.,metaBalance=300.,stakePct=5,maxEntriesPerRound=1,maxEntryPriceCents=55,takeProfitCents=80,stopLossPct=0,test500=True,activePos=None,roundNumber=0,botRunning=False,entriesThisRound=0,locked=None,pendingPositions=[])
         path=pathlib.Path(os.getenv('JC_DATA_DIR','data')) ; path.mkdir(parents=True,exist_ok=True)
         self.db=sqlite3.connect(path/'jc_paper_net_500_v1.sqlite3',check_same_thread=False); self.db.execute('CREATE TABLE IF NOT EXISTS state (id INTEGER PRIMARY KEY, payload TEXT NOT NULL)'); row=self.db.execute('SELECT payload FROM state WHERE id=1').fetchone()
@@ -1610,12 +1612,12 @@ class PaperEngine:
             self.polyAt=0
             self.error='Esperando datos de la nueva ronda'
             s.update(roundNumber=start,entriesThisRound=0,locked=None)
-            self.obi_filtered=None
-            self.obi_at=0
             self.strength_ema=None
-            self.candidate=None
-            self.candidate_since=0
+            self.vel_prev=None
+            self.vel_prev_at=0
             self.pressure_ema=None
+            self.ofi_at=0
+            self.ofi_ema=None
             s.pop('radarConfirmed',None)
             self.trades=deque(x for x in self.trades if start<=x[0]<start+300)
             self.samples=deque(x for x in self.samples if start<=x[0]<start+300)
@@ -1676,17 +1678,23 @@ class PaperEngine:
 
     def update_signal(self,start,now,f):
         """
-        Cerebro V3 — limpio y adaptativo.
+        Cerebro V4 — microestructura de mercado (sin peso dominante del target).
 
-        Tres componentes:
-          flow  = order book + CVD corto
-          mom   = velocidad de precio BTC (~15s)
-          edge  = distancia firmada al target oficial (pesa más al final)
+        Componentes (solo ronda actual):
+          OFI   = Order Flow Imbalance del libro Coinbase (top niveles, $ notional)
+          CVD   = delta de volumen ejecutado corto (~12–18 s)
+          MICRO = lean del microprice vs mid (presión inmediata de liquidez)
+          VEL   = velocidad de BTC (~8–12 s)
+          ACCEL = cambio de velocidad (aceleración)
+          LIQ   = presión de liquidez (grosor relativo bids vs asks)
+          POLY  = desequilibrio de precios UP/DOWN en Polymarket (solo confirmación suave)
 
-        Confirmación corta por tiempo (~1.4s). Una vez confirmada se mantiene
-        en la ronda; solo se voltea con fuerza opuesta clara y edge a favor.
-        Huecos breves de datos NO borran una señal ya confirmada.
-        Todo se resetea en el rollover de ronda.
+        El target oficial NO decide la dirección. Solo se usa de forma secundaria
+        y débil cuando queda poco tiempo y el movimiento es extremo.
+
+        Sin esperas artificiales ni confirmaciones por timer.
+        Histeresis mínima por umbrales de fuerza para evitar flip-flop de ruido.
+        Todo se reinicia en el rollover de ronda.
         """
         s = self.state
         o = f.get('oracle')
@@ -1694,13 +1702,14 @@ class PaperEngine:
         clamp = lambda x: max(-1.0, min(1.0, float(x)))
 
         book_ok = (
-            now - self.bookAt < 6
-            and now - self.tradeAt < 6
+            now - self.bookAt < 5
+            and now - self.tradeAt < 5
             and f.get('start') == start
-            and target is not None
-            and len(self.samples) > 1
+            and len(self.samples) >= 3
             and self.bookAt >= start
+            and self.tradeAt >= start
             and start <= now < start + 300
+            and self.bids and self.asks
         )
 
         def keep_confirmed(status):
@@ -1716,115 +1725,161 @@ class PaperEngine:
                 return True
             return False
 
-        if not o or not book_ok:
+        if not book_ok:
             if not keep_confirmed('DATOS TEMPORALES'):
-                self.error = f.get('error') or ('Esperando libro / muestras' if not book_ok else 'Esperando precio oficial BTC')
+                self.error = f.get('error') or 'Esperando libro / muestras de ronda'
                 self.entryStatus = self.error
             return
 
-        btc_age = now - o['timestamp'] / 1000
-        recv_age = now - (o.get('received_at', 0) / 1000.0) if o.get('received_at') else 999
-        btc_fresh = (
-            -2 <= btc_age < 18
-            and recv_age < 6
-            and not f.get('tick_stuck')
-            and o['timestamp'] / 1000 >= start
-        )
-        if not btc_fresh:
-            if not keep_confirmed('ESPERANDO TICK BTC'):
-                self.error = self.entryStatus = 'Esperando actualización de BTC'
-            return
+        # BTC oficial solo para edge débil y UI; la dirección sale del flujo
+        btc_val = None
+        if o and o.get('value') is not None and o.get('timestamp') is not None:
+            btc_age = now - o['timestamp'] / 1000.0
+            recv_age = now - (o.get('received_at', 0) / 1000.0) if o.get('received_at') else 999
+            btc_fresh = (
+                -2 <= btc_age < 18
+                and recv_age < 6
+                and not f.get('tick_stuck')
+                and o['timestamp'] / 1000 >= start
+            )
+            if btc_fresh:
+                btc_val = float(o['value'])
 
-        # --- Indicadores solo de la ronda actual ---
-        buy = sum(p * self.bids[p] for p in sorted(self.bids, reverse=True)[:10])
-        sell = sum(p * self.asks[p] for p in sorted(self.asks)[:10])
-        obi_raw = (buy - sell) / max(1.0, buy + sell)
-        alpha_obi = 1 - math.exp(-max(0.0, now - self.obi_at) / 5.0)
-        if self.obi_filtered is None or now - self.obi_at > 10:
-            self.obi_filtered = obi_raw
+        # ---------- 1) OFI / Order Flow Imbalance (notional top levels) ----------
+        bid_levels = sorted(self.bids.items(), key=lambda x: -x[0])[:8]
+        ask_levels = sorted(self.asks.items(), key=lambda x: x[0])[:8]
+        bid_notional = sum(p * q for p, q in bid_levels)
+        ask_notional = sum(p * q for p, q in ask_levels)
+        ofi_raw = (bid_notional - ask_notional) / max(1.0, bid_notional + ask_notional)
+
+        # Suavizado muy corto (anti-ruido de un tick, no lag)
+        if self.ofi_ema is None or now - self.ofi_at > 8:
+            self.ofi_ema = ofi_raw
         else:
-            self.obi_filtered += alpha_obi * (obi_raw - self.obi_filtered)
-        self.obi_at = now
-        obi = self.obi_filtered
+            a = min(0.55, 0.35 + 0.2 * abs(ofi_raw - self.ofi_ema))
+            self.ofi_ema += a * (ofi_raw - self.ofi_ema)
+        self.ofi_at = now
+        ofi = self.ofi_ema
 
-        cvd = sum(v for t, v in self.trades if t > now - 25)
-        vol = sum(abs(v) for t, v in self.trades if t > now - 25)
-        flow = cvd / max(1.0, vol)
+        # ---------- 2) CVD corto (predominio real de agresores) ----------
+        cvd_win = 14.0
+        cvd = sum(v for t, v in self.trades if t > now - cvd_win)
+        vol = sum(abs(v) for t, v in self.trades if t > now - cvd_win)
+        cvd_n = cvd / max(80.0, vol)
 
-        past = next((p for t, p in self.samples if t >= now - 15), self.samples[0][1])
-        mom = self.btc - past
+        # ---------- 3) Microprice lean ----------
+        best_bid = bid_levels[0][0] if bid_levels else 0.0
+        best_ask = ask_levels[0][0] if ask_levels else 0.0
+        bid_sz = bid_levels[0][1] if bid_levels else 0.0
+        ask_sz = ask_levels[0][1] if ask_levels else 0.0
+        spread = max(1e-6, best_ask - best_bid)
+        if bid_sz + ask_sz > 0:
+            micro = (best_bid * ask_sz + best_ask * bid_sz) / (bid_sz + ask_sz)
+            mid = 0.5 * (best_bid + best_ask)
+            micro_lean = clamp((micro - mid) / (0.5 * spread))
+        else:
+            micro_lean = 0.0
 
-        dist = float(o['value']) - float(target)
+        # ---------- 4) Velocidad y aceleración ----------
+        lookback = 10.0
+        past_price = None
+        for t, p in reversed(self.samples):
+            if now - t >= lookback:
+                past_price = p
+                break
+        if past_price is None and self.samples:
+            past_price = self.samples[0][1]
+        vel = (self.btc - past_price) if past_price is not None else 0.0
+        vel_n = clamp(vel / 25.0)
+
+        accel_n = 0.0
+        if self.vel_prev is not None and now - self.vel_prev_at < 6:
+            dvel = vel - self.vel_prev
+            accel_n = clamp(dvel / 18.0)
+        self.vel_prev = vel
+        self.vel_prev_at = now
+
+        # ---------- 5) Presión de liquidez ----------
+        top_imbalance = (bid_sz - ask_sz) / max(1e-9, bid_sz + ask_sz)
+        liq_n = clamp(0.65 * ofi + 0.35 * top_imbalance)
+
+        # ---------- 6) Polymarket UP/DOWN (confirmación suave) ----------
+        poly_n = 0.0
+        if self.quotes and 'UP' in self.quotes and 'DOWN' in self.quotes:
+            up_bid = self.quotes['UP'].get('bid')
+            down_bid = self.quotes['DOWN'].get('bid')
+            if isinstance(up_bid, (int, float)) and isinstance(down_bid, (int, float)):
+                poly_raw = ((up_bid - 50.0) - (down_bid - 50.0)) / 50.0
+                poly_n = clamp(poly_raw)
+
+        # ---------- 7) Edge al target: SOLO secundario y débil ----------
+        edge_n = 0.0
         remaining = max(1.0, start + 300 - now)
-        scale = 8.0 + 18.0 * (remaining / 300.0)
-        edge = clamp(dist / scale)
+        if btc_val is not None and target is not None:
+            dist = btc_val - float(target)
+            scale = 35.0 + 25.0 * (remaining / 300.0)
+            edge_n = clamp(dist / scale)
 
-        # Pesos adaptativos: flujo al inicio, edge al final
-        t = max(0.0, min(1.0, (300.0 - remaining) / 280.0))
-        w_flow = 0.38 - 0.18 * t
-        w_mom = 0.27 - 0.10 * t
-        w_edge = 0.35 + 0.28 * t
-        wsum = w_flow + w_mom + w_edge
-        w_flow, w_mom, w_edge = w_flow / wsum, w_mom / wsum, w_edge / wsum
+        # ---------- Composición (microestructura dominante) ----------
+        t_frac = max(0.0, min(1.0, (300.0 - remaining) / 280.0))
+        w_ofi   = 0.26
+        w_cvd   = 0.22
+        w_micro = 0.16
+        w_vel   = 0.18 + 0.04 * t_frac
+        w_accel = 0.08
+        w_liq   = 0.06
+        w_poly  = 0.04
+        w_edge  = 0.04 + 0.06 * t_frac
+        wsum = w_ofi + w_cvd + w_micro + w_vel + w_accel + w_liq + w_poly + w_edge
+        w_ofi, w_cvd, w_micro, w_vel, w_accel, w_liq, w_poly, w_edge = (
+            x / wsum for x in (w_ofi, w_cvd, w_micro, w_vel, w_accel, w_liq, w_poly, w_edge)
+        )
 
         raw = (
-            w_flow * clamp(0.55 * flow + 0.45 * clamp(obi * 2.0))
-            + w_mom * clamp(mom / 20.0)
-            + w_edge * edge
+            w_ofi   * clamp(ofi * 1.8)
+            + w_cvd   * clamp(cvd_n * 1.4)
+            + w_micro * micro_lean
+            + w_vel   * vel_n
+            + w_accel * accel_n
+            + w_liq   * liq_n
+            + w_poly  * poly_n
+            + w_edge  * edge_n
         )
+        raw = clamp(raw)
 
         if self.strength_ema is None:
             self.strength_ema = raw
         else:
-            alpha = 0.28 if abs(raw) > 0.25 else 0.16
+            alpha = 0.42 if abs(raw) > 0.22 else 0.28
             self.strength_ema += alpha * (raw - self.strength_ema)
         strength = self.strength_ema
 
-        ENTER, HOLD, FLIP = 0.13, 0.08, 0.26
+        # ---------- Decisión con histeresis (sin timer de confirmación) ----------
+        ENTER = 0.16
+        HOLD  = 0.09
+        FLIP  = 0.24
+
         record = s.get('radarConfirmed') or {}
         confirmed = record['side'] if record.get('start') == start else None
 
-        if abs(strength) >= ENTER:
-            cand = 'UP' if strength > 0 else 'DOWN'
-        elif confirmed and abs(strength) >= HOLD:
-            if (confirmed == 'UP' and strength >= -HOLD) or (confirmed == 'DOWN' and strength <= HOLD):
-                cand = confirmed
-            else:
-                cand = None
-        else:
-            cand = None
-
         direction = None
-        if cand is None:
-            self.candidate = None
-            self.candidate_since = 0
-        elif cand != self.candidate:
-            self.candidate = cand
-            self.candidate_since = now
-        else:
-            if now - self.candidate_since >= 1.4:
-                direction = cand
-
-        if confirmed and cand == confirmed:
-            direction = confirmed
+        if abs(strength) >= ENTER:
+            direction = 'UP' if strength > 0 else 'DOWN'
+        elif confirmed and abs(strength) >= HOLD:
+            if (confirmed == 'UP' and strength > -HOLD) or (confirmed == 'DOWN' and strength < HOLD):
+                direction = confirmed
 
         if confirmed and direction and direction != confirmed:
-            flip_ok = (
-                abs(strength) >= FLIP
-                and ((direction == 'UP' and dist > 3) or (direction == 'DOWN' and dist < -3))
-            )
-            if not flip_ok:
+            if abs(strength) < FLIP:
                 direction = confirmed
-                self.candidate = confirmed
-                self.candidate_since = now - 2
 
-        if not direction and confirmed:
+        if not direction and confirmed and abs(strength) >= HOLD * 0.7:
             direction = confirmed
 
         score = None
         if direction:
             signed = strength if direction == 'UP' else -strength
-            score = max(52, min(99, int(50 + 48 * max(0.0, signed) + 0.5)))
+            score = max(55, min(98, int(52 + 46 * max(0.0, signed) + 0.5)))
 
         if direction and score is not None:
             new_rec = dict(start=start, side=direction, score=score)
@@ -1832,23 +1887,23 @@ class PaperEngine:
                 s['radarConfirmed'] = new_rec
                 self.save()
 
-        d = direction
-        sc = score
-        label = f"{d} · Fuerza {sc}/100" if d else "Esperando señal del cerebro"
         self.signal = dict(
-            direction=d,
-            score=sc,
-            label=label,
+            direction=direction,
+            score=score,
+            label=(f"{direction} · Fuerza {score}/100" if direction else "Esperando señal del cerebro"),
             ind=[
-                ['Obi', f'{50 + 50 * obi:.0f}% BIDS', obi],
-                ['Cvd', f'${cvd:.0f}', flow],
-                ['Mom', f'{mom:+.1f}$', clamp(mom / 20.0)],
-                ['Edge', f'{dist:+.1f}$', edge],
+                ['Obi', f'{50 + 50 * ofi:.0f}% BIDS', ofi],
+                ['Cvd', f'${cvd:.0f}', clamp(cvd_n)],
+                ['Mom', f'{vel:+.1f}$', vel_n],
+                ['Edge', f'{(btc_val - float(target)):+.1f}$' if (btc_val is not None and target is not None) else '--', edge_n],
                 ['Str', f'{strength:+.2f}', strength],
             ],
+            status='' if direction else 'MICROFLUJO',
         )
-        if not d:
+        if not direction:
             self.entryStatus = 'Esperando señal del cerebro'
+        else:
+            self.error = ''
 
     @staticmethod
     def terms(m):
@@ -2066,14 +2121,14 @@ class PaperEngine:
 
     def pressure_up(self):
         if time.time()-self.bookAt>=5 or not self.bids or not self.asks: return None
-        buy=sum(p*self.bids[p] for p in sorted(self.bids,reverse=True)[:10])
-        sell=sum(p*self.asks[p] for p in sorted(self.asks)[:10])
+        buy=sum(p*self.bids[p] for p in sorted(self.bids,reverse=True)[:8])
+        sell=sum(p*self.asks[p] for p in sorted(self.asks)[:8])
         raw=100*buy/(buy+sell) if buy+sell>0 else 50.0
-        # Suavizado de la barra (solo visual; el cerebro usa OBI/CVD filtrados aparte)
+        # Solo visual; el cerebro usa OFI/CVD propios
         if self.pressure_ema is None:
             self.pressure_ema=raw
         else:
-            self.pressure_ema=self.pressure_ema+0.18*(raw-self.pressure_ema)
+            self.pressure_ema=self.pressure_ema+0.22*(raw-self.pressure_ema)
         return round(self.pressure_ema)
     def snapshot(self):
         with self.lock:
