@@ -2072,9 +2072,9 @@ class PaperEngine:
 
     def _block_still_active(self, direction, start, now, score, aligned, ask):
         """
-        Tras MISTAKE/FLIP perdedor: no reentrar en la misma dirección mientras
-        los fundamentales sigan en contra. El flujo residual de la señal fallida
-        NO desbloquea (evita el ciclo 41¢→8¢→10¢→5¢).
+        Tras cualquier salida defensiva perdedora (MISTAKE/FLIP/DEFENSE/REV/EXHAUST):
+        no reentrar en la misma dirección mientras sea la misma tesis fallida.
+        Contrato más barato o señal residual NO cuentan como oportunidad nueva.
         """
         b = self.entry_block
         if not b or b.get('round') != start:
@@ -2088,7 +2088,7 @@ class PaperEngine:
         tgt = f.get('target')
         btc = o.get('value')
         if btc is None or tgt is None:
-            b['status'] = 'Tras tesis rota · sin BTC/target'
+            b['status'] = f"Tras {b.get('reason', 'defensa')} · sin BTC/target"
             return True
         dist = float(btc) - float(tgt)
         signed_now = dist if direction == 'UP' else -dist
@@ -2097,22 +2097,46 @@ class PaperEngine:
             pd = float(b['dist'])
             signed_prev = pd if direction == 'UP' else -pd
 
-        fundamental_ok = signed_now > -3.0
-        improved = signed_prev is not None and (signed_now - signed_prev) >= 15.0 and signed_now > -8.0
+        # Recuperación fundamental real (no "sigue barato")
+        fundamental_ok = signed_now > 2.0  # ya a favor del lado, no solo "menos mal"
+        improved = (
+            signed_prev is not None
+            and (signed_now - signed_prev) >= 18.0
+            and signed_now > -5.0
+        )
+
         live = self.signal or {}
         live_dir = live.get('direction')
         live_score = live.get('score')
         signal_ok = (
             live_dir == direction
             and isinstance(live_score, (int, float))
-            and live_score >= 80
+            and live_score >= 82
         )
-        if (fundamental_ok or improved) and signal_ok and aligned is not None and aligned >= 0.22:
+        # score debe superar claramente el de la entrada fallida
+        score_lift = True
+        if b.get('score') is not None and score is not None:
+            score_lift = float(score) >= float(b['score']) + 8
+
+        # Precio más bajo en la misma dirección = misma tesis deteriorada, no edge nuevo
+        cheaper_same_thesis = False
+        if ask is not None and b.get('ask') is not None:
+            cheaper_same_thesis = float(ask) <= float(b['ask']) + 2.0
+
+        if cheaper_same_thesis and not fundamental_ok:
+            b['status'] = (
+                f"Tras {b.get('reason', 'defensa')} · mismo lado más barato "
+                f"no es oportunidad nueva (ask {ask}¢, signed_dist={signed_now:+.1f}$)"
+            )
+            return True
+
+        if (fundamental_ok or improved) and signal_ok and score_lift and aligned is not None and aligned >= 0.24:
             self.entry_block = None
             return False
+
         b['status'] = (
-            f'Tras tesis rota · {direction} signed_dist={signed_now:+.1f}$ '
-            f'live={live_dir or "—"} · sin recuperación fundamental'
+            f"Tras {b.get('reason', 'defensa')} · {direction} "
+            f"signed_dist={signed_now:+.1f}$ live={live_dir or '—'} · sin tesis nueva"
         )
         return True
 
@@ -2272,28 +2296,45 @@ class PaperEngine:
                     if aligned is not None:
                         p_resolve = max(0.02, min(0.98, p_resolve + 0.10 * aligned))
 
-                    # EV si se lleva a resolución (¢ por contrato, tras fee compra)
-                    # pago 100¢ si gana, 0 si pierde; coste = ask + fee_buy
+                    # --- Dirección correcta ≠ oportunidad rentable ---
+                    upside_c = max(0.0, 100.0 - float(ask))  # recorrido máximo a 100¢
+                    downside_c = float(ask)  # pérdida si el contrato va a 0
+                    # EV resolución (¢/contrato) tras fee de compra
                     ev_resolve_c = p_resolve * 100.0 - float(ask) - fee_buy_c
+                    # p mínima para EV≥0 tras fees (breakeven)
+                    p_be = (float(ask) + fee_buy_c) / 100.0 if float(ask) + fee_buy_c < 100 else 1.0
+                    # colchón de seguridad sobre breakeven (agotamiento de tendencia / reversión)
+                    # a mayor ask, más cerca del techo → más riesgo de dar back
+                    exhaust_penalty = max(0.0, (float(ask) - 50.0) / 50.0)  # 0 en 50¢ … ~1 cerca de 100¢
+                    # p exigida crece cuando queda poco recorrido
+                    p_needed = min(0.97, p_be + 0.04 + 0.10 * exhaust_penalty)
 
-                    # Scalp: solo tiene sentido si el mark puede subir YA por flujo a favor
-                    # y el mercado no está "muerto" contra la tesis
-                    # upside de scalp usable: no el 100-ask completo si p_resolve es minúscula
-                    upside_c = max(0.0, 100.0 - float(ask))
                     conf = max(0.0, min(1.0, ((score or 50) - 50) / 50.0))
-                    # recorrido plausible de mark ~ proporcional a p_resolve y flujo, no al chicharro
-                    usable = upside_c * p_resolve * (0.35 + 0.50 * conf)
+                    # recorrido de scalp REALISTA: no asumir que siempre llega a 100
+                    # con poco upside el scalp se agota aunque la dirección sea correcta
+                    room_frac = upside_c / max(1.0, float(ask))  # beneficio/riesgo en ¢
+                    usable = upside_c * min(1.0, p_resolve) * (0.30 + 0.45 * conf)
                     if aligned is not None:
-                        usable *= max(0.25, min(1.2, 0.65 + aligned))
-                    # con poco tiempo y en contra del target, castigar fuerte
+                        usable *= max(0.25, min(1.15, 0.65 + aligned))
                     if signed_dist < 0 and remaining < 150:
                         usable *= max(0.05, remaining / 150.0) * max(0.08, p_resolve)
+                    # tiempo corto + poco upside: la oportunidad de scalp se cierra
+                    if remaining < 40:
+                        usable *= 0.55
                     edge_scalp_c = usable - fee_rt_c - 0.5 * max(0.0, spread_c)
 
-                    # Mercado coherente: el ask no debería estar "regalado" si la tesis es sólida
-                    # ni "caro" sin edge; comparamos ask con p_resolve*100
                     fair_c = p_resolve * 100.0
-                    mispricing = fair_c - float(ask)  # >0 = ask barato vs modelo
+                    mispricing = fair_c - float(ask)
+
+                    # Riesgo/beneficio económico (ganancia máx. vs pérdida máx. en ¢)
+                    # Arriesgar ~ask para ganar ~upside; RR < 1 en asks altos
+                    risk_reward = upside_c / max(1.0, downside_c)
+
+                    # Expectancy neta de un round-trip fallido vs éxito (asimetría)
+                    # Si fallas pierdes casi ask; si aciertas ganas upside - fees
+                    net_win_c = upside_c - fee_rt_c
+                    net_lose_c = downside_c  # simplificado
+                    exp_c = p_resolve * net_win_c - (1.0 - p_resolve) * net_lose_c * 0.85
 
                     press = self.pressure_up()
                     book_ok = True
@@ -2312,10 +2353,14 @@ class PaperEngine:
                         signed_dist=round(signed_dist, 2),
                         remaining=round(remaining, 1),
                         p_resolve=round(p_resolve, 4),
+                        p_needed=round(p_needed, 4),
                         fair_c=round(fair_c, 2),
                         mispricing=round(mispricing, 2),
                         ev_resolve_c=round(ev_resolve_c, 2),
                         edge_scalp_c=round(edge_scalp_c, 2),
+                        risk_reward=round(risk_reward, 4),
+                        exp_c=round(exp_c, 2),
+                        upside_c=round(upside_c, 2),
                         btc_vel=round(btc_vel, 2),
                         signed_vel=round(signed_vel, 2),
                         sigma=round(sigma, 2),
@@ -2323,7 +2368,7 @@ class PaperEngine:
                         spread_c=round(spread_c, 2),
                     )
 
-                    # Rechazos por oportunidad irreal (no por precio mínimo fijo)
+                    # Rechazos: oportunidad agotada o no rentable (sin tope fijo de ¢)
                     if signed_dist < -8 and remaining < 180 and p_resolve < 0.22:
                         status = (
                             f'Sin camino realista · BTC {dist:+.1f}$ vs target · '
@@ -2331,7 +2376,27 @@ class PaperEngine:
                         )
                     elif p_resolve < 0.12:
                         status = f'Probabilidad de éxito demasiado baja · p≈{p_resolve*100:.1f}%'
-                    elif ev_resolve_c < -2.0 and edge_scalp_c < min_edge:
+                    elif upside_c <= fee_rt_c + 1.0:
+                        status = (
+                            f'Oportunidad agotada · upside {upside_c:.1f}¢ ≤ fees {fee_rt_c:.1f}¢'
+                        )
+                    elif risk_reward < 0.12 and exp_c < min_edge:
+                        # p.ej. ask alto: ganar centavos arriesgando casi todo el stake
+                        status = (
+                            f'Oportunidad agotada · RR {risk_reward:.3f} · '
+                            f'upside {upside_c:.1f}¢ vs riesgo {downside_c:.1f}¢'
+                        )
+                    elif p_resolve < p_needed and edge_scalp_c < min_edge * 1.5:
+                        status = (
+                            f'Sin margen de seguridad · p≈{p_resolve*100:.0f}% < '
+                            f'necesario {p_needed*100:.0f}% · upside {upside_c:.1f}¢'
+                        )
+                    elif exp_c < 0.5 and edge_scalp_c < min_edge:
+                        status = (
+                            f'Expectancy insuficiente · exp {exp_c:.1f}¢ · '
+                            f'scalp {edge_scalp_c:.1f}¢ · p≈{p_resolve*100:.0f}%'
+                        )
+                    elif ev_resolve_c < 0 and edge_scalp_c < min_edge:
                         status = (
                             f'EV negativo · EV {ev_resolve_c:.1f}¢ · scalp {edge_scalp_c:.1f}¢ · '
                             f'p≈{p_resolve*100:.1f}%'
@@ -2763,7 +2828,9 @@ class PaperEngine:
             abiertaUTC=datetime.datetime.fromtimestamp(p['opened'],datetime.timezone.utc).isoformat(),
             cierreUTC=datetime.datetime.now(datetime.timezone.utc).isoformat(),limite=p['limit'],presupuesto=p['budget']))
         # Tras tesis rota: invalidar la misma oportunidad (dirección + contexto), sin timer
-        if reason in ('MISTAKE', 'FLIP') and net <= 0:
+        # Toda salida defensiva invalida la oportunidad fallida (no solo MISTAKE/FLIP)
+        defensive = reason in ('MISTAKE', 'FLIP', 'DEFENSE', 'REV', 'EXHAUST')
+        if defensive and net <= 0:
             f = self.feed.snapshot()
             o = f.get('oracle') or {}
             tgt = f.get('target')
@@ -2776,12 +2843,12 @@ class PaperEngine:
                 dist=dist,
                 score=p.get('signalScore'),
                 ask=p.get('entryCents'),
+                exit_cents=price,
                 p_resolve=em.get('p_resolve'),
                 reason=reason,
                 closed_net=net,
             )
             self.intent = None
-            # La señal confirmada de esta ronda ya no justifica reentrar sola
             rec = s.get('radarConfirmed') or {}
             if rec.get('start') == p.get('round') and rec.get('side') == p.get('direction'):
                 s.pop('radarConfirmed', None)
