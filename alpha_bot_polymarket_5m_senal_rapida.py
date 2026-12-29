@@ -320,7 +320,7 @@ HTML_APP = r"""<!DOCTYPE html>
               JC 5M EDGE
             </h1>
             <p class="font-mono-tech text-[10px] sm:text-xs tracking-[0.18em] text-[#cbd5e1] mt-1">
-              AUTOMATED 5M POLYMARKET BTC · BRAIN V2 · 70S
+              POLYMARKET BTC · 5 MIN
             </p>
           </div>
         </div>
@@ -475,7 +475,7 @@ HTML_APP = r"""<!DOCTYPE html>
               0 rondas · <span class="text-[#00e5a0]">0G</span> / <span class="text-[#ff4d5a]">0P</span>
             </div>
             <div class="font-mono-tech text-[11px] text-[#cbd5e1] mt-1">
-              Compra <span id="activeStakeSummary" class="text-[#ffb830] font-bold">--</span> · Límite <span id="activePriceLimit" class="text-[#f1f5f9] font-bold">--</span>
+              Compra <span id="activeStakeSummary" class="text-[#ffb830] font-bold">--</span>
             </div>
           </div>
         </div>
@@ -552,7 +552,7 @@ HTML_APP = r"""<!DOCTYPE html>
           <div id="posMarker" class="pos-marker absolute top-1/2 -translate-y-1/2 -translate-x-1/2 w-5 h-5 rounded-full border-2 border-white bg-[#1e293b]" style="left: 50%;"></div>
         </div>
         <div id="posDistanceText" class="mt-2.5 text-center font-mono-tech text-xs text-[#94a3b8]">
-          Cuando exista señal y el precio esté ≤ máx configurado, el bot entra automáticamente.
+          El cerebro evalúa el precio y el coste de operar antes de comprar.
         </div>
       </section>
       <!-- 3 ACTION BUTTONS -->
@@ -603,23 +603,49 @@ HTML_APP = r"""<!DOCTYPE html>
     <section id="tabPanel-config" class="hidden flex-col gap-4">
       <div class="hud-panel hud-panel-gold p-4 sm:p-6">
         <h2 class="font-mono-tech text-sm font-bold tracking-[0.16em] text-[#ffb830] pb-4">CONFIGURACIÓN</h2>
+        <div class="grid grid-cols-2 gap-3 mb-4 font-mono-tech" aria-live="polite">
+          <div class="rounded-lg bg-[#080d12] p-3">
+            <div class="text-xs text-[#94a3b8]">Saldo simulado</div>
+            <div id="cfgBalance" class="text-xl font-bold mt-1 text-[#f1f5f9]">--</div>
+          </div>
+          <div class="rounded-lg bg-[#080d12] p-3">
+            <div class="text-xs text-[#94a3b8]">Disponible</div>
+            <div id="cfgAvailable" class="text-xl font-bold mt-1 text-[#00e5a0]">--</div>
+          </div>
+        </div>
         <div class="divide-y divide-[#253039] border-t border-[#253039]">
           <label class="flex items-center justify-between gap-3 py-5" for="cfgBrainEnabled">
-            <span class="font-semibold">Cerebro automático</span>
-            <input id="cfgBrainEnabled" type="checkbox" role="switch" checked
+            <span class="font-semibold">Cerebro automático<small id="modeText" class="block mt-1 text-[#ffb830]">El bot decide la compra y la salida</small></span>
+            <input id="cfgBrainEnabled" type="checkbox" role="switch" checked onchange="showMode()"
               style="appearance:none;width:52px;height:30px;flex-shrink:0;border-radius:20px;cursor:pointer">
+          </label>
+          <label class="flex items-center justify-between gap-3 py-5" for="cfgCapital">
+            <span class="font-semibold">Capital a usar ($)<small id="cfgRemaining" class="block mt-1 text-[#94a3b8] font-mono-tech"></small></span>
+            <input id="cfgCapital" type="number" inputmode="decimal" min="0.01" step="0.01" class="hud-input" style="width:112px;font-size:16px" oninput="previewPurchase()" />
           </label>
           <label class="flex items-center justify-between gap-3 py-5" for="cfgStakePct">
             <span class="font-semibold">Inversión por compra (%)<small id="purchasePreview" class="block mt-1 text-[#00e5a0] font-mono-tech"></small></span>
-            <input id="cfgStakePct" type="number" inputmode="decimal" min="0.01" max="100" step="0.01" value="5"
-              oninput="previewPurchase()" class="hud-input text-right" style="width:104px">
-          </label>
-          <label class="flex items-center justify-between gap-3 py-5" for="cfgMaxPrice">
-            <span class="font-semibold">Precio máximo de compra (¢)</span>
-            <input id="cfgMaxPrice" type="number" inputmode="numeric" min="1" max="99" step="1" value="55"
-              class="hud-input text-right" style="width:104px">
+            <select id="cfgStakePct" onchange="previewPurchase()" class="hud-select" style="width:112px;font-size:16px;color-scheme:dark;appearance:auto">
+              <option value="1">1%</option><option value="2">2%</option><option value="3">3%</option><option value="5" selected>5%</option><option value="10">10%</option><option value="15">15%</option><option value="20">20%</option><option value="25">25%</option>
+            </select>
           </label>
         </div>
+        <div id="customOrders" hidden>
+          <label for="cfgMaxPrice" class="flex items-center justify-between gap-3 py-4 border-t border-[#253039]">
+            <span class="font-semibold">Precio máximo de compra</span>
+            <select id="cfgMaxPrice" class="hud-select" style="width:124px;font-size:16px;color-scheme:dark;appearance:auto"><option value="1">1¢</option><option value="2">2¢</option><option value="3">3¢</option><option value="4">4¢</option><option value="5">5¢</option><option value="6">6¢</option><option value="7">7¢</option><option value="8">8¢</option><option value="9">9¢</option><option value="10">10¢</option><option value="11">11¢</option><option value="12">12¢</option><option value="13">13¢</option><option value="14">14¢</option><option value="15">15¢</option><option value="16">16¢</option><option value="17">17¢</option><option value="18">18¢</option><option value="19">19¢</option><option value="20">20¢</option><option value="21">21¢</option><option value="22">22¢</option><option value="23">23¢</option><option value="24">24¢</option><option value="25">25¢</option><option value="26">26¢</option><option value="27">27¢</option><option value="28">28¢</option><option value="29">29¢</option><option value="30">30¢</option><option value="31">31¢</option><option value="32">32¢</option><option value="33">33¢</option><option value="34">34¢</option><option value="35">35¢</option><option value="36">36¢</option><option value="37">37¢</option><option value="38">38¢</option><option value="39">39¢</option><option value="40">40¢</option><option value="41">41¢</option><option value="42">42¢</option><option value="43">43¢</option><option value="44">44¢</option><option value="45">45¢</option><option value="46">46¢</option><option value="47">47¢</option><option value="48">48¢</option><option value="49">49¢</option><option value="50">50¢</option><option value="51">51¢</option><option value="52">52¢</option><option value="53">53¢</option><option value="54">54¢</option><option value="55" selected>55¢</option><option value="56">56¢</option><option value="57">57¢</option><option value="58">58¢</option><option value="59">59¢</option><option value="60">60¢</option><option value="61">61¢</option><option value="62">62¢</option><option value="63">63¢</option><option value="64">64¢</option><option value="65">65¢</option><option value="66">66¢</option><option value="67">67¢</option><option value="68">68¢</option><option value="69">69¢</option><option value="70">70¢</option><option value="71">71¢</option><option value="72">72¢</option><option value="73">73¢</option><option value="74">74¢</option><option value="75">75¢</option><option value="76">76¢</option><option value="77">77¢</option><option value="78">78¢</option><option value="79">79¢</option><option value="80">80¢</option><option value="81">81¢</option><option value="82">82¢</option><option value="83">83¢</option><option value="84">84¢</option><option value="85">85¢</option><option value="86">86¢</option><option value="87">87¢</option><option value="88">88¢</option><option value="89">89¢</option><option value="90">90¢</option><option value="91">91¢</option><option value="92">92¢</option><option value="93">93¢</option><option value="94">94¢</option><option value="95">95¢</option><option value="96">96¢</option><option value="97">97¢</option><option value="98">98¢</option><option value="99">99¢</option></select>
+          </label>
+          <label for="cfgTakeProfit" class="flex items-center justify-between gap-3 py-4 border-t border-[#253039]">
+            <span class="font-semibold">Take profit</span>
+            <select id="cfgTakeProfit" class="hud-select" style="width:124px;font-size:16px;color-scheme:dark;appearance:auto"><option value="2">2¢</option><option value="3">3¢</option><option value="4">4¢</option><option value="5">5¢</option><option value="6">6¢</option><option value="7">7¢</option><option value="8">8¢</option><option value="9">9¢</option><option value="10">10¢</option><option value="11">11¢</option><option value="12">12¢</option><option value="13">13¢</option><option value="14">14¢</option><option value="15">15¢</option><option value="16">16¢</option><option value="17">17¢</option><option value="18">18¢</option><option value="19">19¢</option><option value="20">20¢</option><option value="21">21¢</option><option value="22">22¢</option><option value="23">23¢</option><option value="24">24¢</option><option value="25">25¢</option><option value="26">26¢</option><option value="27">27¢</option><option value="28">28¢</option><option value="29">29¢</option><option value="30">30¢</option><option value="31">31¢</option><option value="32">32¢</option><option value="33">33¢</option><option value="34">34¢</option><option value="35">35¢</option><option value="36">36¢</option><option value="37">37¢</option><option value="38">38¢</option><option value="39">39¢</option><option value="40">40¢</option><option value="41">41¢</option><option value="42">42¢</option><option value="43">43¢</option><option value="44">44¢</option><option value="45">45¢</option><option value="46">46¢</option><option value="47">47¢</option><option value="48">48¢</option><option value="49">49¢</option><option value="50">50¢</option><option value="51">51¢</option><option value="52">52¢</option><option value="53">53¢</option><option value="54">54¢</option><option value="55">55¢</option><option value="56">56¢</option><option value="57">57¢</option><option value="58">58¢</option><option value="59">59¢</option><option value="60">60¢</option><option value="61">61¢</option><option value="62">62¢</option><option value="63">63¢</option><option value="64">64¢</option><option value="65">65¢</option><option value="66">66¢</option><option value="67">67¢</option><option value="68">68¢</option><option value="69">69¢</option><option value="70">70¢</option><option value="71">71¢</option><option value="72">72¢</option><option value="73">73¢</option><option value="74">74¢</option><option value="75">75¢</option><option value="76">76¢</option><option value="77">77¢</option><option value="78">78¢</option><option value="79">79¢</option><option value="80" selected>80¢</option><option value="81">81¢</option><option value="82">82¢</option><option value="83">83¢</option><option value="84">84¢</option><option value="85">85¢</option><option value="86">86¢</option><option value="87">87¢</option><option value="88">88¢</option><option value="89">89¢</option><option value="90">90¢</option><option value="91">91¢</option><option value="92">92¢</option><option value="93">93¢</option><option value="94">94¢</option><option value="95">95¢</option><option value="96">96¢</option><option value="97">97¢</option><option value="98">98¢</option><option value="99">99¢</option></select>
+          </label>
+          <label for="cfgMaxEntries" class="flex items-center justify-between gap-3 py-4 border-t border-[#253039]">
+            <span class="font-semibold">Compras por ronda</span>
+            <select id="cfgMaxEntries" class="hud-select" style="width:124px;font-size:16px;color-scheme:dark;appearance:auto"><option value="0">Sin límite</option><option value="1" selected>1</option><option value="2">2</option><option value="3">3</option><option value="4">4</option><option value="5">5</option><option value="6">6</option><option value="7">7</option><option value="8">8</option><option value="9">9</option><option value="10">10</option><option value="11">11</option><option value="12">12</option><option value="13">13</option><option value="14">14</option><option value="15">15</option><option value="16">16</option><option value="17">17</option><option value="18">18</option><option value="19">19</option><option value="20">20</option><option value="21">21</option><option value="22">22</option><option value="23">23</option><option value="24">24</option><option value="25">25</option><option value="26">26</option><option value="27">27</option><option value="28">28</option><option value="29">29</option><option value="30">30</option><option value="31">31</option><option value="32">32</option><option value="33">33</option><option value="34">34</option><option value="35">35</option><option value="36">36</option><option value="37">37</option><option value="38">38</option><option value="39">39</option><option value="40">40</option><option value="41">41</option><option value="42">42</option><option value="43">43</option><option value="44">44</option><option value="45">45</option><option value="46">46</option><option value="47">47</option><option value="48">48</option><option value="49">49</option><option value="50">50</option><option value="51">51</option><option value="52">52</option><option value="53">53</option><option value="54">54</option><option value="55">55</option><option value="56">56</option><option value="57">57</option><option value="58">58</option><option value="59">59</option><option value="60">60</option><option value="61">61</option><option value="62">62</option><option value="63">63</option><option value="64">64</option><option value="65">65</option><option value="66">66</option><option value="67">67</option><option value="68">68</option><option value="69">69</option><option value="70">70</option><option value="71">71</option><option value="72">72</option><option value="73">73</option><option value="74">74</option><option value="75">75</option><option value="76">76</option><option value="77">77</option><option value="78">78</option><option value="79">79</option><option value="80">80</option><option value="81">81</option><option value="82">82</option><option value="83">83</option><option value="84">84</option><option value="85">85</option><option value="86">86</option><option value="87">87</option><option value="88">88</option><option value="89">89</option><option value="90">90</option><option value="91">91</option><option value="92">92</option><option value="93">93</option><option value="94">94</option><option value="95">95</option><option value="96">96</option><option value="97">97</option><option value="98">98</option><option value="99">99</option><option value="100">100</option></select>
+          </label>
+          <div class="text-xs text-[#94a3b8] py-2">Compra con señal confirmada hasta tu límite. Vende al alcanzar tu objetivo si queda ganancia neta.</div>
+        </div>
+        <div id="modeNote" class="text-xs text-[#94a3b8] mt-3">Los cambios se aplican a las próximas compras.</div>
         <button type="button" onclick="saveConfig()" class="tac-btn btn-iniciar w-full mt-5 py-3.5 text-sm">
           GUARDAR
         </button>
@@ -666,7 +692,7 @@ HTML_APP = r"""<!DOCTYPE html>
     let accountCash = 200.00; let assignedCapital=200;
     let metaBalance = 300.00;
     let stakePct = 5;
-    let maxEntryPriceCents = 55;
+
     // Datos de mercado en vivo (Binance Spot con fallback suave)
     let btcSpot = 0;
     let roundTargetBtc = 0;
@@ -731,21 +757,33 @@ HTML_APP = r"""<!DOCTYPE html>
         historyRevision=f.revision;
         renderRoundHistory();
       }
-      ({accountCash,assignedCapital,metaBalance,stakePct,maxEntryPriceCents,activePos,roundNumber,botRunning}=v);
+      ({accountCash,assignedCapital,metaBalance,stakePct,activePos,roundNumber,botRunning}=v);
       if(!initialized || (pendingCommand==null && f.ack && f.ack!==window.settingsAck)){
         window.settingsAck=f.ack;
         initialized=true;
         $('cfgBrainEnabled').checked=v.brainEnabled;
-        $('cfgStakePct').value=stakePct;
-        $('cfgMaxPrice').value=maxEntryPriceCents;
+        $('cfgMaxPrice').value=String(v.maxEntryPriceCents);
+        $('cfgTakeProfit').value=String(v.takeProfitCents);
+        $('cfgMaxEntries').value=String(v.maxEntriesPerRound);
+        showMode();
+        const menu=$('cfgStakePct');
+        if(!Array.from(menu.options).some(opt=>Number(opt.value)===stakePct)){
+          menu.add(new Option(stakePct+'%',String(stakePct)));
+        }
+        menu.value=String(stakePct);
+        $('cfgCapital').value=v.tradingCapital.toFixed(2);
+
         previewPurchase();
         renderRoundHistory();
       }
-      $('btnAuto').textContent=v.brainEnabled?'◎ CEREBRO AUTOMÁTICO':'CEREBRO DESACTIVADO';
+      $('btnAuto').textContent=v.brainEnabled?'◎ CEREBRO AUTOMÁTICO':'◎ COMPRAS CONFIGURADAS';
       $('btnAuto').classList.toggle('active-auto',v.brainEnabled);
       $('historyStorageStatus').textContent=f.storageError||'Guardado en servidor';$('statusText').textContent=botRunning?'EN LÍNEA':'PAUSADO';$('accountCashVal').textContent='$'+accountCash.toFixed(2);const goalPct=f.goal.percent;$('goalProgressPct').textContent=goalPct.toFixed(2)+'%';$('goalProgressTarget').textContent='Meta $'+metaBalance.toFixed(2);$('goalProgressBar').style.width=goalPct+'%';$('goalProgressTrack').setAttribute('aria-valuenow',goalPct.toFixed(2));$('goalProgressRemaining').textContent=f.goal.reached?'Meta alcanzada':'Faltan $'+f.goal.remaining.toFixed(2);
-      $('activeStakeSummary').textContent='$'+f.purchaseUsd.toFixed(2);
-      $('activePriceLimit').textContent=maxEntryPriceCents+'¢';
+      $('activeStakeSummary').textContent='$'+f.purchaseUsd.toFixed(2)+' de $'+v.tradingCapital.toFixed(2);
+      $('cfgBalance').textContent='$'+accountCash.toFixed(2);
+      $('cfgAvailable').textContent='$'+f.available.toFixed(2);
+      $('cfgRemaining').textContent='Para el bot $'+f.botAvailable.toFixed(2);
+
       $('trialStatus').textContent=(v.test500?roundHistoryData.length+' / 500 cierres':'Fin por meta')+' · Disponible $'+f.available.toFixed(2)+' · '+v.pendingPositions.length+' pendientes';
       $('roundIdBadge').textContent='BTC-5M '+roundLabel(roundNumber);
       // Conexión (feedAlive) ≠ vigencia del precio (btcFresh)
@@ -825,13 +863,13 @@ HTML_APP = r"""<!DOCTYPE html>
       document.getElementById('livePriceDisplay').className = `text-base sm:text-xl font-extrabold ${isWin ? 'text-[#00e5a0]' : 'text-[#ff4d5a]'}`;
       document.getElementById('openPnlCardVal').textContent = pnlStr;
       document.getElementById('openPnlCardVal').className = `font-mono-tech text-2xl sm:text-3xl font-extrabold leading-none ${isWin ? 'glow-emerald' : 'glow-coral'}`;
-      $('openPnlCardSub').textContent=activePos.direction+' · '+cents(cur)+' · '+(activePos.decision||'Evaluando posición');
+      $('openPnlCardSub').textContent=activePos.direction+' · '+cents(cur)+' · '+((activePos.mode==='configured'?'TP '+activePos.targetCents+'¢ · ':'')+(activePos.decision||'Evaluando posición'));
       const ratio=cur/100;
       const leftPct = Math.max(0, Math.min(100, ratio * 100)).toFixed(1);
       const marker = document.getElementById('posMarker');
       marker.style.left = `${leftPct}%`;
       marker.className = `pos-marker absolute top-1/2 -translate-y-1/2 -translate-x-1/2 w-5 h-5 rounded-full border-2 ${isWin ? 'is-winning' : 'is-losing'}`;
-      $('posDistanceText').textContent=activePos.decision||'Evaluando posición';
+      $('posDistanceText').textContent=(activePos.mode==='configured'?'TP '+activePos.targetCents+'¢ · ':'')+(activePos.decision||'Evaluando posición');
     }
     function closeActivePosition(reason){if(!activePos || window.confirm('¿Cerrar manualmente a precio disponible? Puedes perder dinero.'))sendCommand('close');}
     // =========================================================
@@ -957,18 +995,40 @@ HTML_APP = r"""<!DOCTYPE html>
     }
     function setBotState(state){sendCommand(state==='EN LÍNEA'?'start':'pause');}
     function toggleAccountMode(){showToast('Solo PAPER');}
+    function showMode(){
+      const auto=$('cfgBrainEnabled').checked;
+      $('customOrders').hidden=auto;
+      $('modeText').textContent=auto?'El bot decide la compra y la salida':'Compras configuradas · tú eliges los límites';
+    }
     function previewPurchase(){
       const pct=Number($('cfgStakePct').value);
-      $('purchasePreview').textContent=pct>0&&pct<=100?'$'+(assignedCapital*pct/100).toFixed(2)+' de $'+assignedCapital.toFixed(2):'Revisa el porcentaje';
+      const cap=Number($('cfgCapital').value);
+      const cents=Math.round(Math.round(cap*100)*Math.round(pct*100)/10000);
+      $('purchasePreview').textContent=cap>0 && cents>0?'$'+(cents/100).toFixed(2)+' por compra':'Revisa el importe';
     }
     function saveConfig(){
       const stakePct=Number($('cfgStakePct').value);
-      const maxEntryPriceCents=Number($('cfgMaxPrice').value);
-      if(!(stakePct>=.01 && stakePct<=100 && Number.isInteger(maxEntryPriceCents) && maxEntryPriceCents>=1 && maxEntryPriceCents<=99)){
-        showToast('Revisa el porcentaje y el precio máximo de 1 a 99¢');
+
+      if(!(stakePct>=.01 && stakePct<=100)){
+        showToast('Selecciona el porcentaje por compra');
         return;
       }
-      sendCommand('config',{stakePct,maxEntryPriceCents,brainEnabled:$('cfgBrainEnabled').checked});
+      const tradingCapital=Number($('cfgCapital').value);
+      if(!(tradingCapital>0 && Number.isFinite(tradingCapital))){
+        showToast('Indica el capital que quieres usar');
+        return;
+      }
+      const config={tradingCapital,stakePct,brainEnabled:$('cfgBrainEnabled').checked};
+      if(!config.brainEnabled){
+        config.maxEntryPriceCents=Number($('cfgMaxPrice').value);
+        config.takeProfitCents=Number($('cfgTakeProfit').value);
+        config.maxEntriesPerRound=Number($('cfgMaxEntries').value);
+        if(config.maxEntryPriceCents>=config.takeProfitCents){
+          showToast('El take profit debe superar el precio máximo de compra');
+          return;
+        }
+      }
+      sendCommand('config',config);
     }
     let checkRequested=null;
     function connectPolymarket() {
@@ -1300,7 +1360,7 @@ class OfficialFeed:
 def get_feed():
     return OfficialFeed()
 @st.cache_resource
-def get_net_component(version='simple'):
+def get_net_component(version='dos_modos'):
     folder=pathlib.Path(tempfile.mkdtemp(prefix='jc_edge_'))
     (folder/'index.html').write_text(HTML_APP,encoding='utf-8')
     return components.declare_component('jc_edge_net',path=str(folder))
@@ -1312,20 +1372,23 @@ class PaperEngine:
         self.feed=feed; self.lock=threading.RLock(); self.trades=deque(); self.samples=deque(); self.bids={}; self.asks={}; self.candle={}; self.bookAt=self.tradeAt=self.polyAt=0; self.btc=0; self.quotes={}; self.market=None; self.signal=None; self.entryStatus='Conectando'; self.error='Conectando'; self.notice=''; self.storageError=''; self.seen=deque(maxlen=1000); self.ack=None
         self.reset_signal()
         self.state=dict(history=[],accountCash=200.,assignedCapital=200.,metaBalance=300.,
-            stakePct=5,maxEntryPriceCents=55,test500=True,activePos=None,roundNumber=0,
+            stakePct=5,test500=True,activePos=None,roundNumber=0,
             botRunning=False,entriesThisRound=0,pendingPositions=[],brainEnabled=True,
-            reentry={})
+            maxEntryPriceCents=55,takeProfitCents=80,maxEntriesPerRound=1,reentry={})
         self.tape={'UP':deque(maxlen=60),'DOWN':deque(maxlen=60)}
         path=pathlib.Path(os.getenv('JC_DATA_DIR','data')) ; path.mkdir(parents=True,exist_ok=True)
         self.db=sqlite3.connect(path/'jc_paper_net_500_v1.sqlite3',check_same_thread=False); self.db.execute('CREATE TABLE IF NOT EXISTS state (id INTEGER PRIMARY KEY, payload TEXT NOT NULL)'); row=self.db.execute('SELECT payload FROM state WHERE id=1').fetchone()
         if row:self.state.update(json.loads(row[0]))
+        self.state.setdefault('tradingCapital',self.state['assignedCapital'])
+        self.state.setdefault('unallocated',0.)
         self.state.pop('radarConfirmed',None)
         for key in ('multiEntry','minProfitUsd','brainMode','sensitivity','minScore','minEdgeCents','trailProfile',
-                    'takeProfitCents','stopLossPct','maxEntriesPerRound','locked'):
+                    'stopLossPct','locked'):
             self.state.pop(key,None)
         p=self.state['activePos']
         if p:
-            p.update(stopPct=0,stopCents=0,targetCents='AUTO')
+            if p.get('mode')!='configured':
+                p.update(mode='auto',stopPct=0,stopCents=0,targetCents='AUTO')
             p.pop('minProfitUsd',None)
             if (p.get('sell') or {}).get('reason')!='MANUAL':
                 p.pop('sell',None)
@@ -1638,6 +1701,16 @@ class PaperEngine:
         s=self.state
         positions=s['pendingPositions']+([s['activePos']] if s['activePos'] else [])
         return round(s['accountCash']-sum(p['stakeUsd'] for p in positions),6)
+    @staticmethod
+    def purchase_amount(capital,pct):
+        from decimal import Decimal, ROUND_HALF_UP
+        amount=Decimal(str(capital))*Decimal(str(pct))/100
+        return float(amount.quantize(Decimal('0.01'),rounding=ROUND_HALF_UP))
+
+    def bot_available(self):
+        s=self.state
+        return max(0.,round(self.available()-s['unallocated'],6))
+
     def goal_progress(self):
         s=self.state
         left=max(0,round(s['metaBalance']-(s['accountCash']-s['assignedCapital']),6))
@@ -1673,12 +1746,15 @@ class PaperEngine:
             self.entryStatus=msg
             if sig.get('ready'):
                 sig['status']='NO COMPRAR · '+msg
-        if s['activePos'] or self.storageError or not s['botRunning'] or not s['brainEnabled']:
+        if s['activePos'] or self.storageError or not s['botRunning']:
             return wait(self.storageError or 'Entradas pausadas')
         if s['test500'] and len(s['history'])+len(s['pendingPositions'])>=500:
             return wait('Prueba de 500 · esperando liquidaciones')
         if not s['test500'] and self.goal_progress()['reached']:
             return wait('Meta alcanzada')
+        auto=s['brainEnabled']
+        if not auto and s['maxEntriesPerRound'] and s['entriesThisRound']>=s['maxEntriesPerRound']:
+            return wait('Límite de compras de esta ronda alcanzado')
         if not sig.get('ready'):
             return wait(sig.get('status') or self.entryStatus)
         if sig['oracleAge']>min(10,(start+300-now)/4):
@@ -1694,16 +1770,17 @@ class PaperEngine:
         opposite=self.quotes['DOWN' if d=='UP' else 'UP']
         if q['ask']<=0 or opposite['bid']<=0 or opposite['ask']>=100:
             return wait('Libro incompleto · sin compra')
-        if opposite['bid']-q['ask']>25:
+        if auto and opposite['bid']-q['ask']>25:
             return wait('El contrato contrario domina el mercado')
         if abs(q['at']-opposite['at'])>1.5:
             return wait('Libros desincronizados')
-        limit=s['maxEntryPriceCents']
-        budget=round(s['assignedCapital']*s['stakePct']/100,2)
-        if not 0<budget<=self.available():
-            return wait('Saldo insuficiente')
+        limit=q['ask'] if auto else s['maxEntryPriceCents']
         if q['ask']>limit:
-            return wait(f'{d} a {q["ask"]:.1f}¢ · máximo {limit}¢')
+            return wait(f'{d} a {q["ask"]:.2f}¢ · límite {limit}¢')
+        budget=self.purchase_amount(s['tradingCapital'],s['stakePct'])
+        if not 0<budget<=self.bot_available():
+            return wait('Capital disponible del bot insuficiente')
+
         rate=self.market['rate']
         buy=self.fill(q['asks'],rate,budget=budget,limit=limit)
         if not buy or buy['qty']<self.market['minimum']:
@@ -1715,26 +1792,27 @@ class PaperEngine:
             return wait('Esperando profundidad para vender la posición completa')
         friction=max(0,100*(cost-resale['gross']+resale['fee'])/qty)
         room=100*(qty-cost)/qty
-        noise,trend,last=self.movement(d)
-        tape=self.tape[d]
-        recent=list(tape)[-6:]
-        if (len(recent)<4 or recent[-1][0]-recent[0][0]<1 or recent[-1][0]!=q['at']
-                or any(b[0]-a[0]>3 for a,b in zip(recent,recent[1:]))):
-            return wait('Leyendo el movimiento del contrato')
-        changes=[b[1]-a[1] for a,b in zip(recent,recent[1:])]
-        if (sum(x>0 for x in changes)<2 or last<0 or trend<=.6*sum(map(abs,changes))
-                or room<=2*friction+noise or q['ask']-q['bid']>trend/2):
-            return wait('Esperando avance con margen tras comisiones')
-        if trend<=friction+noise*.5:
-            return wait('El avance todavía no cubre el coste de operar')
-        gate=s['reentry'].get(d)
-        if gate:
-            if gate['price']-gate['low']<gate['pullback'] or q['bid']<=gate['low']+noise or last<=0:
-                return wait('Sin nueva entrada · esperando retroceso y recuperación')
-        if start+300-now<max(4,friction/max(.1,trend)*(tape[-1][0]-tape[max(0,len(tape)-6)][0])):
-            return wait('Poco tiempo para recuperar costes al ritmo actual')
-        if self.intent and abs(buy['avg']-self.intent['ref'])>max(noise*2,friction):
-            return wait('Cambio brusco de precio · reevaluando')
+        if auto:
+            noise,trend,last=self.movement(d)
+            tape=self.tape[d]
+            recent=list(tape)[-6:]
+            if (len(recent)<4 or recent[-1][0]-recent[0][0]<1 or recent[-1][0]!=q['at']
+                    or any(b[0]-a[0]>3 for a,b in zip(recent,recent[1:]))):
+                return wait('Leyendo el movimiento del contrato')
+            changes=[b[1]-a[1] for a,b in zip(recent,recent[1:])]
+            if (sum(x>0 for x in changes)<2 or last<0 or trend<=.6*sum(map(abs,changes))
+                    or room<=2*friction+noise or q['ask']-q['bid']>trend/2):
+                return wait('Esperando avance con margen tras comisiones')
+            if trend<=friction+noise*.5:
+                return wait('El avance todavía no cubre el coste de operar')
+            gate=s['reentry'].get(d)
+            if gate:
+                if gate['price']-gate['low']<gate['pullback'] or q['bid']<=gate['low']+noise or last<=0:
+                    return wait('Sin nueva entrada · esperando retroceso y recuperación')
+            if start+300-now<max(4,friction/max(.1,trend)*(tape[-1][0]-tape[max(0,len(tape)-6)][0])):
+                return wait('Poco tiempo para recuperar costes al ritmo actual')
+            if self.intent and abs(buy['avg']-self.intent['ref'])>max(noise*2,friction):
+                return wait('Cambio brusco de precio · reevaluando')
         margin=room-friction
         if not self.intent or self.intent['direction']!=d or now-self.intent['at']>4:
             self.intent=dict(direction=d,at=now,ref=q['ask'])
@@ -1745,7 +1823,8 @@ class PaperEngine:
             return
         order=self.intent
         s['activePos']=dict(direction=d,slug=self.market['slug'],round=start,stopPct=0,
-            stopCents=0,entryCents=buy['avg'],targetCents='AUTO',
+            mode='auto' if auto else 'configured',stopCents=0,entryCents=buy['avg'],
+            targetCents='AUTO' if auto else s['takeProfitCents'],
             stakeUsd=cost,contracts=qty,currentCents=q['bid'],openTime=self.clock('%H:%M:%S'),
             rate=rate,buyFee=buy['fee'],principal=buy['gross'],signalScore=sig['score'],
             ref=order['ref'],delayMs=round(1000*(now-order['at'])),opened=now,limit=limit,
@@ -1770,8 +1849,18 @@ class PaperEngine:
             return
         order=p.get('sell')
         manual=bool(order and order['reason']=='MANUAL')
-        sale=self.fill(q['bids'],p['rate'],quantity=p['contracts'])
+        configured=p.get('mode')=='configured'
+        floor=p['targetCents'] if configured and not manual else 0
+        sale=self.fill(q['bids'],p['rate'],quantity=p['contracts'],limit=floor)
         if not sale:
+            if configured and not manual:
+                mark=self.fill(q['bids'],p['rate'],quantity=p['contracts'])
+                if mark:
+                    p['currentCents']=mark['avg']
+                    net=self.proceeds(p,mark)
+                    peak=p.get('peakNet')
+                    p['peakNet']=net if peak is None else max(peak,net)
+                p['decision']=f'Esperando venta completa a {floor}¢ o más'
             if order and not manual:
                 p.pop('sell')
                 self.save()
@@ -1796,6 +1885,8 @@ class PaperEngine:
             reason=None
             if net<=0:
                 p['decision']='Mantener · la venta no cubre inversión y comisiones'
+            elif configured:
+                reason='TP'
             elif left<=max(3,2*(now-q['at'])+1):
                 reason='TIME'
             elif 100-cur<=max(.1,min(2,2*spread),min(3,noise*.6)):
@@ -1814,7 +1905,7 @@ class PaperEngine:
                     p.pop('sell')
                     self.save()
                 return
-            p['decision']={'TIME':'Fin de ronda próximo','REV':'Giro confirmado','ROOM':'Escaso margen restante',
+            p['decision']={'TP':'Objetivo configurado alcanzado','TIME':'Fin de ronda próximo','REV':'Giro confirmado','ROOM':'Escaso margen restante',
                            'TRAIL':'Retroceso superior al ruido','EXHAUST':'Impulso agotado'}[reason]
             if not order:
                 p['sell']=dict(reason=reason,at=now,ref=cur,peakNet=p['peakNet'],estNet=net,
@@ -1857,7 +1948,7 @@ class PaperEngine:
             netoAlDisparo=order.get('estNet') if order else None,
             senalAlCierre=order.get('sigDir') if order else None,
             fuerzaAlCierre=order.get('sigScore') if order else None,
-            motivoEntrada=p.get('entryReason'),targetBTC=p.get('targetBTC'),
+            modo=p.get('mode'),motivoEntrada=p.get('entryReason'),targetBTC=p.get('targetBTC'),
             btcEntrada=p.get('btcAtEntry'),retrasoBTC=p.get('lagAtEntry'),costeEntradaSalidaCentavos=p.get('entryCostCents'),
             edgeEntrada=p.get('edgeMeta'),
             volatilidadMark=order.get('volC') if order else None,
@@ -1879,10 +1970,10 @@ class PaperEngine:
                 self.notice=''
             elif a in ('start','pause'):
                 self.intent=None
-                s['botRunning']=a=='start' and s['brainEnabled'] and not (len(s['history'])>=500 if s['test500'] else self.goal_progress()['reached'])
+                s['botRunning']=a=='start' and not (len(s['history'])>=500 if s['test500'] else self.goal_progress()['reached'])
                 self.save()
                 self.notice=self.storageError or ('Bot iniciado' if s['botRunning'] else
-                    'Bot pausado' if a=='pause' else 'Activa el cerebro en Configuración' if not s['brainEnabled'] else 'Objetivo alcanzado')
+                    'Bot pausado' if a=='pause' else 'Objetivo alcanzado')
             elif a=='close':
                 p=s['activePos'];s['botRunning']=False;self.intent=None
                 if p and p['round']==int(time.time())//300*300:
@@ -1893,21 +1984,37 @@ class PaperEngine:
             elif a=='config':
                 v=c.get('config',{})
                 pct=v.get('stakePct')
-                limit=v.get('maxEntryPriceCents')
+                cap=v.get('tradingCapital',s['tradingCapital'])
                 enabled=v.get('brainEnabled')
-                if (type(pct) in (int,float) and .01<=pct<=100
-                        and round(s['assignedCapital']*pct/100,2)>0
-                        and type(limit) in (int,float) and 1<=limit<=99 and float(limit).is_integer()
-                        and type(enabled) is bool):
+                settings={}
+                if enabled is False:
+                    price=v.get('maxEntryPriceCents',s['maxEntryPriceCents'])
+                    tp=v.get('takeProfitCents',s['takeProfitCents'])
+                    count=v.get('maxEntriesPerRound',s['maxEntriesPerRound'])
+                    if not (all(type(x) in (int,float) and float(x).is_integer() for x in (price,tp,count))
+                            and 1<=price<tp<=99 and 0<=count<=100):
+                        self.notice='Revisa precio máximo, objetivo y compras por ronda'
+                        self.ack=c.get('id')
+                        return
+                    settings=dict(maxEntryPriceCents=int(price),takeProfitCents=int(tp),maxEntriesPerRound=int(count))
+                if (type(pct) in (int,float) and .01<=pct<=100 and round(pct,2)==pct
+                        and type(cap) in (int,float) and 0<cap<=1e9 and round(cap,2)==cap
+                        and self.purchase_amount(cap,pct)>0 and type(enabled) is bool):
+                    if cap!=s['tradingCapital']:
+                        committed=round(s['accountCash']-self.available(),6)
+                        if cap>s['accountCash'] or cap<committed:
+                            self.notice='El capital debe cubrir las operaciones abiertas y no superar el saldo'
+                            self.ack=c.get('id')
+                            return
+                        s['unallocated']=round(s['accountCash']-cap,6)
+                        s['tradingCapital']=cap
                     self.intent=None
-                    s.update(stakePct=pct,maxEntryPriceCents=int(limit),brainEnabled=enabled)
-                    if not enabled:
-                        s['botRunning']=False
+                    s.update(stakePct=pct,brainEnabled=enabled,**settings)
                     self.save()
-                    self.notice=self.storageError or ('Compras pausadas · se mantienen las salidas' if not enabled
-                        else 'Guardado para la próxima compra' if s['botRunning'] else 'Guardado · pulsa Iniciar para operar')
+                    mode='Automático' if enabled else 'Compras configuradas'
+                    self.notice=self.storageError or (mode+(' · para próximas compras' if s['botRunning'] else ' · pausado'))
                 else:
-                    self.notice='Revisa el importe de compra y el precio máximo'
+                    self.notice='Revisa el capital y el porcentaje por compra'
             else:self.notice='Orden no disponible'
             self.ack=c.get('id')
     def display_signal(self,now,f):
@@ -1962,7 +2069,8 @@ class PaperEngine:
                 if sale:mark=dict(bid=sale['avg'],net=self.proceeds(p,sale))
             visible,explanation=self.display_signal(now_ts,f)
             return dict(
-                purchaseUsd=round(self.state['assignedCapital']*self.state['stakePct']/100,2),
+                purchaseUsd=self.purchase_amount(self.state['tradingCapital'],self.state['stakePct']),
+                botAvailable=self.bot_available(),
                 mark=mark, available=self.available(), spot=spot, goal=self.goal_progress(),
                 booksOk=books_ok, coinbaseOk=bool(0<=now_ts-self.bookAt<5 and 0<=now_ts-self.tradeAt<5),
                 bootToken=self.bootToken, pressureUp=self.pressure_up(), ack=self.ack,
@@ -1975,7 +2083,7 @@ class PaperEngine:
                 positionFresh=bool(p and books_ok and p['slug']==self.market['slug'])
             )
 @st.cache_resource
-def get_net_engine(version='simple'):
+def get_net_engine(version='dos_modos'):
     return PaperEngine(get_feed())
 engine=get_net_engine()
 payload=engine.snapshot()
