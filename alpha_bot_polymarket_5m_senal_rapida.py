@@ -1942,7 +1942,16 @@ class PaperEngine:
             # El retroceso se mide en centavos por contrato sobre el neto realizable.
             draw=100*(p['peakNet']-net)/p['contracts']
             strength=((sig.get('score') or 50)-50)/50 if aligned else 0
-            tolerance=max(.1,spread*.5,noise)*(1+strength)*min(1,.45+left/60)
+            # Salida adaptativa: tolerar ruido mientras BTC conserve la ventaja.
+            tolerance=max(.25,spread,noise*2)*(1+max(0,strength))
+            oracle=sig.get('oraclePrice')
+            target=sig.get('reference')
+            fresh=(oracle is not None and target is not None and sig.get('oracleAge',999)<=10)
+            advantage=((oracle-target)*(1 if direction=='UP' else -1)) if fresh else None
+            points=list(self.tape[direction])[-6:]
+            moves=[b[1]-a[1] for a,b in zip(points,points[1:])]
+            sustained=(len(moves)>=3 and sum(x<0 for x in moves)>=3 and trend<0 and last<0)
+            weakening=sustained and (not aligned or (advantage is not None and advantage<=0))
             reason=None
             if net<=0:
                 p['decision']='Mantener · la venta no cubre inversión y comisiones'
@@ -1950,14 +1959,14 @@ class PaperEngine:
                 reason='TP'
             elif left<=max(3,2*(now-q['at'])+1):
                 reason='TIME'
-            elif 100-cur<=max(.1,min(2,2*spread),min(3,noise*.6)):
+            elif 100-cur<=max(.1,min(1,spread)):
                 reason='ROOM'
             elif reversed_side:
                 reason='REV'
-            elif draw>=tolerance and last<=0 and (order or trend<=0 or draw>=2*tolerance or last<=-tolerance or not aligned):
+            elif weakening and draw>=tolerance:
                 reason='TRAIL'
-            elif not aligned and last<0 and trend<0 and draw>=tolerance*.5:
-                reason='EXHAUST'
+            elif sustained and draw>=3*tolerance:
+                reason='TRAIL'
             else:
                 p['decision']='Mantener · sigue el impulso' if aligned and trend>0 else 'Mantener · evaluando retroceso'
             # Exigir que la causa siga vigente al simular el siguiente libro.
