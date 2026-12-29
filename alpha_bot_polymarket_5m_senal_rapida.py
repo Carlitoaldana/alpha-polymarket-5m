@@ -797,6 +797,13 @@ HTML_APP = r"""<!DOCTYPE html>
             <input id="cfgMinEdge" type="number" value="1.2" min="0.2" max="20" step="0.1" class="hud-input w-full sm:w-52 text-right" />
           </div>
           <div class="py-3.5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
+            <div>
+              <label for="cfgProfitFloor" class="text-sm font-semibold text-[#f1f5f9]">Ganancia mínima neta por operación (USD)</label>
+              <div class="font-mono-tech text-[11px] text-[#ffbd43] mt-1">Solo Auto · Desde $0.50 después de comisiones. Bloquea toda venta automática inferior, incluido el Stop Loss. Puedes cerrar manualmente. Al vencer puedes perder toda la inversión.</div>
+            </div>
+            <input id="cfgProfitFloor" type="number" inputmode="decimal" required value="0.50" min="0.50" step="0.01" class="hud-input w-full sm:w-52 text-right" />
+          </div>
+          <div class="py-3.5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
             <div class="text-sm font-semibold text-[#f1f5f9]">Perfil de salida / trail</div>
             <select id="cfgTrailProfile" class="hud-select w-full sm:w-52">
               <option value="conservative">Conservador (protege antes)</option>
@@ -959,6 +966,7 @@ HTML_APP = r"""<!DOCTYPE html>
         if(v.sensitivity!=null)$('cfgSensitivity').value=String(v.sensitivity);
         if(v.minScore!=null)$('cfgMinScore').value=v.minScore;
         if(v.minEdgeCents!=null)$('cfgMinEdge').value=v.minEdgeCents;
+        $('cfgProfitFloor').value=Number(v.minProfitUsd ?? 0.50).toFixed(2);
         if(v.trailProfile)$('cfgTrailProfile').value=v.trailProfile;
         if(v.multiEntry!=null)$('cfgMultiEntry').value=v.multiEntry? '1':'0';
         renderRoundHistory();}
@@ -1058,13 +1066,19 @@ HTML_APP = r"""<!DOCTYPE html>
       document.getElementById('openPnlCardVal').className = `font-mono-tech text-2xl sm:text-3xl font-extrabold leading-none ${isWin ? 'glow-emerald' : 'glow-coral'}`;
       $('openPnlCardSub').textContent=activePos.sell?'Venta '+activePos.sell.reason+' pendiente':'Neto estimado · '+activePos.direction+' · '+cents(cur);
 
+      const floor=activePos.minProfitUsd;
+      if(floor!=null){
+        $('stopCentsDisplay').textContent='OFF';
+        if(!activePos.sell) $('openPnlCardSub').textContent=activePos.direction+' · Mínimo neto $'+floor.toFixed(2)+(pnlUsd<floor?' · Esperando':' · Alcanzado');
+      }
       const ratio = (cur - activePos.stopCents) / Math.max(1, activePos.targetCents - activePos.stopCents);
       const leftPct = Math.max(0, Math.min(100, ratio * 100)).toFixed(1);
       const marker = document.getElementById('posMarker');
       marker.style.left = `${leftPct}%`;
       marker.className = `pos-marker absolute top-1/2 -translate-y-1/2 -translate-x-1/2 w-5 h-5 rounded-full border-2 ${isWin ? 'is-winning' : 'is-losing'}`;
 
-      document.getElementById('posDistanceText').innerHTML = `BTC-5M ${roundLabel(activePos.round ?? roundNumber)} · A <span class="text-[#ff4d5a] font-bold">${activePos.stopPct>0?Math.max(0, cur - activePos.stopCents).toFixed(2)+"¢":"OFF"}</span> del stop · A <span class="text-[#00e5a0] font-bold">${Math.max(0, activePos.targetCents - cur).toFixed(2)}¢</span> del objetivo`;
+      if(floor!=null) $('posDistanceText').textContent='Auto · Stop Loss inactivo · Mínimo neto $'+floor.toFixed(2);
+      else document.getElementById('posDistanceText').innerHTML = `BTC-5M ${roundLabel(activePos.round ?? roundNumber)} · A <span class="text-[#ff4d5a] font-bold">${activePos.stopPct>0?Math.max(0, cur - activePos.stopCents).toFixed(2)+"¢":"OFF"}</span> del stop · A <span class="text-[#00e5a0] font-bold">${Math.max(0, activePos.targetCents - cur).toFixed(2)}¢</span> del objetivo`;
 
     }
     function closeActivePosition(reason){sendCommand('close');}
@@ -1200,7 +1214,10 @@ HTML_APP = r"""<!DOCTYPE html>
 
     function setBotState(state){sendCommand(state==='EN LÍNEA'?'start':'pause');}
     function toggleAccountMode(){showToast('Solo PAPER');}
-    function saveConfig(){sendCommand('config',{test500:$('cfgTest').value==='500',assignedCapital:Number($('cfgCapital').value),metaBalance:Number($('cfgMeta').value),stakePct:Number($('cfgStakePct').value),maxEntriesPerRound:Number($('cfgMaxEntries').value),maxEntryPriceCents:Number($('cfgMaxPrice').value),takeProfitCents:Number($('cfgTakeProfit').value),stopLossPct:Number($('cfgStopLoss').value),brainMode:$('cfgBrainMode').value,brainEnabled:$('cfgBrainEnabled').value==='1',sensitivity:Number($('cfgSensitivity').value),minScore:Number($('cfgMinScore').value),minEdgeCents:Number($('cfgMinEdge').value),trailProfile:$('cfgTrailProfile').value,multiEntry:$('cfgMultiEntry').value==='1'});}
+    function saveConfig(){
+      const field=$('cfgProfitFloor');
+      if(!field.reportValidity())return;
+      sendCommand('config',{minProfitUsd:field.valueAsNumber,test500:$('cfgTest').value==='500',assignedCapital:Number($('cfgCapital').value),metaBalance:Number($('cfgMeta').value),stakePct:Number($('cfgStakePct').value),maxEntriesPerRound:Number($('cfgMaxEntries').value),maxEntryPriceCents:Number($('cfgMaxPrice').value),takeProfitCents:Number($('cfgTakeProfit').value),stopLossPct:Number($('cfgStopLoss').value),brainMode:$('cfgBrainMode').value,brainEnabled:$('cfgBrainEnabled').value==='1',sensitivity:Number($('cfgSensitivity').value),minScore:Number($('cfgMinScore').value),minEdgeCents:Number($('cfgMinEdge').value),trailProfile:$('cfgTrailProfile').value,multiEntry:$('cfgMultiEntry').value==='1'});}
     let checkRequested=null;
     function connectPolymarket() {
       if(!bootToken || pendingCommand || commandQueue.length){showToast('Esperando al servidor');return;}
@@ -1560,7 +1577,7 @@ class OfficialFeed:
 def get_feed(): return OfficialFeed()
 
 @st.cache_resource
-def get_net_component():
+def get_net_component():  # Configuración de mínimo neto
     folder=pathlib.Path(tempfile.mkdtemp(prefix='jc_edge_'))
     (folder/'index.html').write_text(HTML_APP,encoding='utf-8')
     return components.declare_component('jc_edge_net',path=str(folder))
@@ -1583,10 +1600,13 @@ class PaperEngine:
         self.ofi_at=0
         self.ofi_ema=None
         self.entry_block=None
-        self.state=dict(history=[],accountCash=200.,assignedCapital=200.,metaBalance=300.,stakePct=5,maxEntriesPerRound=1,maxEntryPriceCents=55,takeProfitCents=80,stopLossPct=0,test500=True,activePos=None,roundNumber=0,botRunning=False,entriesThisRound=0,locked=None,pendingPositions=[],brainMode='auto',brainEnabled=True,sensitivity=3,minScore=62,minEdgeCents=1.2,trailProfile='balanced',multiEntry=True)
+        self.state=dict(history=[],accountCash=200.,assignedCapital=200.,metaBalance=300.,stakePct=5,maxEntriesPerRound=1,maxEntryPriceCents=55,takeProfitCents=80,stopLossPct=0,test500=True,activePos=None,roundNumber=0,botRunning=False,entriesThisRound=0,locked=None,pendingPositions=[],brainMode='auto',brainEnabled=True,sensitivity=3,minScore=62,minEdgeCents=1.2,minProfitUsd=0.50,trailProfile='balanced',multiEntry=True)
         path=pathlib.Path(os.getenv('JC_DATA_DIR','data')) ; path.mkdir(parents=True,exist_ok=True)
         self.db=sqlite3.connect(path/'jc_paper_net_500_v1.sqlite3',check_same_thread=False); self.db.execute('CREATE TABLE IF NOT EXISTS state (id INTEGER PRIMARY KEY, payload TEXT NOT NULL)'); row=self.db.execute('SELECT payload FROM state WHERE id=1').fetchone()
         if row:self.state.update(json.loads(row[0]))
+        pos=self.state.get('activePos')
+        if pos and (pos.get('brainMode') or self.state.get('brainMode'))=='auto':
+            pos['minProfitUsd']=self.state['minProfitUsd']
         self.intent=None
         self.bootToken=secrets.token_hex(16)
         self.state["botRunning"]=False
@@ -2433,9 +2453,10 @@ class PaperEngine:
 
         s['activePos'] = dict(
             direction=d, slug=self.market['slug'], round=start,
-            stopPct=s.get('stopLossPct') or 0,
+            minProfitUsd=s['minProfitUsd'] if bp['mode']=='auto' else None,
+            stopPct=(s.get('stopLossPct') or 0) if bp['mode']=='classic' else 0,
             entryCents=avg,
-            stopCents=(avg * (1 - s['stopLossPct'] / 100.0) if s.get('stopLossPct') else 0),
+            stopCents=(avg * (1 - s['stopLossPct'] / 100.0) if bp['mode']=='classic' and s.get('stopLossPct') else 0),
             targetCents=target_cents,
             stakeUsd=round(fill['gross'] + fill['fee'], 6),
             contracts=fill['qty'], currentCents=q.get('bid', avg),
@@ -2456,6 +2477,13 @@ class PaperEngine:
 
     @staticmethod
     def clock(fmt):return datetime.datetime.now(ZoneInfo('America/New_York')).strftime(fmt)
+
+    @staticmethod
+    def sale_result(p,price,fill):
+        gross=round((fill['gross'] if fill else p['contracts']*price/100)-p['principal'],6)
+        sellfee=fill['fee'] if fill else 0.
+        fees=round(p['buyFee']+sellfee,5)
+        return gross,sellfee,fees,round(gross-fees,6)
 
     def handle_exit(self,p,now):
         """
@@ -2712,6 +2740,17 @@ class PaperEngine:
             remaining=round(remaining, 1),
         )
 
+        # Toda venta automática de Auto debe cubrir el mínimo con el libro completo.
+        order=p.get('sell') or {}
+        floor=p.get('minProfitUsd') or self.state['minProfitUsd']
+        guarded=mode=='auto' and order.get('reason')!='MANUAL'
+        if guarded and (reason or order):
+            candidate=self.fill(q['bids'],p['rate'],quantity=p['contracts'])
+            if not candidate or self.sale_result(p,candidate['avg'],candidate)[3]<floor:
+                if p.pop('sell',None):
+                    self.save()
+                return
+
         if not p.get('sell'):
             if reason:
                 p['sell'] = dict(reason=reason, at=now, ref=cur, **detail)
@@ -2728,12 +2767,9 @@ class PaperEngine:
         mode = p.get('brainMode') or self.brain_params().get('mode') or 'auto'
         if reason == 'TP' and mode == 'classic':
             limit = p['targetCents']
-        elif reason == 'TP':
-            # Auto: no ejecutar TP por debajo de un nivel que preserve ganancia neta
-            limit = max(float(p['entryCents']) + 0.35, float(p.get('targetCents') or p['entryCents']) * 0.97)
         else:
             limit = 0
-        fill = self.fill(q['bids'], p['rate'], quantity=p['contracts'], limit=limit)
+        fill = candidate if guarded else self.fill(q['bids'], p['rate'], quantity=p['contracts'], limit=limit)
         if not fill:
             if reason == 'TP':
                 p.pop('sell', None)
@@ -2747,10 +2783,7 @@ class PaperEngine:
 
     def record_close(self,p,price,reason,fill=None):
         s=self.state
-        gross=round((fill['gross'] if fill else p['contracts']*price/100)-p['principal'],6)
-        sellfee=fill['fee'] if fill else 0.
-        fees=round(p['buyFee']+sellfee,5)
-        net=round(gross-fees,6)
+        gross,sellfee,fees,net=self.sale_result(p,price,fill)
         s['accountCash']=round(s['accountCash']+net,6)
         order=p.get('sell') if fill else None
         demora_ms = round((time.time()-order['at'])*1000) if order and order.get('at') else None
@@ -2829,6 +2862,9 @@ class PaperEngine:
                 nums_ok=all(isinstance(v.get(k),(int,float)) and lo<=float(v[k])<=hi for k,(lo,hi) in bounds.items())
                 mode=str(v.get('brainMode',s.get('brainMode','auto')))
                 trail=str(v.get('trailProfile',s.get('trailProfile','balanced')))
+                floor=v.get('minProfitUsd',s['minProfitUsd'])
+                if type(floor) not in (int,float) or not 0.50<=floor<=1e9 or round(floor,2)!=floor:
+                    self.notice='Mínimo $0.50 en incrementos de $0.01';self.ack=c.get('id');return
                 if nums_ok and mode in ('classic','auto') and trail in ('conservative','balanced','aggressive'):
                     if v['assignedCapital']!=s['assignedCapital'] and (s['history'] or s['pendingPositions']):
                         self.notice='Capital inicial fijo durante la prueba';self.ack=c.get('id');return
@@ -2840,6 +2876,7 @@ class PaperEngine:
                     s.update({k: (int(v[k]) if k in ('maxEntriesPerRound','maxEntryPriceCents','takeProfitCents','stopLossPct','sensitivity','minScore') else float(v[k])) for k in bounds})
                     s['brainMode']=mode
                     s['brainEnabled']=bool(v.get('brainEnabled', True))
+                    s['minProfitUsd']=float(floor)
                     s['trailProfile']=trail
                     s['multiEntry']=bool(v.get('multiEntry', True))
                     self.save();self.notice='Ajustes guardados '+self.clock('%H:%M:%S')+' · cerebro '+mode
@@ -2907,7 +2944,7 @@ class PaperEngine:
             mark=None
             if p and books_ok and p['slug']==self.market['slug']:
                 sale=self.fill(self.quotes[p['direction']]['bids'],p['rate'],quantity=p['contracts'])
-                if sale:mark=dict(bid=sale['avg'],net=round(sale['gross']-sale['fee']-p['stakeUsd'],6))
+                if sale:mark=dict(bid=sale['avg'],net=self.sale_result(p,sale['avg'],sale)[3])
             visible,explanation=self.display_signal(now_ts,f)
             return dict(
                 mark=mark, available=self.available(), spot=spot, goal=self.goal_progress(),
@@ -2923,7 +2960,7 @@ class PaperEngine:
             )
 
 @st.cache_resource
-def get_net_engine():return PaperEngine(get_feed())
+def get_net_engine(): return PaperEngine(get_feed())
 engine=get_net_engine()
 payload=engine.snapshot()
 hist=payload['state']['history']
