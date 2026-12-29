@@ -2343,19 +2343,28 @@ class PaperEngine:
         elif remaining < 60:
             entry_reason = 'LATE_SCALP'
 
+        if bp['mode'] == 'classic':
+            target_cents = float(s.get('takeProfitCents') or 99)
+        else:
+            p_e = avg / 100.0
+            fee_buy_c = 100.0 * float(rate) * p_e * (1.0 - p_e)
+            min_net_c = max(1.0, float(bp.get('min_edge') or 1.2) * 0.85)
+            target_cents = min(99.0, avg + fee_buy_c + 1.2 + min_net_c)
+            target_cents = max(target_cents, avg + 1.0)
+
         s['activePos'] = dict(
             direction=d, slug=self.market['slug'], round=start,
             stopPct=s.get('stopLossPct') or 0,
             entryCents=avg,
             stopCents=(avg * (1 - s['stopLossPct'] / 100.0) if s.get('stopLossPct') else 0),
-            targetCents=s.get('takeProfitCents') or 99,
+            targetCents=target_cents,
             stakeUsd=round(fill['gross'] + fill['fee'], 6),
             contracts=fill['qty'], currentCents=q.get('bid', avg),
             openTime=self.clock('%H:%M:%S'), rate=rate, buyFee=fill['fee'],
             principal=fill['gross'], signalScore=score, ref=order['ref'],
             delayMs=round(1000 * (now - order['at'])), opened=now, limit=None,
             budget=stake, entryReason=entry_reason, edgeMeta=edge_meta or order.get('edge'),
-            peakNet=None, peakCents=None,
+            peakNet=None, peakCents=None, brainMode=bp['mode'],
         )
         s['entriesThisRound'] = s.get('entriesThisRound', 0) + 1
         self.intent = None
@@ -2477,13 +2486,24 @@ class PaperEngine:
         giveback_c = (peak_cents - cur) if peak_cents is not None else 0.0
 
         reason = None
-        # 1) TP configurado (techo suave opcional del usuario)
-        if cur >= p.get('targetCents', 99):
-            reason = 'TP'
-        # 2) SL configurado
-        elif p.get('stopPct') and 0 <= cur <= p.get('stopCents', -1):
-            reason = 'SL'
+        mode = p.get('brainMode') or self.brain_params().get('mode') or 'auto'
+        min_net_tp = max(0.12, 0.015 * float(p.get('stakeUsd') or 1.0))
+
+        # 1) Take Profit — classic: ¢ fijos de config; auto: ganancia neta real tras fees
+        if mode == 'classic':
+            if cur >= p.get('targetCents', 99):
+                reason = 'TP'
         else:
+            guide = float(p.get('targetCents') or (p['entryCents'] + 2.0))
+            if est_net >= min_net_tp and cur + 1e-9 >= max(float(p['entryCents']) + 0.5, min(guide, float(p['entryCents']) + 15.0)):
+                reason = 'TP'
+            elif est_net >= min_net_tp and cur >= float(p['entryCents']) + 2.0:
+                reason = 'TP'
+
+        if reason is None and p.get('stopPct') and 0 <= cur <= p.get('stopCents', -1):
+            reason = 'SL'
+
+        if reason is None:
             # --- Diagnóstico de reversión real vs ruido ---
             # Movimiento del mark en dirección adversa (¢/s)
             adverse_vel = -vel_c  # positivo = mark cayendo para la posición
@@ -2613,7 +2633,14 @@ class PaperEngine:
         if q.get('at') is not None and q['at'] + 0.05 < order['at']:
             return
         reason = order['reason']
-        limit = p['targetCents'] if reason == 'TP' else 0
+        mode = p.get('brainMode') or self.brain_params().get('mode') or 'auto'
+        if reason == 'TP' and mode == 'classic':
+            limit = p['targetCents']
+        elif reason == 'TP':
+            # Auto: no ejecutar TP por debajo de un nivel que preserve ganancia neta
+            limit = max(float(p['entryCents']) + 0.35, float(p.get('targetCents') or p['entryCents']) * 0.97)
+        else:
+            limit = 0
         fill = self.fill(q['bids'], p['rate'], quantity=p['contracts'], limit=limit)
         if not fill:
             if reason == 'TP':
