@@ -1639,8 +1639,7 @@ class PaperEngine:
         if self.tradeAt==self.last_sample:
             # Un tick repetido no confirma un giro ni autoriza una compra.
             if self.signal:
-                self.signal['ready']=False
-                self.signal['status']='Esperando otro movimiento de BTC'
+                self.signal['oracleAge']=now-ts
             return
         self.last_sample=self.tradeAt
         dist=float(o['value'])-float(target)
@@ -1655,7 +1654,12 @@ class PaperEngine:
         scale=max(1.,sorted(steps)[len(steps)//2])
         delta=series[-1]-series[max(0,len(series)-9)]
         momentum=math.tanh(delta/(3*scale))
-        distance=math.tanh(dist/(scale*math.sqrt(max(1,left/5))))
+        # Proyección conservadora: impulso reciente, limitado a 20 segundos.
+        horizon=min(20.,max(0.,left))
+        elapsed=max(1.,min(8.,len(series)-1))
+        velocity=delta/elapsed
+        projected=dist+velocity*horizon*.5
+        distance=math.tanh(projected/(scale*math.sqrt(max(1,left/5))))
         buys=sum(self.bids[k] for k in sorted(self.bids,reverse=True)[:8])
         sells=sum(self.asks[k] for k in sorted(self.asks)[:8])
         obi=(buys-sells)/max(1e-9,buys+sells)
@@ -1671,7 +1675,7 @@ class PaperEngine:
         # Más exigente cuando los flujos se contradicen o el precio cruza el objetivo.
         disagreement=abs(momentum-cvd)/2
         threshold=61+round(6*disagreement+5*(1-abs(distance)))+(5 if reversing else 0)
-        aligned=dist*strength>0 and raw*strength>0
+        aligned=projected*strength>0 and raw*strength>0
         sign=1 if side=='UP' else -1
         path=sum(steps[-8:])
         recent=series[-1]-series[max(0,len(series)-4)]
@@ -1701,7 +1705,7 @@ class PaperEngine:
         elif eligible:
             status='Confirmando giro' if reversing else 'Confirmando dirección'
         elif sign*distance<=.25:
-            status='BTC cerca del objetivo o en dirección contraria'
+            status='Proyección de BTC insuficiente para superar el objetivo'
         elif not aligned:
             status='El impulso y la dirección aún no coinciden'
         elif score<max(70,threshold):
@@ -1831,11 +1835,9 @@ class PaperEngine:
         opposite=self.quotes['DOWN' if d=='UP' else 'UP']
         if q['ask']<=0 or opposite['bid']<=0 or opposite['ask']>=100:
             return wait('Libro incompleto · sin compra')
-        if auto and opposite['bid']-q['ask']>25:
-            return wait('El contrato contrario domina el mercado')
         if abs(q['at']-opposite['at'])>1.5:
             return wait('Libros desincronizados')
-        limit=q['ask'] if auto else s['maxEntryPriceCents']
+        limit=s['maxEntryPriceCents']
         if q['ask']>limit:
             return wait(f'{d} a {q["ask"]:.2f}¢ · límite {limit}¢')
         budget=self.purchase_amount(s['tradingCapital'],s['stakePct'])
@@ -1853,36 +1855,10 @@ class PaperEngine:
             return wait('Esperando profundidad para vender la posición completa')
         friction=max(0,100*(cost-resale['gross']+resale['fee'])/qty)
         room=100*(qty-cost)/qty
-        if auto:
-            noise,trend,last=self.movement(d)
-            tape=self.tape[d]
-            recent=list(tape)[-6:]
-            if (len(recent)<4 or recent[-1][0]-recent[0][0]<1 or recent[-1][0]!=q['at']
-                    or any(b[0]-a[0]>3 for a,b in zip(recent,recent[1:]))):
-                return wait('Leyendo el movimiento del contrato')
-            changes=[b[1]-a[1] for a,b in zip(recent,recent[1:])]
-            if (sum(x>0 for x in changes)<2 or last<0 or trend<=.6*sum(map(abs,changes))
-                    or room<=2*friction+noise or q['ask']-q['bid']>trend/2):
-                return wait('Esperando avance con margen tras comisiones')
-            if trend<=friction+noise*.5:
-                return wait('El avance todavía no cubre el coste de operar')
-            gate=s['reentry'].get(d)
-            if gate:
-                if gate['price']-gate['low']<gate['pullback'] or q['bid']<=gate['low']+noise or last<=0:
-                    return wait('Sin nueva entrada · esperando retroceso y recuperación')
-            if start+300-now<max(4,friction/max(.1,trend)*(tape[-1][0]-tape[max(0,len(tape)-6)][0])):
-                return wait('Poco tiempo para recuperar costes al ritmo actual')
-            if self.intent and abs(buy['avg']-self.intent['ref'])>max(noise*2,friction):
-                return wait('Cambio brusco de precio · reevaluando')
         margin=room-friction
-        if not self.intent or self.intent['direction']!=d or now-self.intent['at']>4:
-            self.intent=dict(direction=d,at=now,ref=q['ask'])
-            self.entryStatus='Verificando compra con el siguiente libro'
-            sig['status']=self.entryStatus
-            return
-        if q['at']<=self.intent['at']:
-            return
-        order=self.intent
+        if auto and margin<=0:
+            return wait('Sin margen después de costes')
+        order=dict(direction=d,at=now,ref=q['ask'])
         s['activePos']=dict(direction=d,slug=self.market['slug'],round=start,stopPct=0,
             mode='auto' if auto else 'configured',stopCents=0,entryCents=buy['avg'],
             targetCents='AUTO' if auto else s['takeProfitCents'],
