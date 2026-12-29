@@ -1960,10 +1960,11 @@ class PaperEngine:
 
     def try_entry(self,start,now):
         """
-        Scalper autónomo: el cerebro decide dirección, timing y precio ejecutable.
-        Sin tope de entradas por ronda ni techo/suelo de precio manual.
-        Solo requiere: bot en marcha, señal viva, liquidez y saldo.
-        Tras un cierre, el mismo ciclo puede reabrir de inmediato.
+        Scalper autónomo: el cerebro decide dirección, timing y si el precio
+        ejecutable ofrece margen suficiente (recorrido, comisiones, liquidez, riesgo).
+
+        Sin tope de entradas por ronda ni techo/suelo de precio fijado por el usuario.
+        Tras un cierre, el mismo ciclo puede reabrir de inmediato si el edge es válido.
         """
         s = self.state
         record = s.get('radarConfirmed') or {}
@@ -1976,12 +1977,10 @@ class PaperEngine:
             self.intent = None
 
         q = self.quotes.get(d, {}) if d else {}
-        # Importe por operación = % del capital asignado (única restricción de tamaño del usuario)
         stake = round(s['assignedCapital'] * s['stakePct'] / 100.0, 2)
         ask = q.get('ask', 100)
         bid = q.get('bid', -1)
 
-        # Fuerza firmada del cerebro
         strength = None
         sig = self.signal or {}
         for row in (sig.get('ind') or []):
@@ -2014,7 +2013,7 @@ class PaperEngine:
             status = 'Esperando cotización vigente'
         elif remaining <= 3:
             status = 'Ronda por finalizar'
-        elif not (isinstance(ask, (int, float)) and 3 < ask < 97):
+        elif not isinstance(ask, (int, float)) or not (0 < ask < 100):
             status = f'Sin precio ejecutable · ask {ask}'
         elif not 0 < stake <= self.available():
             status = 'Saldo insuficiente para la apuesta'
@@ -2023,23 +2022,79 @@ class PaperEngine:
         elif aligned is not None and aligned < 0.14:
             status = 'Impulso insuficiente para entrada'
         else:
-            # Edge neto estimado al ask actual (comisión incluida): solo entrar si hay margen
-            rate = self.market['rate']
-            # Coste unitario aproximado de ida (compra); salida se gestiona aparte
-            unit_fee_buy = rate * (ask / 100.0) * (1.0 - ask / 100.0)
-            # Si el bid ya está por debajo del ask con spread excesivo y score marginal, evitar
-            spread_c = (ask - bid) if isinstance(bid, (int, float)) and bid >= 0 else 99
-            if spread_c > 12 and score < 80:
+            rate = float(self.market['rate'] or 0)
+            spread_c = (ask - bid) if isinstance(bid, (int, float)) and bid >= 0 else 50.0
+
+            # --- Margen autónomo (no es un techo manual fijo) ---
+            # Recorrido potencial hasta resolución favorable ≈ (100 - ask) ¢
+            upside_c = max(0.0, 100.0 - float(ask))
+            # Coste round-trip aproximado en ¢ por contrato (fee compra + fee venta a mid plausible)
+            # fee ≈ rate * p * (1-p) en $ por $1 nocional → en ¢: 100 * rate * (p/100)*(1-p/100)
+            p = float(ask) / 100.0
+            fee_buy_c = 100.0 * rate * p * (1.0 - p)
+            # venta asumida cerca del ask actual o algo mejor; peor caso venta al bid
+            p_exit = max(0.01, min(0.99, (float(bid) if isinstance(bid, (int, float)) and bid > 0 else float(ask) * 0.9) / 100.0))
+            fee_sell_c = 100.0 * rate * p_exit * (1.0 - p_exit)
+            fee_rt_c = fee_buy_c + fee_sell_c
+            spread_cost_c = max(0.0, spread_c)
+
+            # Edge neto en ¢ si el contrato se resolviera a favor (techo teórico)
+            edge_resolve_c = upside_c - fee_buy_c
+            # Edge de scalp: recorrido plausible antes de fees/spread
+            # Con score alto se asume más recorrido usable; con poco tiempo, menos
+            conf = max(0.0, min(1.0, ((score or 50) - 50) / 50.0))
+            time_frac = max(0.0, min(1.0, remaining / 300.0))
+            # recorrido usable estimado (no predicción de cierre de ronda: tramo de impulso)
+            usable_upside_c = upside_c * (0.25 + 0.55 * conf) * (0.45 + 0.55 * time_frac)
+            if aligned is not None:
+                usable_upside_c *= max(0.35, min(1.15, 0.7 + aligned))
+
+            edge_scalp_c = usable_upside_c - fee_rt_c - 0.5 * spread_cost_c
+
+            # Riesgo: a asks muy altos el downside hasta 0 es casi el stake entero
+            # y el upside es mínimo → rechazar aunque haya señal
+            risk_reward = (upside_c / max(1.0, float(ask))) if ask > 0 else 0.0
+
+            # Liquidez: profundidad del ask
+            asks = q.get('asks') or []
+            depth = 0.0
+            try:
+                for lvl in asks[:5]:
+                    depth += float(lvl.get('size') or 0)
+            except Exception:
+                depth = 0.0
+            min_qty = float(self.market.get('minimum') or 1)
+
+            if upside_c < max(3.0, fee_rt_c * 2.5):
+                status = f'Sin margen · upside {upside_c:.1f}¢ tras fees'
+            elif edge_resolve_c < 2.0:
+                status = f'Margen de resolución insuficiente · {edge_resolve_c:.1f}¢'
+            elif edge_scalp_c < 1.2 and score < 88:
+                status = f'Edge de scalp bajo · {edge_scalp_c:.1f}¢'
+            elif risk_reward < 0.08 and score < 90:
+                # p.ej. ask 93+ → upside/ask muy pobre salvo señal extrema
+                status = f'Riesgo/recompensa pobre · RR {risk_reward:.3f}'
+            elif spread_c > 10 and score < 82:
                 status = f'Spread amplio {spread_c:.1f}¢ · esperando liquidez'
+            elif depth > 0 and depth < min_qty:
+                status = 'Profundidad insuficiente en el ask'
             else:
                 status = None
+                # adjuntar métricas al intent
+                edge_meta = dict(
+                    upside_c=round(upside_c, 2),
+                    edge_scalp_c=round(edge_scalp_c, 2),
+                    edge_resolve_c=round(edge_resolve_c, 2),
+                    fee_rt_c=round(fee_rt_c, 3),
+                    risk_reward=round(risk_reward, 4),
+                    spread_c=round(spread_c, 2),
+                )
 
         if status is not None:
             self.intent = None
             self.entryStatus = status
             return
 
-        # Intent inmediato: sin confirmación por timer; solo book no anterior al disparo
         if self.intent is None:
             self.intent = dict(
                 at=now,
@@ -2048,34 +2103,49 @@ class PaperEngine:
                 direction=d,
                 reason='SCALP',
                 strength=aligned,
+                edge=edge_meta,
             )
         order = self.intent
         if order['direction'] != d:
             self.intent = None
             self.entryStatus = 'Señal cambió · cancelando intent'
             return
-        # Book debe ser al menos tan reciente como el intent (evita fill fantasma)
         if q.get('at') is not None and q['at'] + 0.05 < order['at']:
             self.entryStatus = 'Esperando libro fresco'
             return
 
+        # Revalidar ask: si el precio empeoró tanto que ya no hay margen, abortar
+        live_ask = q.get('ask', ask)
+        if isinstance(live_ask, (int, float)) and live_ask > order['ref'] + max(2.0, 0.15 * (100 - order['ref'])):
+            self.intent = None
+            self.entryStatus = f'Ask se deterioró {order["ref"]:.1f}→{live_ask:.1f}¢'
+            return
+
         rate = self.market['rate']
-        # Sin techo de precio manual: toma liquidez hasta el stake, ask de mercado
-        fill = self.fill(q['asks'], rate, budget=stake, limit=96.5)
+        # Límite de fill = ask de mercado + holgura mínima de libro (no techo manual de usuario)
+        fill_cap = min(96.0, float(live_ask) + 1.5)
+        fill = self.fill(q['asks'], rate, budget=stake, limit=fill_cap)
         if not fill or fill['qty'] < self.market['minimum']:
             self.intent = None
             self.entryStatus = 'Sin liquidez suficiente o por debajo del mínimo'
             return
 
         avg = fill['avg']
-        entry_reason = order.get('reason') or 'SCALP'
-        # Motivo más preciso según contexto
+        # Rechazo final si el fill medio destruye el margen
+        upside_fill = 100.0 - avg
+        if upside_fill < 3.5:
+            self.intent = None
+            self.entryStatus = f'Fill sin margen · {avg:.1f}¢'
+            return
+
+        entry_reason = 'SCALP'
         if score >= 85 and aligned is not None and aligned >= 0.28:
             entry_reason = 'IMPULSE'
         elif remaining < 60:
             entry_reason = 'LATE_SCALP'
-        else:
-            entry_reason = 'SCALP'
+        em = order.get('edge') or {}
+        if em.get('edge_scalp_c', 0) >= 8 and score >= 75:
+            entry_reason = 'EDGE'
 
         s['activePos'] = dict(
             direction=d,
@@ -2084,7 +2154,6 @@ class PaperEngine:
             stopPct=s.get('stopLossPct') or 0,
             entryCents=avg,
             stopCents=(avg * (1 - s['stopLossPct'] / 100.0) if s.get('stopLossPct') else 0),
-            # TP fijo solo como techo suave opcional; la salida la manda el cerebro
             targetCents=s.get('takeProfitCents') or 99,
             stakeUsd=round(fill['gross'] + fill['fee'], 6),
             contracts=fill['qty'],
@@ -2100,14 +2169,16 @@ class PaperEngine:
             limit=None,
             budget=stake,
             entryReason=entry_reason,
+            edgeMeta=em,
             peakNet=None,
             peakCents=None,
         )
         s['entriesThisRound'] = s.get('entriesThisRound', 0) + 1
         self.intent = None
         self.save()
-        self.entryStatus = self.storageError or f'Compra {d} · {avg:.2f}¢ · {entry_reason}'
-
+        self.entryStatus = self.storageError or (
+            f'Compra {d} · {avg:.2f}¢ · {entry_reason} · edge {em.get("edge_scalp_c", "?")}¢'
+        )
     @staticmethod
     def clock(fmt):return datetime.datetime.now(ZoneInfo('America/New_York')).strftime(fmt)
 
@@ -2370,6 +2441,7 @@ class PaperEngine:
             senalAlCierre=order.get('sigDir') if order else None,
             fuerzaAlCierre=order.get('sigScore') if order else None,
             motivoEntrada=p.get('entryReason'),
+            edgeEntrada=p.get('edgeMeta'),
             volatilidadMark=order.get('volC') if order else None,
             velocidadMark=order.get('velC') if order else None,
             ruidoTolerado=order.get('noise') if order else None,
