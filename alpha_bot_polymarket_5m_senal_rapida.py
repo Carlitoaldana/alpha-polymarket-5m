@@ -547,39 +547,34 @@ HTML_APP = r"""<!DOCTYPE html>
         </div>
 
         <div class="grid grid-cols-2 lg:grid-cols-5 gap-2.5 font-mono-tech text-xs">
-          <!-- 1. OBI -->
           <div class="p-3 rounded-lg bg-[#090d12] border border-[#1d2730]">
-            <div class="flex justify-between text-[10px] text-[#94a3b8]"><span>OBI (5%)</span><span id="indObiVal" class="text-[#00e5a0] font-bold">--</span></div>
+            <div class="flex justify-between text-[10px] text-[#94a3b8]"><span>OBI</span><span id="indObiVal" class="text-[#00e5a0] font-bold">--</span></div>
             <div class="w-full h-1.5 rounded-full bg-[#13191e] mt-2 overflow-hidden">
-              <div id="indObiBar" class="h-full bg-[#00e5a0] transition-all duration-300" style="width: 62%;"></div>
+              <div id="indObiBar" class="h-full bg-[#00e5a0] transition-all duration-300" style="width: 0%;"></div>
             </div>
           </div>
-          <!-- 2. CVD -->
           <div class="p-3 rounded-lg bg-[#090d12] border border-[#1d2730]">
-            <div class="flex justify-between text-[10px] text-[#94a3b8]"><span>CVD 30s (30%)</span><span id="indCvdVal" class="text-[#00e5a0] font-bold">--</span></div>
+            <div class="flex justify-between text-[10px] text-[#94a3b8]"><span>CVD</span><span id="indCvdVal" class="text-[#00e5a0] font-bold">--</span></div>
             <div class="w-full h-1.5 rounded-full bg-[#13191e] mt-2 overflow-hidden">
-              <div id="indCvdBar" class="h-full bg-[#00e5a0] transition-all duration-300" style="width: 68%;"></div>
+              <div id="indCvdBar" class="h-full bg-[#00e5a0] transition-all duration-300" style="width: 0%;"></div>
             </div>
           </div>
-          <!-- 3. Momentum -->
           <div class="p-3 rounded-lg bg-[#090d12] border border-[#1d2730]">
-            <div class="flex justify-between text-[10px] text-[#94a3b8]"><span>VELOCIDAD (25%)</span><span id="indMomVal" class="text-[#00e5a0] font-bold">--</span></div>
+            <div class="flex justify-between text-[10px] text-[#94a3b8]"><span>MOMENTUM</span><span id="indMomVal" class="text-[#00e5a0] font-bold">--</span></div>
             <div class="w-full h-1.5 rounded-full bg-[#13191e] mt-2 overflow-hidden">
-              <div id="indMomBar" class="h-full bg-[#00e5a0] transition-all duration-300" style="width: 64%;"></div>
+              <div id="indMomBar" class="h-full bg-[#00e5a0] transition-all duration-300" style="width: 0%;"></div>
             </div>
           </div>
-          <!-- 4. Lag Polymarket -->
           <div class="p-3 rounded-lg bg-[#090d12] border border-[#1d2730]">
-            <div class="flex justify-between text-[10px] text-[#94a3b8]"><span>DISTANCIA AL TARGET (35%)</span><span id="indLagVal" class="text-[#ffb830] font-bold">--</span></div>
+            <div class="flex justify-between text-[10px] text-[#94a3b8]"><span>EDGE TARGET</span><span id="indEdgeVal" class="text-[#ffb830] font-bold">--</span></div>
             <div class="w-full h-1.5 rounded-full bg-[#13191e] mt-2 overflow-hidden">
-              <div id="indLagBar" class="h-full bg-[#ffb830] transition-all duration-300" style="width: 70%;"></div>
+              <div id="indEdgeBar" class="h-full bg-[#ffb830] transition-all duration-300" style="width: 0%;"></div>
             </div>
           </div>
-          <!-- 5. EMA 5/9 -->
-          <div class="p-3 rounded-lg bg-[#090d12] border border-[#1d2730] col-span-2 lg:col-span-1">
-            <div class="flex justify-between text-[10px] text-[#94a3b8]"><span>EMA 5/9 (5%)</span><span id="indEmaVal" class="text-[#00e5a0] font-bold">--</span></div>
+          <div class="p-3 rounded-lg bg-[#090d12] border border-[#1d2730]">
+            <div class="flex justify-between text-[10px] text-[#94a3b8]"><span>FUERZA</span><span id="indStrVal" class="text-[#00e5a0] font-bold">--</span></div>
             <div class="w-full h-1.5 rounded-full bg-[#13191e] mt-2 overflow-hidden">
-              <div id="indEmaBar" class="h-full bg-[#00e5a0] transition-all duration-300" style="width: 75%;"></div>
+              <div id="indStrBar" class="h-full bg-[#00e5a0] transition-all duration-300" style="width: 0%;"></div>
             </div>
           </div>
         </div>
@@ -938,7 +933,7 @@ HTML_APP = r"""<!DOCTYPE html>
         else{drawProgressArc(0,'UP');$('signalDir').textContent=f.signal.direction||'ESPERA';$('signalPercent').textContent='--';
         const tint=f.signal.direction==='UP'?'#00e5a0':f.signal.direction==='DOWN'?'#ff4d5a':'#94a3b8';
         document.documentElement.style.setProperty('--sig-primary',tint);$('signalPill').style.color=tint;}
-        $('brainDecisionBadge').textContent=f.signal.label;for(const [id,val,num] of f.signal.ind){$('ind'+id+'Val').textContent=val;$('ind'+id+'Bar').style.width=Math.min(100,Math.abs(num)*100)+'%';$('ind'+id+'Bar').style.background=num>=0?'#00e5a0':'#ff4d5a';$('ind'+id+'Val').style.color=num>=0?'#00e5a0':'#ff4d5a';}}else{drawProgressArc(0,'UP');$('signalDir').textContent='ESPERA';$('signalPercent').textContent='--';$('brainDecisionBadge').textContent=f.error||'Esperando datos';for(const id of ['Obi','Cvd','Mom','Ema','Lag']){$('ind'+id+'Val').textContent='--';$('ind'+id+'Bar').style.width='0%';}}
+        $('brainDecisionBadge').textContent=f.signal.label;for(const [id,val,num] of f.signal.ind){$('ind'+id+'Val').textContent=val;$('ind'+id+'Bar').style.width=Math.min(100,Math.abs(num)*100)+'%';$('ind'+id+'Bar').style.background=num>=0?'#00e5a0':'#ff4d5a';$('ind'+id+'Val').style.color=num>=0?'#00e5a0':'#ff4d5a';}}else{drawProgressArc(0,'UP');$('signalDir').textContent='ESPERA';$('signalPercent').textContent='--';$('brainDecisionBadge').textContent=f.error||'Esperando datos';for(const id of ['Obi','Cvd','Mom','Edge','Str']){$('ind'+id+'Val').textContent='--';$('ind'+id+'Bar').style.width='0%';}}
       if(activePos){if(f.positionFresh && f.mark)updateActivePosition(f.mark);else{resetPositionUI();$('posDistanceText').textContent='Esperando precio de venta';$('openPnlCardVal').textContent='--';$('openPnlCardSub').textContent='Sin cotización vigente';$('posTag').textContent='POSICIÓN ABIERTA · SIN COTIZACIÓN VIGENTE';$('livePriceDisplay').textContent='--¢';}}else{resetPositionUI();$('posTag').textContent='SIN POSICIÓN · ESCANEANDO';$('openPnlCardVal').textContent='$0.00';$('openPnlCardSub').textContent=(f.entryStatus||f.error||'Esperando señal del cerebro');$('livePriceDisplay').textContent='--¢';}
       if(f.notice&&f.notice!==window.lastNotice){window.lastNotice=f.notice;showToast(f.notice);}
     }
@@ -1501,15 +1496,16 @@ from collections import deque
 class PaperEngine:
     def __init__(self, feed):
         self.feed=feed; self.lock=threading.RLock(); self.trades=deque(); self.samples=deque(); self.bids={}; self.asks={}; self.candle={}; self.bookAt=self.tradeAt=self.polyAt=0; self.btc=0; self.quotes={}; self.market=None; self.signal=None; self.entryStatus='Conectando'; self.error='Conectando'; self.notice=''; self.storageError=''; self.seen=deque(maxlen=1000); self.obi_filtered=None; self.obi_at=0; self.ack=None
-        # Cerebro original: indicadores y pesos de anticipación (no detector de lado del target)
-        self.strength_ema=None; self.dir_confirm=0; self.last_candidate=None; self.last_confirmed_dir=None; self.pressure_ema=None
+        # Cerebro limpio V3 — estado mínimo por ronda
+        self.strength_ema=None
+        self.candidate=None
+        self.candidate_since=0
+        self.pressure_ema=None
         self.state=dict(history=[],accountCash=200.,assignedCapital=200.,metaBalance=300.,stakePct=5,maxEntriesPerRound=1,maxEntryPriceCents=55,takeProfitCents=80,stopLossPct=0,test500=True,activePos=None,roundNumber=0,botRunning=False,entriesThisRound=0,locked=None,pendingPositions=[])
         path=pathlib.Path(os.getenv('JC_DATA_DIR','data')) ; path.mkdir(parents=True,exist_ok=True)
         self.db=sqlite3.connect(path/'jc_paper_net_500_v1.sqlite3',check_same_thread=False); self.db.execute('CREATE TABLE IF NOT EXISTS state (id INTEGER PRIMARY KEY, payload TEXT NOT NULL)'); row=self.db.execute('SELECT payload FROM state WHERE id=1').fetchone()
         if row:self.state.update(json.loads(row[0]))
         self.intent=None
-        self.official_moves=deque()
-        self.view_side=None; self.view_round=None
         self.bootToken=secrets.token_hex(16)
         self.state["botRunning"]=False
         self.save()
@@ -1614,17 +1610,17 @@ class PaperEngine:
             self.polyAt=0
             self.error='Esperando datos de la nueva ronda'
             s.update(roundNumber=start,entriesThisRound=0,locked=None)
-            self.obi_filtered=None;self.obi_at=0
-            self.strength_ema=None;self.dir_confirm=0;self.last_candidate=None;self.last_confirmed_dir=None
-            s.pop('radarConfirmed',None)
-            self.official_moves.clear()
-            self.view_side=None; self.view_round=start
+            self.obi_filtered=None
+            self.obi_at=0
+            self.strength_ema=None
+            self.candidate=None
+            self.candidate_since=0
             self.pressure_ema=None
+            s.pop('radarConfirmed',None)
             self.trades=deque(x for x in self.trades if start<=x[0]<start+300)
             self.samples=deque(x for x in self.samples if start<=x[0]<start+300)
             self.candle={k:v for k,v in self.candle.items() if start<=10*k<start+300}
             if self.tradeAt<start:self.tradeAt=self.btc=0
-            self.reset_confirmation()
             changed=True
         if changed:self.save()
     def official_result(self, p):
@@ -1668,11 +1664,6 @@ class PaperEngine:
                 except Exception as exc:
                     log.warning('Liquidacion pendiente %s: %s',p.get('slug'),exc)
             time.sleep(10)
-    def reset_confirmation(self):
-        self.last_candidate=self.last_confirmed_dir=self.strength_ema=None
-        self.dir_confirm=0
-        self.confirm_tick=self.confirm_trade=0
-
     def cycle(self,start):
         self.rollover(start)
         s=self.state;now=time.time();f=self.feed.snapshot();pos=s['activePos']
@@ -1681,150 +1672,184 @@ class PaperEngine:
                 and 0<=now-self.polyAt<5 and pos['direction'] in self.quotes):
             self.handle_exit(pos,now)
         self.update_signal(start,now,f)
-        # Actualizar la fuerza con el target y el reloj aunque falte algún indicador.
-        # No se emite ni cambia una dirección mediante este cálculo.
-        if self.signal is None:
-            if self.state.get('radarConfirmed') is not None:
-                self.state['radarConfirmed']=None
-                self.save()
-        # Solo una señal vigente puede activar compras.
-        # La vigencia de los libros de ejecución se verifica en try_entry.
         self.try_entry(start,now)
 
-    @staticmethod
-    def closing_strength(base,side,start,now,f):
-        # Fuerza heurística, no probabilidad de liquidación calibrada.
-        # No usa el ASK/BID del contrato ni modifica la dirección del cerebro.
-        if side not in ('UP','DOWN') or base is None:
-            return None
-        left=start+300-now
-        o=f.get('oracle')
-        target=f.get('target')
-        if not (0<left<=300 and f.get('start')==start and o and target):
-            return None
-        age=now-o['timestamp']/1000
-        received_age=now-o.get('received_at',0)/1000
-        if not (start<=o['timestamp']/1000<start+300
-                and -2<=age<18 and -2<=received_age<5 and not f.get('tick_stuck')):
-            return None
-        base=max(50,min(99,base))
-        # La distancia favorable debe superar una escala que se reduce
-        # con el tiempo restante; se añade la edad del tick por prudencia.
-        advantage=(o['value']-target)*(1 if side=='UP' else -1)
-        scale=12+2.2*math.sqrt(left+max(0,age))
-        closing=50+49*(-math.expm1(-max(0,advantage)/scale))
-        # Transición continua, sin un minuto fijo de activación.
-        progress=1-left/300
-        weight=progress*progress*(3-2*progress)
-        score=base*(1-weight)+closing*weight
-        return max(50,min(99,math.floor(score+.5)))
-
-    def refresh_radar_strength(self,start,now,f):
-        record=self.state.get('radarConfirmed') or {}
-        if record.get('start')!=start or record.get('score') is None:
-            return
-        # Las versiones anteriores guardaban solo score; migrar sin inventarlo.
-        base=record.get('base_score',record['score'])
-        score=self.closing_strength(base,record['side'],start,now,f)
-        if score is None:
-            return  # conservar la última lectura cuando el oráculo no sea vigente
-        updated=dict(record,base_score=base,score=score)
-        if updated!=record:
-            self.state['radarConfirmed']=updated
-            self.save()
-
     def update_signal(self,start,now,f):
-        s=self.state
-        o=f['oracle']
-        # Libro de órdenes / muestras: independientes del lag del BTC para no apagar el radar
-        book_ok = now-self.bookAt<5 and now-self.tradeAt<5 and f['start']==start and f['target'] and len(self.samples)>1 and self.samples[0][0]<now-10 and len(self.candle)>=2 and self.bookAt>=start and start<=now<start+300
-        # No reiniciar el cerebro por un hueco corto de libro (evita apagar la señal sin causa)
-        if not book_ok:
-            self.reset_confirmation()
-            self.error=f['error'] or 'Esperando libro / muestras del mercado'
-            self.entryStatus=self.error
+        """
+        Cerebro V3 — limpio y adaptativo.
+
+        Tres componentes:
+          flow  = order book + CVD corto
+          mom   = velocidad de precio BTC (~15s)
+          edge  = distancia firmada al target oficial (pesa más al final)
+
+        Confirmación corta por tiempo (~1.4s). Una vez confirmada se mantiene
+        en la ronda; solo se voltea con fuerza opuesta clara y edge a favor.
+        Huecos breves de datos NO borran una señal ya confirmada.
+        Todo se resetea en el rollover de ronda.
+        """
+        s = self.state
+        o = f.get('oracle')
+        target = f.get('target')
+        clamp = lambda x: max(-1.0, min(1.0, float(x)))
+
+        book_ok = (
+            now - self.bookAt < 6
+            and now - self.tradeAt < 6
+            and f.get('start') == start
+            and target is not None
+            and len(self.samples) > 1
+            and self.bookAt >= start
+            and start <= now < start + 300
+        )
+
+        def keep_confirmed(status):
+            record = s.get('radarConfirmed') or {}
+            if record.get('start') == start and record.get('side'):
+                self.signal = dict(
+                    direction=record['side'],
+                    score=record.get('score'),
+                    label=f"{record['side']} · Fuerza {record.get('score', '--')}/100",
+                    ind=[],
+                    status=status,
+                )
+                return True
+            return False
+
+        if not o or not book_ok:
+            if not keep_confirmed('DATOS TEMPORALES'):
+                self.error = f.get('error') or ('Esperando libro / muestras' if not book_ok else 'Esperando precio oficial BTC')
+                self.entryStatus = self.error
             return
-        if not o:
-            self.reset_confirmation()
-            self.error=f['error'] or 'Esperando precio oficial BTC'
-            self.entryStatus=self.error
-            return
-        # Vigencia para recalcular el cerebro: TWAP 60s tiene lag natural entre publicaciones.
-        # No es desconexión. Solo se considera no vigente si el lag supera la banda del TWAP
-        # o el tick está atascado / el poll no refresca received_at.
+
         btc_age = now - o['timestamp'] / 1000
         recv_age = now - (o.get('received_at', 0) / 1000.0) if o.get('received_at') else 999
-        tick_stuck = bool(f.get('tick_stuck'))
         btc_fresh = (
-            -2 <= btc_age < min(12,(start+300-now)/2)
-            and recv_age < 5
-            and not tick_stuck
+            -2 <= btc_age < 18
+            and recv_age < 6
+            and not f.get('tick_stuck')
             and o['timestamp'] / 1000 >= start
         )
         if not btc_fresh:
-            self.reset_confirmation()
-            self.error=self.entryStatus='Esperando actualización de BTC'
+            if not keep_confirmed('ESPERANDO TICK BTC'):
+                self.error = self.entryStatus = 'Esperando actualización de BTC'
             return
-        clamp=lambda x:max(-1,min(1,x))
-        buy=sum(p*self.bids[p] for p in sorted(self.bids,reverse=True)[:10])
-        sell=sum(p*self.asks[p] for p in sorted(self.asks)[:10])
-        obi_raw=(buy-sell)/max(1,buy+sell)
-        # Filtro OBI corto (reacción a order flow; un poco más estable sin retrasar giros)
-        alpha_obi=1-math.exp(-max(0,now-self.obi_at)/6.0)
-        self.obi_filtered=obi_raw if self.obi_filtered is None or now-self.obi_at>12 else self.obi_filtered+alpha_obi*(obi_raw-self.obi_filtered)
-        self.obi_at=now
-        obi=self.obi_filtered
-        cvd=sum(v for t,v in self.trades if t>now-30)
-        flow=cvd/max(1,sum(abs(v) for t,v in self.trades if t>now-30))
-        past=next((p for t,p in self.samples if t>=now-18),self.samples[0][1])
-        mom=self.btc-past
-        def ema(n):
-            vals=[v for k,v in sorted(self.candle.items())];v=vals[0]
-            for x in vals:v+=(x-v)*2/(n+1)
-            return v
-        trend=ema(5)-ema(9)
-        dist=o['value']-f['target']
-        remaining=max(1,start+300-now)
-        # Evidencia contemporánea, simétrica y sin retener señales operables.
-        lag_term=clamp(dist/(12+math.sqrt(remaining)*2.2))
-        progress=1-remaining/300
-        w=0.30+0.40*progress
-        motion=0.40*clamp(mom/20)+0.30*flow+0.20*clamp(trend/15)+0.10*clamp(obi*2)
-        strength=w*lag_term+(1-w)*motion
-        side=1 if strength>0 else -1
-        support=sum(side*x>0 for x in (mom,flow,trend))
-        # La ventaja oficial y el impulso deben respaldar la misma dirección.
-        # El margen se adapta al reloj, sin bloquear un minuto completo.
-        margin=2+0.35*math.sqrt(remaining)
-        candidate=('UP' if side>0 else 'DOWN') if (
-            abs(strength)>=0.16 and side*dist>=margin and
-            (support>=2 or (side*lag_term>=0.65 and side*motion>=-0.08))
-            and side*motion>=-0.12) else None
-        direction=None
-        tick=o['timestamp']
-        if candidate is None:
-            self.reset_confirmation()
-        elif candidate!=self.last_candidate:
-            self.last_candidate=candidate
-            self.dir_confirm=1
-            self.confirm_tick=tick
-            self.confirm_trade=self.tradeAt
-        elif tick>self.confirm_tick and self.tradeAt>self.confirm_trade:
-            self.dir_confirm=2
-        if candidate and self.dir_confirm>=2:
-            direction=candidate
-        score=min(99,round(50+50*abs(strength))) if direction else None
-        record=dict(start=start,side=direction,score=score,base_score=score) if direction else None
-        if s.get('radarConfirmed')!=record:
-            s['radarConfirmed']=record
-            self.save()
-        self.signal=dict(direction=direction,score=score,
-            label=f'{direction} · Fuerza {score}/100' if direction else 'Esperando evidencia vigente',ind=[
-            ['Obi',f'{50+50*obi:.1f}% BIDS',obi],
-            ['Cvd',f'${cvd:.0f}',flow],
-            ['Mom',f'{mom:.2f}$',clamp(mom/20)],
-            ['Ema','ALCISTA' if trend>=0 else 'BAJISTA',clamp(trend/15)],
-            ['Lag',f'{dist:.2f}$',lag_term]])
+
+        # --- Indicadores solo de la ronda actual ---
+        buy = sum(p * self.bids[p] for p in sorted(self.bids, reverse=True)[:10])
+        sell = sum(p * self.asks[p] for p in sorted(self.asks)[:10])
+        obi_raw = (buy - sell) / max(1.0, buy + sell)
+        alpha_obi = 1 - math.exp(-max(0.0, now - self.obi_at) / 5.0)
+        if self.obi_filtered is None or now - self.obi_at > 10:
+            self.obi_filtered = obi_raw
+        else:
+            self.obi_filtered += alpha_obi * (obi_raw - self.obi_filtered)
+        self.obi_at = now
+        obi = self.obi_filtered
+
+        cvd = sum(v for t, v in self.trades if t > now - 25)
+        vol = sum(abs(v) for t, v in self.trades if t > now - 25)
+        flow = cvd / max(1.0, vol)
+
+        past = next((p for t, p in self.samples if t >= now - 15), self.samples[0][1])
+        mom = self.btc - past
+
+        dist = float(o['value']) - float(target)
+        remaining = max(1.0, start + 300 - now)
+        scale = 8.0 + 18.0 * (remaining / 300.0)
+        edge = clamp(dist / scale)
+
+        # Pesos adaptativos: flujo al inicio, edge al final
+        t = max(0.0, min(1.0, (300.0 - remaining) / 280.0))
+        w_flow = 0.38 - 0.18 * t
+        w_mom = 0.27 - 0.10 * t
+        w_edge = 0.35 + 0.28 * t
+        wsum = w_flow + w_mom + w_edge
+        w_flow, w_mom, w_edge = w_flow / wsum, w_mom / wsum, w_edge / wsum
+
+        raw = (
+            w_flow * clamp(0.55 * flow + 0.45 * clamp(obi * 2.0))
+            + w_mom * clamp(mom / 20.0)
+            + w_edge * edge
+        )
+
+        if self.strength_ema is None:
+            self.strength_ema = raw
+        else:
+            alpha = 0.28 if abs(raw) > 0.25 else 0.16
+            self.strength_ema += alpha * (raw - self.strength_ema)
+        strength = self.strength_ema
+
+        ENTER, HOLD, FLIP = 0.13, 0.08, 0.26
+        record = s.get('radarConfirmed') or {}
+        confirmed = record['side'] if record.get('start') == start else None
+
+        if abs(strength) >= ENTER:
+            cand = 'UP' if strength > 0 else 'DOWN'
+        elif confirmed and abs(strength) >= HOLD:
+            if (confirmed == 'UP' and strength >= -HOLD) or (confirmed == 'DOWN' and strength <= HOLD):
+                cand = confirmed
+            else:
+                cand = None
+        else:
+            cand = None
+
+        direction = None
+        if cand is None:
+            self.candidate = None
+            self.candidate_since = 0
+        elif cand != self.candidate:
+            self.candidate = cand
+            self.candidate_since = now
+        else:
+            if now - self.candidate_since >= 1.4:
+                direction = cand
+
+        if confirmed and cand == confirmed:
+            direction = confirmed
+
+        if confirmed and direction and direction != confirmed:
+            flip_ok = (
+                abs(strength) >= FLIP
+                and ((direction == 'UP' and dist > 3) or (direction == 'DOWN' and dist < -3))
+            )
+            if not flip_ok:
+                direction = confirmed
+                self.candidate = confirmed
+                self.candidate_since = now - 2
+
+        if not direction and confirmed:
+            direction = confirmed
+
+        score = None
+        if direction:
+            signed = strength if direction == 'UP' else -strength
+            score = max(52, min(99, int(50 + 48 * max(0.0, signed) + 0.5)))
+
+        if direction and score is not None:
+            new_rec = dict(start=start, side=direction, score=score)
+            if s.get('radarConfirmed') != new_rec:
+                s['radarConfirmed'] = new_rec
+                self.save()
+
+        d = direction
+        sc = score
+        label = f"{d} · Fuerza {sc}/100" if d else "Esperando señal del cerebro"
+        self.signal = dict(
+            direction=d,
+            score=sc,
+            label=label,
+            ind=[
+                ['Obi', f'{50 + 50 * obi:.0f}% BIDS', obi],
+                ['Cvd', f'${cvd:.0f}', flow],
+                ['Mom', f'{mom:+.1f}$', clamp(mom / 20.0)],
+                ['Edge', f'{dist:+.1f}$', edge],
+                ['Str', f'{strength:+.2f}', strength],
+            ],
+        )
+        if not d:
+            self.entryStatus = 'Esperando señal del cerebro'
+
     @staticmethod
     def terms(m):
         if m.get('feesEnabled') is False:
@@ -1880,8 +1905,8 @@ class PaperEngine:
 
     def try_entry(self,start,now):
         s=self.state;record=s.get('radarConfirmed') or {}
-        d=self.signal.get('direction') if self.signal and record.get('start')==start else None
-        score=self.signal.get('score') if d else None
+        d=record.get('side') if record.get('start')==start else None
+        score=record.get('score') if d else None
         if score is None:d=None
         s['locked']=s['activePos']['direction'] if s['activePos'] else d
         if self.intent and self.intent['direction']!=d:self.intent=None
