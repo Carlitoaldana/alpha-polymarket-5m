@@ -1110,7 +1110,7 @@ HTML_APP = r"""<!DOCTYPE html>
     }
     function renderRoundHistory(){
       const total=roundHistoryData.length,wins=roundHistoryData.filter(r=>r.resultado==='GANADA').length;
-      const reasons={'TP':'Take Profit','SL':'Stop Loss','SL (deslizamiento)':'Stop Loss','MANUAL':'Cierre manual','EXPIRE_WIN':'Liquidación oficial','EXPIRE_LOSS':'Liquidación oficial','TRAIL':'Trail ganancia','REV':'Reversión','EXHAUST':'Agotamiento','MISTAKE':'Tesis rota'};
+      const reasons={'TP':'Take Profit','SL':'Stop Loss','SL (deslizamiento)':'Stop Loss','MANUAL':'Cierre manual','EXPIRE_WIN':'Liquidación oficial','EXPIRE_LOSS':'Liquidación oficial','TRAIL':'Trail ganancia','REV':'Reversión','EXHAUST':'Agotamiento','MISTAKE':'Tesis rota','DEFENSE':'Corte de pérdida'};
       $('roundHistoryBody').innerHTML=roundHistoryData.slice(0,historyLimit).map(r=>`<article class="rounded-xl border border-[#26343d] bg-[#0b1014] px-3 py-2 flex items-center justify-between gap-2">
         <div class="min-w-0 flex-1"><div class="text-xs font-bold text-[#f1f5f9]">BTC · <span style="color:${r.senal==='UP'?'#00e5a0':'#ff4d5a'}">${r.senal}</span> · ${reasons[r.motivo]||r.motivo}</div>
         <div class="text-[11px] text-[#94a3b8] mt-1">${cents(r.entry)} → ${cents(r.exit)} · ${r.fecha||''} ${r.cierre||r.hora} · Comisión $${r.comisiones.toFixed(3)}</div></div>
@@ -2503,7 +2503,7 @@ class PaperEngine:
         o = f.get('oracle') or {}
         btc = o.get('value')
         dist_target = None
-        if target is not None and btc is not None:
+        if f.get('start') == start and target is not None and btc is not None:
             dist_target = float(btc) - float(target)
             # positivo = BTC por encima del target (favorece UP)
 
@@ -2641,6 +2641,15 @@ class PaperEngine:
                 if giveback >= 0.45 * peak_net and giveback_c >= noise_floor:
                     reason = 'TRAIL'
 
+        # Auto: defensa independiente del ruido y del stop manual.
+        # Un giro débil por sí solo no basta; una pérdida grave sí.
+        if mode == 'auto' and reason not in ('TP', 'SL'):
+            loss_frac = max(0.0, -est_net / stake)
+            signed_dist = None if dist_target is None else (dist_target if p['direction'] == 'UP' else -dist_target)
+            opposite = sig_dir in ('UP', 'DOWN') and sig_dir != p['direction'] and not sig.get('status')
+            if loss_frac >= 0.20 or (loss_frac >= 0.10 and opposite and signed_dist is not None and signed_dist < 0):
+                reason = 'DEFENSE'
+
         detail = dict(
             peakNet=round(peak_net, 4) if peak_net is not None else None,
             estNet=round(est_net, 4),
@@ -2653,6 +2662,9 @@ class PaperEngine:
             remaining=round(remaining, 1),
         )
 
+        # Una orden TP pendiente no debe impedir una salida defensiva.
+        if mode == 'auto' and reason in ('DEFENSE', 'SL', 'MISTAKE', 'REV') and (p.get('sell') or {}).get('reason') == 'TP':
+            p.pop('sell', None)
         if not p.get('sell'):
             if reason:
                 p['sell'] = dict(reason=reason, at=now, ref=cur, **detail)
