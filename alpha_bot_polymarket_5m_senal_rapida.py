@@ -1418,7 +1418,7 @@ class OfficialFeed:
 def get_feed():
     return OfficialFeed()
 @st.cache_resource
-def get_net_component(version='85_completa_ui'):
+def get_net_component(version='87_proteccion_btc'):
     folder=pathlib.Path(tempfile.mkdtemp(prefix='jc_edge_'))
     (folder/'index.html').write_text(HTML_APP,encoding='utf-8')
     return components.declare_component('jc_edge_net',path=str(folder))
@@ -1644,8 +1644,10 @@ class PaperEngine:
         now=time.time()
         self.error=''
         p=self.state['activePos']
+        f={}
         try:
-            self.update_signal(start,now,self.feed.snapshot())
+            f=self.feed.snapshot()
+            self.update_signal(start,now,f)
         except (KeyError,TypeError,ValueError,ArithmeticError):
             self.reset_signal()
             self.entryStatus='Datos incompletos · sin nuevas compras'
@@ -1653,7 +1655,7 @@ class PaperEngine:
                 and 0<=now-self.polyAt<5):
             self.observe_books(now)
             if p:
-                self.handle_exit(p,now)
+                self.handle_exit(p,now,f)
         if not p:
             self.try_entry(start,now)
     def update_signal(self,start,now,f):
@@ -1964,7 +1966,34 @@ class PaperEngine:
             else:hi=mid
         return round(100*hi,3)
 
-    def handle_exit(self,p,now):
+    def exit_btc_context(self,p,now,f):
+        # Usar el precio oficial de esta ronda, independientemente de la señal.
+        o=(f or {}).get('oracle') or {}
+        target=(f or {}).get('target')
+        ts=(o.get('timestamp') or 0)/1000
+        received=(o.get('received_at') or 0)/1000
+        left=p['round']+300-now
+        if (not f or f.get('start')!=p['round'] or f.get('tick_stuck')
+                or not target or not o.get('value') or not p['round']<=ts<p['round']+300
+                or not -1<=now-ts<18 or not -1<=now-received<5 or left<=0):
+            return None
+        sign=1 if p['direction']=='UP' else -1
+        margin=sign*(float(o['value'])-float(target))
+        if ts>p.get('exitBtcAt',0):
+            prev=p.get('exitBtcMargin')
+            p['exitBtcFalling']=prev is not None and margin<prev
+            p['exitBtcAt']=ts
+            p['exitBtcMargin']=margin
+        # Las variaciones recientes de BTC estiman cuánto puede cambiar antes
+        # del cierre. No se mezcla el nivel de Coinbase con el target oficial.
+        series=list({int(t):v for t,v in getattr(self,'samples',[]) if t>=max(p['round'],now-20)}.values())
+        steps=sorted(abs(b-a) for a,b in zip(series,series[1:]))
+        scale=max(1.,steps[len(steps)//2]) if steps else 1.
+        uncertainty=scale*math.sqrt(max(1.,left/5.))
+        return dict(margin=margin,weakening=(margin<=0 or
+                    (margin<=uncertainty and p.get('exitBtcFalling',False))))
+
+    def handle_exit(self,p,now,f=None):
         q=self.quotes[p['direction']]
         if not 0<=now-q['at']<5 or q['at']<p['opened']:
             return
@@ -2027,12 +2056,16 @@ class PaperEngine:
             noise,trend,last=self.movement(direction)
             left=p['round']+300-now
             spread=max(0,q['ask']-q['bid'])
-            aligned=sig.get('confirmed') and sig.get('direction')==direction
-            reversed_side=sig.get('ready') and sig.get('direction')!=direction
-            # El retroceso se mide en centavos por contrato sobre el neto realizable.
+            # La ganancia neta ya descuenta la entrada y la salida.
             draw=100*(p['peakNet']-net)/p['contracts']
-            strength=((sig.get('score') or 50)-50)/50 if aligned else 0
-            tolerance=max(.1,spread*.5,noise)*(1+strength)*min(1,.45+left/60)
+            peak_c=max(0.,100*p['peakNet']/p['contracts'])
+            tolerance=max(.1,spread,2*noise,.25*peak_c)
+            ctx=self.exit_btc_context(p,now,f)
+            # Si no hay BTC vigente, proteger una ganancia importante frente a
+            # una caída significativa del contrato, no frente a un tick aislado.
+            fees=p['buyFee']+sale['fee']
+            contract_risk=(p['peakNet']>fees and last<=0 and
+                           draw>=max(2*tolerance,.35*peak_c))
             reason=None
             if net<=0:
                 p['decision']='Mantener · la venta no cubre inversión y comisiones'
@@ -2042,14 +2075,14 @@ class PaperEngine:
                 reason='TIME'
             elif 100-cur<=max(.1,min(2,2*spread),min(3,noise*.6)):
                 reason='ROOM'
-            elif reversed_side:
-                reason='REV'
-            elif draw>=tolerance and last<=0 and (order or trend<=0 or draw>=2*tolerance or last<=-tolerance or not aligned):
+            elif ctx is not None and ctx['weakening'] and draw>=tolerance:
                 reason='TRAIL'
-            elif not aligned and last<0 and trend<0 and draw>=tolerance*.5:
-                reason='EXHAUST'
+            elif ctx is None and contract_risk:
+                reason='TRAIL'
+            elif ctx is not None and ctx['margin']>0 and not ctx['weakening']:
+                p['decision']='Mantener · BTC sigue a favor'
             else:
-                p['decision']='Mantener · sigue el impulso' if aligned and trend>0 else 'Mantener · evaluando retroceso'
+                p['decision']='Mantener · evaluando precio y tiempo'
             # Exigir que la causa siga vigente al simular el siguiente libro.
             if not reason:
                 if order:
@@ -2057,7 +2090,7 @@ class PaperEngine:
                     self.save()
                 return
             p['decision']={'TP':'Objetivo configurado alcanzado','TIME':'Fin de ronda próximo','REV':'Giro confirmado','ROOM':'Escaso margen restante',
-                           'TRAIL':'Retroceso superior al ruido','EXHAUST':'Impulso agotado'}[reason]
+                           'TRAIL':'Protección de ganancias','EXHAUST':'Impulso agotado'}[reason]
             if not order:
                 p['sell']=dict(reason=reason,at=now,ref=cur,peakNet=p['peakNet'],estNet=net,
                                sigDir=sig.get('direction'),sigScore=sig.get('score'),
@@ -2259,7 +2292,7 @@ class PaperEngine:
                 positionFresh=bool(p and books_ok and p['slug']==self.market['slug'])
             )
 @st.cache_resource
-def get_net_engine(version='85_completa_ui'):
+def get_net_engine(version='87_proteccion_btc'):
     return PaperEngine(get_feed())
 engine=get_net_engine()
 payload=engine.snapshot()
