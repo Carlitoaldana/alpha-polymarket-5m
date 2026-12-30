@@ -616,7 +616,7 @@ HTML_APP = r"""<!DOCTYPE html>
         </div>
         <div class="divide-y divide-[#253039] border-t border-[#253039]">
           <label class="flex items-center justify-between gap-3 py-5" for="cfgBrainEnabled">
-            <span class="font-semibold">Cerebro automático<small id="modeText" class="block mt-1 text-[#ffb830]">El bot decide la compra y la salida</small></span>
+            <span class="font-semibold">Cerebro automático<small id="modeText" class="block mt-1 text-[#ffb830]">Salida por precio y tiempo · ignora cambios de señal</small></span>
             <input id="cfgBrainEnabled" type="checkbox" role="switch" checked onchange="showMode()"
               style="appearance:none;width:52px;height:30px;flex-shrink:0;border-radius:20px;cursor:pointer">
           </label>
@@ -1022,7 +1022,7 @@ HTML_APP = r"""<!DOCTYPE html>
     function showMode(){
       const auto=$('cfgBrainEnabled').checked;
       $('customOrders').hidden=auto;
-      $('modeText').textContent=auto?'El bot decide la compra y la salida':'Compras configuradas · tú eliges los límites';
+      $('modeText').textContent=auto?'Salida por precio y tiempo · ignora cambios de señal':'Compras configuradas · tú eliges los límites';
     }
     function previewPurchase(){
       const pct=Number($('cfgStakePct').value);
@@ -1944,12 +1944,9 @@ class PaperEngine:
             noise,trend,last=self.movement(direction)
             left=p['round']+300-now
             spread=max(0,q['ask']-q['bid'])
-            aligned=sig.get('confirmed') and sig.get('direction')==direction
-            reversed_side=sig.get('ready') and sig.get('direction')!=direction
-            # El retroceso se mide en centavos por contrato sobre el neto realizable.
+            # Solo precio realizable y costes. La señal se registra para auditoría.
             draw=100*(p['peakNet']-net)/p['contracts']
-            strength=((sig.get('score') or 50)-50)/50 if aligned else 0
-            tolerance=max(.1,spread*.5,noise)*(1+strength)*min(1,.45+left/60)
+            tolerance=max(.1,2*spread,2*noise,35*p['peakNet']/p['contracts'])
             reason=None
             if net<=0:
                 p['decision']='Mantener · la venta no cubre inversión y comisiones'
@@ -1959,22 +1956,18 @@ class PaperEngine:
                 reason='TIME'
             elif 100-cur<=max(.1,min(2,2*spread),min(3,noise*.6)):
                 reason='ROOM'
-            elif reversed_side:
-                reason='REV'
-            elif draw>=tolerance and last<=0 and (order or trend<=0 or draw>=2*tolerance or last<=-tolerance or not aligned):
+            elif draw>=tolerance:
                 reason='TRAIL'
-            elif not aligned and last<0 and trend<0 and draw>=tolerance*.5:
-                reason='EXHAUST'
             else:
-                p['decision']='Mantener · sigue el impulso' if aligned and trend>0 else 'Mantener · evaluando retroceso'
+                p['decision']='Mantener · retroceso por debajo del umbral'
             # Exigir que la causa siga vigente al simular el siguiente libro.
             if not reason:
                 if order:
                     p.pop('sell')
                     self.save()
                 return
-            p['decision']={'TP':'Objetivo configurado alcanzado','TIME':'Fin de ronda próximo','REV':'Giro confirmado','ROOM':'Escaso margen restante',
-                           'TRAIL':'Retroceso superior al ruido','EXHAUST':'Impulso agotado'}[reason]
+            p['decision']={'TP':'Objetivo configurado alcanzado','TIME':'Fin de ronda próximo','ROOM':'Escaso margen restante',
+                           'TRAIL':'Retroceso superior al ruido'}[reason]
             if not order:
                 p['sell']=dict(reason=reason,at=now,ref=cur,peakNet=p['peakNet'],estNet=net,
                                sigDir=sig.get('direction'),sigScore=sig.get('score'),
