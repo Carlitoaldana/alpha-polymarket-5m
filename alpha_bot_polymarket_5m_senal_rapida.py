@@ -1418,7 +1418,7 @@ class OfficialFeed:
 def get_feed():
     return OfficialFeed()
 @st.cache_resource
-def get_net_component(version='87_proteccion_btc'):
+def get_net_component(version='90_importe_configurado'):
     folder=pathlib.Path(tempfile.mkdtemp(prefix='jc_edge_'))
     (folder/'index.html').write_text(HTML_APP,encoding='utf-8')
     return components.declare_component('jc_edge_net',path=str(folder))
@@ -1458,7 +1458,9 @@ class PaperEngine:
                 p.pop('sell',None)
         self.intent=None
         self.bootToken=secrets.token_hex(16)
-        self.state["botRunning"]=False
+        # Restaurar solo la orden de iniciar que el usuario ya guardó.
+        # Una instalación nueva o pausada sigue pausada.
+        self.state["botRunning"]=self.state.get("botRunning") is True
         self.save()
         threading.Thread(target=self.coinbase,daemon=True).start();threading.Thread(target=self.loop,daemon=True).start();threading.Thread(target=self.settlement_loop,daemon=True).start()
     def save(self):
@@ -1521,7 +1523,7 @@ class PaperEngine:
                     ids=dict(zip([x.upper() for x in self.parse(m['outcomes'])],self.parse(m['clobTokenIds'])))
                     if m.get('slug')!=slug or set(ids)!={'UP','DOWN'}:raise ValueError('Mercado inválido')
                     rate=self.terms(m)
-                    with self.lock:self.market=dict(slug=slug,ids=ids,rate=rate,minimum=float(m['orderMinSize']));self.polyAt=0
+                    with self.lock:self.market=dict(slug=slug,ids=ids,rate=rate);self.polyAt=0
                 tasks={d:pool.submit(self.get,'https://clob.polymarket.com/book',token_id=t) for d,t in self.market['ids'].items()}
                 fetched={}
                 for d,task in tasks.items():
@@ -1636,6 +1638,7 @@ class PaperEngine:
         self.radar_side=self.turn_at=None
         self.side = self.candidate = None
         self.since = self.last_sample = self.supported_at = 0
+        self.last_oracle = None
         self.smoothed = 0.
         self.signal = self.intent = None
         self.pressure_ema = None
@@ -1665,7 +1668,7 @@ class PaperEngine:
         ts=o.get('timestamp',0)/1000
         left=start+300-now
         if not (f.get('start')==start and target and o.get('value') and
-                start<=ts<start+300 and -1<=now-ts<min(18,left/2) and
+                start<=ts<start+300 and -1<=now-ts<18 and
                 -1<=now-o.get('received_at',0)/1000<5 and not f.get('tick_stuck')
                 and start<=self.tradeAt<=now+1 and now-self.tradeAt<4
                 and start<=self.bookAt<=now and now-self.bookAt<5
@@ -1678,13 +1681,13 @@ class PaperEngine:
             self.reference=float(target)
         if self.last_sample and self.tradeAt-self.last_sample>4:
             self.reset_signal()
-        if self.tradeAt==self.last_sample:
-            # Un tick repetido no confirma un giro ni autoriza una compra.
-            if self.signal:
-                self.signal['ready']=False
-                self.signal['status']='Esperando otro movimiento de BTC'
+        oracle_tick=(ts,float(o['value']))
+        if self.tradeAt==self.last_sample and self.last_oracle==oracle_tick and self.signal:
+            # Una lectura vigente sigue siendo válida hasta recibir otra.
+            self.signal['oracleAge']=now-ts
             return
         self.last_sample=self.tradeAt
+        self.last_oracle=oracle_tick
         dist=float(o['value'])-float(target)
         # Comparar cambios del spot, nunca su nivel absoluto con el target.
         prices={int(t):v for t,v in self.samples if t>=max(start,now-25)}
@@ -1709,54 +1712,15 @@ class PaperEngine:
         strength=self.smoothed
         side='UP' if strength>0 else 'DOWN'
         score=min(99,round(50+50*abs(strength)))
-        reversing=self.side and self.side!=side
-        # Más exigente cuando los flujos se contradicen o el precio cruza el objetivo.
-        disagreement=abs(momentum-cvd)/2
-        # Umbral más bajo → más entradas (antes: 61 + 6*dis + 5*(1-dist) + 5 si giro)
-        threshold=52+round(4*disagreement+3*(1-abs(distance)))+(3 if reversing else 0)
-        aligned=dist*strength>0 and raw*strength>0
-        sign=1 if side=='UP' else -1
-        path=sum(steps[-8:])
-        recent=series[-1]-series[max(0,len(series)-4)]
-        # Continuidad menos exigente: menos ticks, menos subidas, CVD/OBI/distancia más blandos
-        rising=sum(sign*(b-a)>0 for a,b in list(zip(series,series[1:]))[-8:])
-        coherent=(len(series)>=4 and rising>=2 and sign*recent>0
-                  and sign*delta>max(scale*.7,.40*path) and sign*cvd>.05
-                  and sign*obi>-0.05 and sign*distance>.12)
-        # Score mínimo bajado de 70 → 58
-        strong=aligned and score>=max(58,threshold)
-        eligible=strong and coherent
-        if eligible and side!=self.side:
-            if self.candidate!=side or now-self.since>3:
-                self.candidate,self.since=side,now
-            # Confirmación más rápida (antes 2s giro / 1s normal)
-            elif now-self.since >= (1 if reversing else 0.6):
-                self.side=side
-                self.candidate=None
-        else:
-            self.candidate=None
-        ready=eligible and self.side==side
-        if ready:
-            self.supported_at=now
-        elif now-self.supported_at>5 and not self.candidate:
-            self.side=None
+        # Los indicadores aportan al resultado ponderado; ninguno tiene veto.
+        # No se exige unanimidad, continuidad adicional ni segundos de espera.
+        strong=score>=58
+        self.side=side if strong else None
+        self.candidate=None
+        ready=strong
+        if ready:self.supported_at=now
         radar=self.radar_reading(now,strength,ready)
-        if ready:
-            status=''
-        elif eligible:
-            status='Confirmando giro' if reversing else 'Confirmando dirección'
-        elif sign*distance<=.12:
-            status='BTC cerca del objetivo o en dirección contraria'
-        elif not aligned:
-            status='El impulso y la dirección aún no coinciden'
-        elif score<max(58,threshold):
-            status=f'Fuerza {score}/100 · entrada desde {max(58,threshold)}/100'
-        elif len(series)<4 or rising<2 or sign*recent<=0 or sign*delta<=max(scale*.7,.40*path):
-            status='Movimiento de BTC sin continuidad'
-        elif sign*cvd<=.05:
-            status='El volumen no confirma la dirección'
-        else:
-            status='El libro no confirma la dirección'
+        status='' if ready else f'Fuerza {score}/100 · entrada desde 58/100'
         self.signal=dict(direction=self.side,score=score if ready else None,ready=ready,
             status=status if ready else 'Sin compra · '+status,radar=radar,
             reference=float(target),oraclePrice=float(o['value']),oracleAge=now-ts,confirmed=bool(strong and self.side==side),
@@ -1863,24 +1827,18 @@ class PaperEngine:
             return wait('Límite de compras de esta ronda alcanzado')
         if not sig.get('ready'):
             return wait(sig.get('status') or self.entryStatus)
-        if sig['oracleAge']>min(14,(start+300-now)/3):
-            return wait('Precio oficial atrasado para abrir posición')
-
         if start+300-now<=2:
             return wait('Ronda por finalizar')
+        if sig['oracleAge']>=start+300-now:
+            return wait('Precio oficial atrasado para abrir posición')
         if not self.market or self.market['slug']!=f'btc-updown-5m-{start}' or not 0<=now-self.polyAt<5:
             return wait('Esperando libro de la ronda')
-        q=self.quotes[d]
-        if not 0<=now-self.polyAt<2.5 or not 0<=now-q['at']<2.5:
-            return wait('Esperando cotizaciones recientes')
-        opposite=self.quotes['DOWN' if d=='UP' else 'UP']
-        if q['ask']<=0 or opposite['bid']<=0 or opposite['ask']>=100:
+        q=self.quotes.get(d)
+        if not q or not 0<=now-q['at']<5:
+            return wait('Esperando cotización vigente')
+        if not 0<q['ask']<100 or not 0<q['bid']<=q['ask']:
             return wait('Libro incompleto · sin compra')
-        if auto and opposite['bid']-q['ask']>35:
-            return wait('El contrato contrario domina el mercado')
-        if abs(q['at']-opposite['at'])>2.5:
-            return wait('Libros desincronizados')
-        limit=q['ask'] if auto else s['maxEntryPriceCents']
+        limit=100 if auto else s['maxEntryPriceCents']
         if q['ask']>limit:
             return wait(f'{d} a {q["ask"]:.2f}¢ · límite {limit}¢')
         budget=self.purchase_amount(s['tradingCapital'],s['stakePct'])
@@ -1889,8 +1847,10 @@ class PaperEngine:
 
         rate=self.market['rate']
         buy=self.fill(q['asks'],rate,budget=budget,limit=limit)
-        if not buy or buy['qty']<self.market['minimum']:
-            return wait('Revisando liquidez y tamaño mínimo')
+        if not buy:
+            return wait('Liquidez insuficiente para la compra')
+        # PAPER: respetar el presupuesto configurado sin exigir una cantidad
+        # mínima de contratos ni elevar el importe de la compra.
         qty=buy['qty']
         cost=round(buy['gross']+buy['fee'],6)
         resale=self.fill(q['bids'],rate,quantity=qty)
@@ -1898,40 +1858,14 @@ class PaperEngine:
             return wait('Esperando profundidad para vender la posición completa')
         friction=max(0,100*(cost-resale['gross']+resale['fee'])/qty)
         room=100*(qty-cost)/qty
-        if auto:
-            noise,trend,last=self.movement(d)
-            tape=self.tape[d]
-            recent=list(tape)[-6:]
-            # Menos exigente con el tape del contrato
-            if (len(recent)<3 or recent[-1][0]-recent[0][0]<0.6 or recent[-1][0]!=q['at']
-                    or any(b[0]-a[0]>4 for a,b in zip(recent,recent[1:]))):
-                return wait('Leyendo el movimiento del contrato')
-            changes=[b[1]-a[1] for a,b in zip(recent,recent[1:])]
-            # Acepta menos avance y menos margen tras comisiones
-            if (sum(x>0 for x in changes)<1 or last<0 or trend<=.35*sum(map(abs,changes))
-                    or room<=1.2*friction+noise*0.7 or q['ask']-q['bid']>max(trend,0.3)):
-                return wait('Esperando avance con margen tras comisiones')
-            if trend<=friction*0.7+noise*.3:
-                return wait('El avance todavía no cubre el coste de operar')
-            gate=s['reentry'].get(d)
-            if gate:
-                # Reentrada más fácil tras un cierre
-                if gate['price']-gate['low']<gate['pullback']*0.6 or q['bid']<=gate['low']+noise*0.5 or last<=0:
-                    return wait('Sin nueva entrada · esperando retroceso y recuperación')
-            if start+300-now<max(2.5,friction/max(.15,trend)*(tape[-1][0]-tape[max(0,len(tape)-6)][0])*0.7):
-                return wait('Poco tiempo para recuperar costes al ritmo actual')
-            if self.intent and abs(buy['avg']-self.intent['ref'])>max(noise*3,friction*1.5,1.5):
-                return wait('Cambio brusco de precio · reevaluando')
+        # Conservar únicamente una comprobación económica: que el beneficio
+        # máximo posible supere el coste estimado de entrar y salir ahora.
+        if auto and room<=friction:
+            return wait('Margen insuficiente después de comisiones')
         margin=room-friction
-        # Intent más corto: confirma con el siguiente tick más rápido
-        if not self.intent or self.intent['direction']!=d or now-self.intent['at']>2.5:
-            self.intent=dict(direction=d,at=now,ref=q['ask'])
-            self.entryStatus='Verificando compra con el siguiente libro'
-            sig['status']=self.entryStatus
-            return
-        if q['at']<=self.intent['at']:
-            return
-        order=self.intent
+        # PAPER: ejecutar contra el libro actual si la señal sigue vigente.
+        # No cancelar por variación del precio ni esperar una segunda lectura.
+        order=dict(direction=d,at=now,ref=q['ask'])
         s['activePos']=dict(direction=d,slug=self.market['slug'],round=start,stopPct=s['stopLossPct'],
             mode='auto' if auto else 'configured',stopCents=0,entryCents=buy['avg'],
             targetCents='AUTO' if auto else s['takeProfitCents'],
@@ -2292,7 +2226,7 @@ class PaperEngine:
                 positionFresh=bool(p and books_ok and p['slug']==self.market['slug'])
             )
 @st.cache_resource
-def get_net_engine(version='87_proteccion_btc'):
+def get_net_engine(version='90_importe_configurado'):
     return PaperEngine(get_feed())
 engine=get_net_engine()
 payload=engine.snapshot()
