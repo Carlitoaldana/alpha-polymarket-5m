@@ -945,7 +945,7 @@ HTML_APP = r"""<!DOCTYPE html>
       document.body.appendChild(a);a.click();a.remove();
       setTimeout(()=>URL.revokeObjectURL(a.href),30000);
     }
-    const historyTimeFmt=new Intl.DateTimeFormat('en-US',{timeZone:'America/New_York',hour:'numeric',minute:'2-digit',second:'2-digit',hour12:true});
+    const historyTimeFmt=new Intl.DateTimeFormat('en-US',{timeZone:'America/New_York',hour:'2-digit',minute:'2-digit',second:'2-digit',hourCycle:'h23'});
     const historyDateFmt=new Intl.DateTimeFormat('es-US',{timeZone:'America/New_York',year:'numeric',month:'2-digit',day:'2-digit'});
     function historyTime(utc,local){
       if(typeof utc==='string' && /(?:Z|[+-]\d{2}:?\d{2})$/i.test(utc)){
@@ -953,7 +953,7 @@ HTML_APP = r"""<!DOCTYPE html>
         if(Number.isFinite(d.getTime()))return historyTimeFmt.format(d);
       }
       const m=String(local||'').match(/^(\d{1,2}):(\d{2})(?::(\d{2}))?$/);
-      if(m && Number(m[1])<24){const h=Number(m[1]);return (h%12||12)+':'+m[2]+':'+(m[3]||'00')+' '+(h<12?'AM':'PM');}
+      if(m && Number(m[1])<24){return m[1].padStart(2,'0')+':'+m[2]+':'+(m[3]||'00');}
       return '—';
     }
     function historyDate(utc,fallback){
@@ -968,9 +968,7 @@ HTML_APP = r"""<!DOCTYPE html>
       const reasons={'TIME':'Fin de ronda próximo','ROOM':'Poco recorrido restante','NET':'Mínimo neto','TP':'Take Profit','SL':'Stop Loss','SL (deslizamiento)':'Stop Loss','MANUAL':'Cierre manual','EXPIRE_WIN':'Liquidación oficial','EXPIRE_LOSS':'Liquidación oficial','TRAIL':'Protección de ganancias','REV':'Reversión','EXHAUST':'Agotamiento','MISTAKE':'Cambio de tendencia'};
       $('roundHistoryBody').innerHTML=roundHistoryData.slice(0,historyLimit).map(r=>`<article class="rounded-xl border border-[#26343d] bg-[#0b1014] px-3 py-2 flex items-center justify-between gap-2">
         <div class="min-w-0 flex-1"><div class="text-xs font-bold text-[#f1f5f9]">BTC · <span style="color:${r.senal==='UP'?'#00e5a0':'#ff4d5a'}">${r.senal}</span> · ${reasons[r.motivo]||r.motivo}</div>
-        <div class="text-[11px] text-[#94a3b8] mt-1">${cents(r.entry)} → ${cents(r.exit)} · Inversión ${historyMoney(r.inversion)}</div>
-        <div class="text-[11px] text-[#94a3b8] mt-1">Compra: ${historyDate(r.abiertaUTC,r.fechaEntrada)} ${historyTime(r.abiertaUTC,r.hora)} · Cierre: ${historyDate(r.cierreUTC,r.fecha)} ${historyTime(r.cierreUTC,r.cierre)} · Miami</div>
-        <div class="text-[11px] text-[#94a3b8] mt-1">Comisión estimada: compra ${historyMoney(r.comisionCompra)} · venta ${historyMoney(r.comisionVenta)} · total ${historyMoney(r.comisiones)}</div></div>
+        <div class="text-[11px] text-[#94a3b8] mt-1">${cents(r.entry)} → ${cents(r.exit)} · ${historyDate(r.cierreUTC,r.fecha)} ${historyTime(r.cierreUTC,r.cierre||r.hora)} · Comisión ${historyMoney(r.comisiones)}</div></div>
         <span class="text-sm font-bold whitespace-nowrap" style="color:${r.net>=0?'#00e5a0':'#ff4d5a'}">${r.pnl}</span></article>`).join('')||'<p class="text-[#94a3b8] text-xs">Sin operaciones cerradas.</p>';
       $('historyMore').classList.toggle('hidden',total<=historyLimit);$('historyMore').textContent=`Ver más (${Math.min(historyLimit,total)} de ${total})`;
       $('histTotalCount').textContent=total;$('histWinCount').textContent=wins;$('histLossCount').textContent=losses;$('histWinRate').textContent=(total?Math.round(wins/total*100):0)+'%';
