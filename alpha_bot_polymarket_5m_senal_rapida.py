@@ -616,7 +616,7 @@ HTML_APP = r"""<!DOCTYPE html>
         </div>
         <div class="divide-y divide-[#253039] border-t border-[#253039]">
           <label class="flex items-center justify-between gap-3 py-5" for="cfgBrainEnabled">
-            <span class="font-semibold">Cerebro automático<small id="modeText" class="block mt-1 text-[#ffb830]">El bot decide la compra y la salida</small></span>
+            <span class="font-semibold">Cerebro automático<small id="modeText" class="block mt-1 text-[#ffb830]">Salida por precio y tiempo · ignora cambios de señal</small></span>
             <input id="cfgBrainEnabled" type="checkbox" role="switch" checked onchange="showMode()"
               style="appearance:none;width:52px;height:30px;flex-shrink:0;border-radius:20px;cursor:pointer">
           </label>
@@ -629,10 +629,6 @@ HTML_APP = r"""<!DOCTYPE html>
             <select id="cfgStakePct" onchange="previewPurchase()" class="hud-select" style="width:112px;font-size:16px;color-scheme:dark;appearance:auto">
               <option value="1">1%</option><option value="2">2%</option><option value="3">3%</option><option value="5" selected>5%</option><option value="10">10%</option><option value="15">15%</option><option value="20">20%</option><option value="25">25%</option>
             </select>
-          </label>
-          <label class="flex items-center justify-between gap-3 py-5" for="cfgStopLoss">
-            <span class="font-semibold">Stop Loss (%)<small id="stopPreview" class="block mt-1 text-[#ff4d5a] font-mono-tech"></small></span>
-            <input id="cfgStopLoss" type="number" inputmode="numeric" min="1" max="99" step="1" value="50" class="hud-input" style="width:112px;font-size:16px" oninput="previewPurchase()" />
           </label>
         </div>
         <div id="customOrders" hidden>
@@ -769,7 +765,6 @@ HTML_APP = r"""<!DOCTYPE html>
         $('cfgBrainEnabled').checked=v.brainEnabled;
         $('cfgMaxPrice').value=String(v.maxEntryPriceCents);
         $('cfgTakeProfit').value=String(v.takeProfitCents);
-        $('cfgStopLoss').value=String(v.stopLossPct);
         $('cfgMaxEntries').value=String(v.maxEntriesPerRound);
         showMode();
         const menu=$('cfgStakePct');
@@ -898,7 +893,7 @@ HTML_APP = r"""<!DOCTYPE html>
       const marker = document.getElementById('posMarker');
       marker.style.left = `${leftPct}%`;
       marker.className = `pos-marker absolute top-1/2 -translate-y-1/2 -translate-x-1/2 w-5 h-5 rounded-full border-2 ${isWin ? 'is-winning' : 'is-losing'}`;
-      $('posDistanceText').textContent='SL '+activePos.stopPct+'% (−$'+(activePos.stakeUsd*activePos.stopPct/100).toFixed(2)+') · '+(activePos.mode==='configured'?'TP '+activePos.targetCents+'¢ · ':'')+(activePos.decision||'Evaluando posición');
+      $('posDistanceText').textContent=(activePos.mode==='configured'?'TP '+activePos.targetCents+'¢ · ':'')+(activePos.decision||'Evaluando posición');
     }
     function closeActivePosition(reason){if(!activePos || window.confirm('¿Cerrar manualmente a precio disponible? Puedes perder dinero.'))sendCommand('close');}
     // =========================================================
@@ -1027,15 +1022,13 @@ HTML_APP = r"""<!DOCTYPE html>
     function showMode(){
       const auto=$('cfgBrainEnabled').checked;
       $('customOrders').hidden=auto;
-      $('modeText').textContent=auto?'El bot decide la compra y la salida':'Compras configuradas · tú eliges los límites';
+      $('modeText').textContent=auto?'Salida por precio y tiempo · ignora cambios de señal':'Compras configuradas · tú eliges los límites';
     }
     function previewPurchase(){
       const pct=Number($('cfgStakePct').value);
       const cap=Number($('cfgCapital').value);
       const cents=Math.round(Math.round(cap*100)*Math.round(pct*100)/10000);
       $('purchasePreview').textContent=cap>0 && cents>0?'$'+(cents/100).toFixed(2)+' por compra':'Revisa el importe';
-      const sl=Number($('cfgStopLoss').value);
-      $('stopPreview').textContent=Number.isInteger(sl)&&sl>=1&&sl<=99&&cents>0?'Disparo aprox. -$'+(cents*sl/10000).toFixed(2)+' netos':'Revisa el porcentaje';
     }
     function saveConfig(){
       const stakePct=Number($('cfgStakePct').value);
@@ -1049,12 +1042,7 @@ HTML_APP = r"""<!DOCTYPE html>
         showToast('Indica el capital que quieres usar');
         return;
       }
-      const stopLossPct=Number($('cfgStopLoss').value);
-      if(!Number.isInteger(stopLossPct)||stopLossPct<1||stopLossPct>99){
-        showToast('Stop Loss: indica un porcentaje entre 1 y 99');
-        return;
-      }
-      const config={tradingCapital,stakePct,stopLossPct,brainEnabled:$('cfgBrainEnabled').checked};
+      const config={tradingCapital,stakePct,brainEnabled:$('cfgBrainEnabled').checked};
       if(!config.brainEnabled){
         config.maxEntryPriceCents=Number($('cfgMaxPrice').value);
         config.takeProfitCents=Number($('cfgTakeProfit').value);
@@ -1410,7 +1398,7 @@ class PaperEngine:
         self.state=dict(history=[],accountCash=200.,assignedCapital=200.,metaBalance=300.,
             stakePct=5,test500=True,activePos=None,roundNumber=0,
             botRunning=False,entriesThisRound=0,pendingPositions=[],brainEnabled=True,
-            maxEntryPriceCents=55,takeProfitCents=80,maxEntriesPerRound=1,stopLossPct=50,reentry={})
+            maxEntryPriceCents=55,takeProfitCents=80,maxEntriesPerRound=1,reentry={})
         self.tape={'UP':deque(maxlen=60),'DOWN':deque(maxlen=60)}
         path=pathlib.Path(os.getenv('JC_DATA_DIR','data')) ; path.mkdir(parents=True,exist_ok=True)
         self.db=sqlite3.connect(path/'jc_paper_net_500_v1.sqlite3',check_same_thread=False); self.db.execute('CREATE TABLE IF NOT EXISTS state (id INTEGER PRIMARY KEY, payload TEXT NOT NULL)'); row=self.db.execute('SELECT payload FROM state WHERE id=1').fetchone()
@@ -1419,20 +1407,14 @@ class PaperEngine:
         self.state.setdefault('unallocated',0.)
         self.state.pop('radarConfirmed',None)
         for key in ('multiEntry','minProfitUsd','brainMode','sensitivity','minScore','minEdgeCents','trailProfile',
-                    'locked'):
+                    'stopLossPct','locked'):
             self.state.pop(key,None)
-        sl=self.state.get('stopLossPct')
-        if type(sl) not in (int,float) or not 1<=sl<=99 or not float(sl).is_integer():
-            self.state['stopLossPct']=50
         p=self.state['activePos']
         if p:
             if p.get('mode')!='configured':
-                p.update(mode='auto',targetCents='AUTO')
-            if not 1<=float(p.get('stopPct') or 0)<=99:
-                p['stopPct']=self.state['stopLossPct']
-            p['stopCents']=self.stop_price(p)
+                p.update(mode='auto',stopPct=0,stopCents=0,targetCents='AUTO')
             p.pop('minProfitUsd',None)
-            if (p.get('sell') or {}).get('reason') not in ('MANUAL','SL'):
+            if (p.get('sell') or {}).get('reason')!='MANUAL':
                 p.pop('sell',None)
         self.intent=None
         self.bootToken=secrets.token_hex(16)
@@ -1908,7 +1890,7 @@ class PaperEngine:
         if q['at']<=self.intent['at']:
             return
         order=self.intent
-        s['activePos']=dict(direction=d,slug=self.market['slug'],round=start,stopPct=s['stopLossPct'],
+        s['activePos']=dict(direction=d,slug=self.market['slug'],round=start,stopPct=0,
             mode='auto' if auto else 'configured',stopCents=0,entryCents=buy['avg'],
             targetCents='AUTO' if auto else s['takeProfitCents'],
             stakeUsd=cost,contracts=qty,currentCents=q['bid'],openTime=self.clock('%H:%M:%S'),
@@ -1917,7 +1899,6 @@ class PaperEngine:
             budget=budget,entryReason='SEÑAL CONFIRMADA',edgeMeta=round(margin,3),
             peakNet=None,decision='Evaluando impulso',targetBTC=sig.get('reference'),
             btcAtEntry=sig.get('oraclePrice'),lagAtEntry=sig['oracleAge'],entryCostCents=round(friction,4))
-        s['activePos']['stopCents']=self.stop_price(s['activePos'])
         s['reentry'].pop(d,None)
         s['entriesThisRound']+=1
         self.intent=None
@@ -1930,18 +1911,6 @@ class PaperEngine:
     def proceeds(p,sale):
         gross=round(sale['gross']-p['principal'],6)
         return round(gross-round(p['buyFee']+sale['fee'],5),6)
-    @staticmethod
-    def stop_price(p):
-        # Precio orientativo si toda la posición se vende al mismo precio; el
-        # disparo real se calcula por P&L neto y profundidad, no por este precio.
-        lo,hi=0.,1.
-        recovery=p['stakeUsd']*(1-p['stopPct']/100)
-        for _ in range(40):
-            mid=(lo+hi)/2
-            if p['contracts']*(mid-p['rate']*mid*(1-mid))<recovery:lo=mid
-            else:hi=mid
-        return round(100*hi,3)
-
     def handle_exit(self,p,now):
         q=self.quotes[p['direction']]
         if not 0<=now-q['at']<5 or q['at']<p['opened']:
@@ -1949,38 +1918,8 @@ class PaperEngine:
         order=p.get('sell')
         manual=bool(order and order['reason']=='MANUAL')
         configured=p.get('mode')=='configured'
-        # El Stop Loss tiene prioridad sobre TP, señal y exigencia de beneficio.
-        # En PAPER, se usa un libro vigente y una venta completa sin precio mínimo.
-        market_sale=self.fill(q['bids'],p['rate'],quantity=p['contracts'])
-        stop_limit=round(p['stakeUsd']*p['stopPct']/100,6)
-        if not manual:
-            net_now=self.proceeds(p,market_sale) if market_sale else None
-            if net_now is None and 0<q['bid']<100:
-                # Si ni el mejor bid alcanzaría la recuperación requerida,
-                # activar el stop y esperar profundidad, sin fingir ejecución.
-                bid=q['bid']/100
-                net_now=round(p['contracts']*(bid-p['rate']*bid*(1-bid))-p['stakeUsd'],6)
-            triggered=bool(order and order['reason']=='SL')
-            if triggered or (net_now is not None and net_now<=-stop_limit):
-                if not triggered:
-                    p['sell']=dict(reason='SL',at=now,ref=market_sale['avg'] if market_sale else q['bid'],
-                                   peakNet=p.get('peakNet'),estNet=net_now)
-                p['decision']='Stop Loss activado · esperando liquidez'
-                if not market_sale:
-                    if not triggered:self.save()
-                    return
-                cur=market_sale['avg']
-                p['currentCents']=cur
-                p['decision']='Stop Loss · cierre'
-                self.state['reentry'][p['direction']]=dict(at=now,price=cur,low=cur,
-                    pullback=max(.1,self.movement(p['direction'])[0],q['ask']-q['bid']))
-                self.record_close(p,cur,'SL',market_sale)
-                self.state['activePos']=None
-                self.reset_signal()
-                self.save()
-                return
         floor=p['targetCents'] if configured and not manual else 0
-        sale=self.fill(q['bids'],p['rate'],quantity=p['contracts'],limit=floor) if floor else market_sale
+        sale=self.fill(q['bids'],p['rate'],quantity=p['contracts'],limit=floor)
         if not sale:
             if configured and not manual:
                 mark=self.fill(q['bids'],p['rate'],quantity=p['contracts'])
@@ -2005,12 +1944,9 @@ class PaperEngine:
             noise,trend,last=self.movement(direction)
             left=p['round']+300-now
             spread=max(0,q['ask']-q['bid'])
-            aligned=sig.get('confirmed') and sig.get('direction')==direction
-            reversed_side=sig.get('ready') and sig.get('direction')!=direction
-            # El retroceso se mide en centavos por contrato sobre el neto realizable.
+            # Solo precio realizable y costes. La señal se registra para auditoría.
             draw=100*(p['peakNet']-net)/p['contracts']
-            strength=((sig.get('score') or 50)-50)/50 if aligned else 0
-            tolerance=max(.1,spread*.5,noise)*(1+strength)*min(1,.45+left/60)
+            tolerance=max(.1,2*spread,2*noise,35*p['peakNet']/p['contracts'])
             reason=None
             if net<=0:
                 p['decision']='Mantener · la venta no cubre inversión y comisiones'
@@ -2020,22 +1956,18 @@ class PaperEngine:
                 reason='TIME'
             elif 100-cur<=max(.1,min(2,2*spread),min(3,noise*.6)):
                 reason='ROOM'
-            elif reversed_side:
-                reason='REV'
-            elif draw>=tolerance and last<=0 and (order or trend<=0 or draw>=2*tolerance or last<=-tolerance or not aligned):
+            elif draw>=tolerance:
                 reason='TRAIL'
-            elif not aligned and last<0 and trend<0 and draw>=tolerance*.5:
-                reason='EXHAUST'
             else:
-                p['decision']='Mantener · sigue el impulso' if aligned and trend>0 else 'Mantener · evaluando retroceso'
+                p['decision']='Mantener · retroceso por debajo del umbral'
             # Exigir que la causa siga vigente al simular el siguiente libro.
             if not reason:
                 if order:
                     p.pop('sell')
                     self.save()
                 return
-            p['decision']={'TP':'Objetivo configurado alcanzado','TIME':'Fin de ronda próximo','REV':'Giro confirmado','ROOM':'Escaso margen restante',
-                           'TRAIL':'Retroceso superior al ruido','EXHAUST':'Impulso agotado'}[reason]
+            p['decision']={'TP':'Objetivo configurado alcanzado','TIME':'Fin de ronda próximo','ROOM':'Escaso margen restante',
+                           'TRAIL':'Retroceso superior al ruido'}[reason]
             if not order:
                 p['sell']=dict(reason=reason,at=now,ref=cur,peakNet=p['peakNet'],estNet=net,
                                sigDir=sig.get('direction'),sigScore=sig.get('score'),
@@ -2055,10 +1987,8 @@ class PaperEngine:
         self.save()
     def record_close(self,p,price,reason,fill=None):
         s=self.state
-        if reason not in ('EXPIRE_WIN','EXPIRE_LOSS'):
-            if not fill or fill['qty']!=p['contracts']:
-                raise ValueError('La venta no cubre la posición completa')
-            if reason not in ('MANUAL','SL') and self.proceeds(p,fill)<=0:
+        if reason not in ('MANUAL','EXPIRE_WIN','EXPIRE_LOSS'):
+            if not fill or fill['qty']!=p['contracts'] or self.proceeds(p,fill)<=0:
                 raise ValueError('La venta no deja beneficio neto')
         gross=round((fill['gross'] if fill else p['contracts']*price/100)-p['principal'],6)
         sellfee=fill['fee'] if fill else 0.
@@ -2117,7 +2047,6 @@ class PaperEngine:
                 pct=v.get('stakePct')
                 cap=v.get('tradingCapital',s['tradingCapital'])
                 enabled=v.get('brainEnabled')
-                sl=v.get('stopLossPct',s['stopLossPct'])
                 settings={}
                 if enabled is False:
                     price=v.get('maxEntryPriceCents',s['maxEntryPriceCents'])
@@ -2131,8 +2060,7 @@ class PaperEngine:
                     settings=dict(maxEntryPriceCents=int(price),takeProfitCents=int(tp),maxEntriesPerRound=int(count))
                 if (type(pct) in (int,float) and .01<=pct<=100 and round(pct,2)==pct
                         and type(cap) in (int,float) and 0<cap<=1e9 and round(cap,2)==cap
-                        and self.purchase_amount(cap,pct)>0 and type(enabled) is bool
-                        and type(sl) in (int,float) and 1<=sl<=99 and float(sl).is_integer()):
+                        and self.purchase_amount(cap,pct)>0 and type(enabled) is bool):
                     if cap!=s['tradingCapital']:
                         committed=round(s['accountCash']-self.available(),6)
                         if cap>s['accountCash'] or cap<committed:
@@ -2142,12 +2070,12 @@ class PaperEngine:
                         s['unallocated']=round(s['accountCash']-cap,6)
                         s['tradingCapital']=cap
                     self.intent=None
-                    s.update(stakePct=pct,brainEnabled=enabled,stopLossPct=int(sl),**settings)
+                    s.update(stakePct=pct,brainEnabled=enabled,**settings)
                     self.save()
                     mode='Automático' if enabled else 'Compras configuradas'
                     self.notice=self.storageError or (mode+(' · para próximas compras' if s['botRunning'] else ' · pausado'))
                 else:
-                    self.notice='Revisa el capital, el porcentaje por compra y el Stop Loss'
+                    self.notice='Revisa el capital y el porcentaje por compra'
             else:self.notice='Orden no disponible'
             self.ack=c.get('id')
     def display_signal(self,now,f):
