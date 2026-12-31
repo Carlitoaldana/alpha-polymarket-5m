@@ -381,7 +381,8 @@ HTML_APP = r"""<!DOCTYPE html>
           <div class="hud-panel p-4 flex flex-col justify-center">
             <div class="hud-title mb-1">BTC · POLYMARKET 5 MIN</div>
             <div id="btcLivePrice" class="font-mono-tech text-2xl sm:text-3xl font-extrabold text-[#f1f5f9] leading-none tracking-wider">--</div>
-            <div id="btcTargetSub" class="font-mono-tech text-[10px] text-[#00e5a0] mt-1">--</div>
+            <div id="btcTargetSub" class="font-mono-tech text-lg sm:text-xl font-bold text-[#cbd5e1] mt-2">Target: —</div>
+            <div id="btcTargetDiff" class="font-mono-tech text-lg sm:text-xl font-bold mt-1 text-[#94a3b8]">Diferencia: —</div>
           </div>
           <div class="hud-panel p-4 flex flex-col justify-center">
             <div class="hud-title mb-1">HORA MIAMI</div>
@@ -584,8 +585,11 @@ HTML_APP = r"""<!DOCTYPE html>
             <span class="px-3 py-1 rounded-full bg-[#00e5a0]/12 border border-[#00e5a0]/45 text-[#00e5a0]">
               GANADAS: <strong id="histWinCount">0</strong>
             </span>
+            <span class="px-3 py-1 rounded-full bg-[#ff4d5a]/12 border border-[#ff4d5a]/45 text-[#ff4d5a]">
+              PERDIDAS: <strong id="histLossCount">0</strong>
+            </span>
             <span class="px-3 py-1 rounded-full bg-[#ffb830]/12 border border-[#ffb830]/45 text-[#ffb830]">
-              WIN RATE: <strong id="histWinRate">0%</strong>
+              ACIERTOS: <strong id="histWinRate">0%</strong>
             </span>
           </div>
         </div>
@@ -616,7 +620,7 @@ HTML_APP = r"""<!DOCTYPE html>
         </div>
         <div class="divide-y divide-[#253039] border-t border-[#253039]">
           <label class="flex items-center justify-between gap-3 py-5" for="cfgBrainEnabled">
-            <span class="font-semibold">Cerebro automático<small id="modeText" class="block mt-1 text-[#ffb830]">Salida por precio y tiempo · ignora cambios de señal</small></span>
+            <span class="font-semibold">Cerebro automático<small id="modeText" class="block mt-1 text-[#ffb830]">Máximo 95¢ · Tras un stop, espera la próxima ronda</small></span>
             <input id="cfgBrainEnabled" type="checkbox" role="switch" checked onchange="showMode()"
               style="appearance:none;width:52px;height:30px;flex-shrink:0;border-radius:20px;cursor:pointer">
           </label>
@@ -630,18 +634,15 @@ HTML_APP = r"""<!DOCTYPE html>
               <option value="1">1%</option><option value="2">2%</option><option value="3">3%</option><option value="5" selected>5%</option><option value="10">10%</option><option value="15">15%</option><option value="20">20%</option><option value="25">25%</option>
             </select>
           </label>
-        </div>
-        <div class="py-3 px-2">
-          <label class="flex items-center justify-between gap-3" for="cfgStop">
-            <span class="font-semibold">Stop Loss (%)<small id="slPreview" class="block mt-1 text-[#ffb830]"></small></span>
-            <input class="hud-input" id="cfgStop" type="number" min="1" max="99" step="1" value="10" inputmode="numeric" style="width:95px;font-size:16px" oninput="previewPurchase()">
+          <label class="flex items-center justify-between gap-3 py-5" for="cfgStopLoss">
+            <span class="font-semibold">Stop Loss (%)<small id="stopPreview" class="block mt-1 text-[#ff4d5a] font-mono-tech"></small></span>
+            <input id="cfgStopLoss" type="number" inputmode="numeric" min="1" max="99" step="1" value="50" class="hud-input" style="width:112px;font-size:16px" oninput="previewPurchase()" />
           </label>
-          <p class="text-xs mt-2 text-[#94a3b8]">Incluye comisiones. La pérdida puede superar el umbral si cambia el precio o faltan compradores. Tras un stop se espera la próxima ronda.</p>
         </div>
         <div id="customOrders" hidden>
           <label for="cfgMaxPrice" class="flex items-center justify-between gap-3 py-4 border-t border-[#253039]">
             <span class="font-semibold">Precio máximo de compra</span>
-            <select id="cfgMaxPrice" class="hud-select" style="width:124px;font-size:16px;color-scheme:dark;appearance:auto"><option value="1">1¢</option><option value="2">2¢</option><option value="3">3¢</option><option value="4">4¢</option><option value="5">5¢</option><option value="6">6¢</option><option value="7">7¢</option><option value="8">8¢</option><option value="9">9¢</option><option value="10">10¢</option><option value="11">11¢</option><option value="12">12¢</option><option value="13">13¢</option><option value="14">14¢</option><option value="15">15¢</option><option value="16">16¢</option><option value="17">17¢</option><option value="18">18¢</option><option value="19">19¢</option><option value="20">20¢</option><option value="21">21¢</option><option value="22">22¢</option><option value="23">23¢</option><option value="24">24¢</option><option value="25">25¢</option><option value="26">26¢</option><option value="27">27¢</option><option value="28">28¢</option><option value="29">29¢</option><option value="30">30¢</option><option value="31">31¢</option><option value="32">32¢</option><option value="33">33¢</option><option value="34">34¢</option><option value="35">35¢</option><option value="36">36¢</option><option value="37">37¢</option><option value="38">38¢</option><option value="39">39¢</option><option value="40">40¢</option><option value="41">41¢</option><option value="42">42¢</option><option value="43">43¢</option><option value="44">44¢</option><option value="45">45¢</option><option value="46">46¢</option><option value="47">47¢</option><option value="48">48¢</option><option value="49">49¢</option><option value="50">50¢</option><option value="51">51¢</option><option value="52">52¢</option><option value="53">53¢</option><option value="54">54¢</option><option value="55" selected>55¢</option><option value="56">56¢</option><option value="57">57¢</option><option value="58">58¢</option><option value="59">59¢</option><option value="60">60¢</option><option value="61">61¢</option><option value="62">62¢</option><option value="63">63¢</option><option value="64">64¢</option><option value="65">65¢</option><option value="66">66¢</option><option value="67">67¢</option><option value="68">68¢</option><option value="69">69¢</option><option value="70">70¢</option><option value="71">71¢</option><option value="72">72¢</option><option value="73">73¢</option><option value="74">74¢</option><option value="75">75¢</option><option value="76">76¢</option><option value="77">77¢</option><option value="78">78¢</option><option value="79">79¢</option><option value="80">80¢</option><option value="81">81¢</option><option value="82">82¢</option><option value="83">83¢</option><option value="84">84¢</option><option value="85">85¢</option><option value="86">86¢</option><option value="87">87¢</option><option value="88">88¢</option><option value="89">89¢</option><option value="90">90¢</option><option value="91">91¢</option><option value="92">92¢</option><option value="93">93¢</option><option value="94">94¢</option><option value="95">95¢</option><option value="96">96¢</option><option value="97">97¢</option><option value="98">98¢</option><option value="99">99¢</option></select>
+            <select id="cfgMaxPrice" class="hud-select" style="width:124px;font-size:16px;color-scheme:dark;appearance:auto"><option value="1">1¢</option><option value="2">2¢</option><option value="3">3¢</option><option value="4">4¢</option><option value="5">5¢</option><option value="6">6¢</option><option value="7">7¢</option><option value="8">8¢</option><option value="9">9¢</option><option value="10">10¢</option><option value="11">11¢</option><option value="12">12¢</option><option value="13">13¢</option><option value="14">14¢</option><option value="15">15¢</option><option value="16">16¢</option><option value="17">17¢</option><option value="18">18¢</option><option value="19">19¢</option><option value="20">20¢</option><option value="21">21¢</option><option value="22">22¢</option><option value="23">23¢</option><option value="24">24¢</option><option value="25">25¢</option><option value="26">26¢</option><option value="27">27¢</option><option value="28">28¢</option><option value="29">29¢</option><option value="30">30¢</option><option value="31">31¢</option><option value="32">32¢</option><option value="33">33¢</option><option value="34">34¢</option><option value="35">35¢</option><option value="36">36¢</option><option value="37">37¢</option><option value="38">38¢</option><option value="39">39¢</option><option value="40">40¢</option><option value="41">41¢</option><option value="42">42¢</option><option value="43">43¢</option><option value="44">44¢</option><option value="45">45¢</option><option value="46">46¢</option><option value="47">47¢</option><option value="48">48¢</option><option value="49">49¢</option><option value="50">50¢</option><option value="51">51¢</option><option value="52">52¢</option><option value="53">53¢</option><option value="54">54¢</option><option value="55" selected>55¢</option><option value="56">56¢</option><option value="57">57¢</option><option value="58">58¢</option><option value="59">59¢</option><option value="60">60¢</option><option value="61">61¢</option><option value="62">62¢</option><option value="63">63¢</option><option value="64">64¢</option><option value="65">65¢</option><option value="66">66¢</option><option value="67">67¢</option><option value="68">68¢</option><option value="69">69¢</option><option value="70">70¢</option><option value="71">71¢</option><option value="72">72¢</option><option value="73">73¢</option><option value="74">74¢</option><option value="75">75¢</option><option value="76">76¢</option><option value="77">77¢</option><option value="78">78¢</option><option value="79">79¢</option><option value="80">80¢</option><option value="81">81¢</option><option value="82">82¢</option><option value="83">83¢</option><option value="84">84¢</option><option value="85">85¢</option><option value="86">86¢</option><option value="87">87¢</option><option value="88">88¢</option><option value="89">89¢</option><option value="90">90¢</option><option value="91">91¢</option><option value="92">92¢</option><option value="93">93¢</option><option value="94">94¢</option><option value="95">95¢</option></select>
           </label>
           <label for="cfgTakeProfit" class="flex items-center justify-between gap-3 py-4 border-t border-[#253039]">
             <span class="font-semibold">Take profit</span>
@@ -673,7 +674,7 @@ HTML_APP = r"""<!DOCTYPE html>
         <div class="flex flex-col gap-4">
           <div class="rounded-lg border border-[#1d2730] bg-[#0b1118] p-3 font-mono-tech text-xs text-[#cbd5e1]">
             <div class="text-[#ffb830] font-bold mb-1">CUENTA REAL · NO CONECTADA</div>
-            Solo simulación. El saldo y las órdenes son de prueba. Esta versión no admite claves ni envía órdenes reales.
+            En automático, desde un 10% de ganancia neta se intenta vender al perder el 25% del pico si aún hay beneficio. Solo simulación. El saldo y las órdenes son de prueba. Esta versión no admite claves ni envía órdenes reales.
           </div>
           <p id="connHelperText" class="font-mono-tech text-xs text-[#94a3b8]">
             PAPER con feed oficial público. Sin target/BTC vigentes no se permiten compras.
@@ -772,6 +773,7 @@ HTML_APP = r"""<!DOCTYPE html>
         $('cfgBrainEnabled').checked=v.brainEnabled;
         $('cfgMaxPrice').value=String(v.maxEntryPriceCents);
         $('cfgTakeProfit').value=String(v.takeProfitCents);
+        $('cfgStopLoss').value=String(v.stopLossPct);
         $('cfgMaxEntries').value=String(v.maxEntriesPerRound);
         showMode();
         const menu=$('cfgStakePct');
@@ -779,7 +781,6 @@ HTML_APP = r"""<!DOCTYPE html>
           menu.add(new Option(stakePct+'%',String(stakePct)));
         }
         menu.value=String(stakePct);
-        $('cfgStop').value=String(v.stopLossPct);
         $('cfgCapital').value=v.tradingCapital.toFixed(2);
 
         previewPurchase();
@@ -807,11 +808,11 @@ HTML_APP = r"""<!DOCTYPE html>
       // El spot de referencia jamás se compara con la apertura oficial.
       const useSpot=Number.isFinite(f.spot);
       $('btcLivePrice').textContent=f.btcFresh?'$'+Number(f.btc).toFixed(2):'ESPERANDO PRECIO';
-      const officialText=f.btcFresh?'TWAP · hace '+Math.max(0,f.btcLag).toFixed(1)+' s':'Sin dato vigente';
-      const diff=f.btcFresh && f.target ? f.btc-f.target : null;
-      $('btcTargetSub').style.color=diff==null?'#ffb830':diff<0?'#ff4d5a':'#00e5a0';
-      $('btcTargetSub').textContent=officialText+' · '+(f.target?'TARGET $'+f.target.toFixed(2):'Esperando apertura')+
-        (diff==null?'':(' · '+(diff>=0?'+':'')+diff.toFixed(2)+'$'))+(useSpot?' · Coinbase $'+f.spot.toFixed(2):'');
+      const validTarget=Number.isFinite(f.target) && f.target>0;
+      const diff=f.btcFresh && Number.isFinite(f.btc) && validTarget ? Math.round((f.btc-f.target)*100)/100 : null;
+      $('btcTargetSub').textContent=validTarget?'Target: $'+f.target.toFixed(2):'Target: —';
+      $('btcTargetDiff').style.color=diff==null||diff===0?'#94a3b8':diff<0?'#ff4d5a':'#00e5a0';
+      $('btcTargetDiff').textContent=diff==null?'Diferencia: —':diff===0?'$0.00 · En el target':(diff>0?'+':'-')+'$'+Math.abs(diff).toFixed(2)+(diff>0?' por encima':' por debajo');
       const checks = [
         ['Apertura (target oficial)', f.target != null, f.target],
         ['Feed Polymarket (conexión)', feedOk, null],
@@ -825,6 +826,7 @@ HTML_APP = r"""<!DOCTYPE html>
         '<div>'+name+' · <strong style="color:'+(ok?'#00e5a0':'#ffb830')+'">'+
         (ok ? (value == null ? 'OK' : '$'+Number(value).toFixed(2)) : 'PENDIENTE')+'</strong></div>').join('');
       $('connHelperText').textContent=ready?'Datos públicos disponibles.':(feedOk && !f.btcFresh ? 'Conexión OK · esperando tick BTC para actualizar la señal.' : 'Esperando datos vigentes.');
+      $('connHelperText').textContent+=' '+(f.cbDetail||'');
       if(checkRequested && f.ack===checkRequested){
         checkRequested=null;
         showToast($('connHelperText').textContent);
@@ -901,7 +903,7 @@ HTML_APP = r"""<!DOCTYPE html>
       const marker = document.getElementById('posMarker');
       marker.style.left = `${leftPct}%`;
       marker.className = `pos-marker absolute top-1/2 -translate-y-1/2 -translate-x-1/2 w-5 h-5 rounded-full border-2 ${isWin ? 'is-winning' : 'is-losing'}`;
-      $('posDistanceText').textContent=(activePos.mode==='configured'?'TP '+activePos.targetCents+'¢ · ':'')+(activePos.decision||'Evaluando posición');
+      $('posDistanceText').textContent='SL '+activePos.stopPct+'% (−$'+(activePos.stakeUsd*activePos.stopPct/100).toFixed(2)+') · '+(activePos.mode==='configured'?'TP '+activePos.targetCents+'¢ · ':'')+(activePos.decision||'Evaluando posición');
     }
     function closeActivePosition(reason){if(!activePos || window.confirm('¿Cerrar manualmente a precio disponible? Puedes perder dinero.'))sendCommand('close');}
     // =========================================================
@@ -921,11 +923,11 @@ HTML_APP = r"""<!DOCTYPE html>
       }
       const usd=x=>(x<-.000001?'-':'')+'$'+Math.abs(x).toFixed(2);
       const metrics=[['Ganancia neta',usd(net)],['Rentabilidad',(100*net/initial).toFixed(2)+'%'],
-        ['Comisiones',usd(fees)],['Media por cierre',usd(n?net/n:0)],
+        ['Comisiones estimadas',usd(fees)],['Media por cierre',usd(n?net/n:0)],
         ['Peor racha',worst+' pérdidas'],['Caída máx. al cierre',usd(dd)+' · '+ddPct.toFixed(2)+'%']];
       $('paperStats').innerHTML=metrics.map(([k,v])=>'<div class="rounded-lg bg-[#090d12] p-3"><div class="text-xs text-[#94a3b8]">'+k+'</div><div class="font-mono-tech font-bold text-sm mt-1" style="color:'+(v.startsWith('-')?'#ff6477':'#f1f5f9')+'">'+v+'</div></div>').join('');
       $('accountingSummary').textContent=n+' operaciones · '+wins+'G / '+loss+'P · '+(n-wins-loss)+' empates';
-      $('historyNet').textContent='Antes de comisiones '+usd(net+fees)+' · Comisiones '+usd(fees)+' · Neto '+usd(net);
+      $('historyNet').textContent='Antes de comisiones '+usd(net+fees)+' · Comisiones estimadas '+usd(fees)+' · Neto '+usd(net);
       $('historyNet').style.color=net>=0?'#00e5a0':'#ff4d5a';
     }
     function historyCSV(){
@@ -944,15 +946,33 @@ HTML_APP = r"""<!DOCTYPE html>
       document.body.appendChild(a);a.click();a.remove();
       setTimeout(()=>URL.revokeObjectURL(a.href),30000);
     }
+    const historyTimeFmt=new Intl.DateTimeFormat('en-US',{timeZone:'America/New_York',hour:'2-digit',minute:'2-digit',second:'2-digit',hourCycle:'h23'});
+    const historyDateFmt=new Intl.DateTimeFormat('es-US',{timeZone:'America/New_York',year:'numeric',month:'2-digit',day:'2-digit'});
+    function historyTime(utc,local){
+      if(typeof utc==='string' && /(?:Z|[+-]\d{2}:?\d{2})$/i.test(utc)){
+        const d=new Date(utc);
+        if(Number.isFinite(d.getTime()))return historyTimeFmt.format(d);
+      }
+      const m=String(local||'').match(/^(\d{1,2}):(\d{2})(?::(\d{2}))?$/);
+      if(m && Number(m[1])<24){return m[1].padStart(2,'0')+':'+m[2]+':'+(m[3]||'00');}
+      return '—';
+    }
+    function historyDate(utc,fallback){
+      if(typeof utc==='string' && /(?:Z|[+-]\d{2}:?\d{2})$/i.test(utc)){
+        const d=new Date(utc);if(Number.isFinite(d.getTime()))return historyDateFmt.format(d);
+      }
+      return typeof fallback==='string' && /^\d{4}-\d{2}-\d{2}$/.test(fallback)?fallback:'';
+    }
+    const historyMoney=(v,decimals=2)=>v!=null&&v!==''&&Number.isFinite(Number(v))?'$'+Number(v).toFixed(decimals):'—';
     function renderRoundHistory(){
-      const total=roundHistoryData.length,wins=roundHistoryData.filter(r=>r.resultado==='GANADA').length;
-      const reasons={'TIME':'Fin de ronda próximo','ROOM':'Poco recorrido restante','NET':'Mínimo neto','TP':'Take Profit','SL':'Stop Loss','SL (deslizamiento)':'Stop Loss','MANUAL':'Cierre manual','EXPIRE_WIN':'Liquidación oficial','EXPIRE_LOSS':'Liquidación oficial','TRAIL':'Trail ganancia','REV':'Reversión','EXHAUST':'Agotamiento','MISTAKE':'Tesis rota'};
+      const total=roundHistoryData.length,wins=roundHistoryData.filter(r=>r.resultado==='GANADA').length,losses=roundHistoryData.filter(r=>r.resultado==='PERDIDA').length;
+      const reasons={'TIME':'Fin de ronda próximo','ROOM':'Poco recorrido restante','NET':'Mínimo neto','TP':'Take Profit','SL':'Stop Loss','SL (deslizamiento)':'Stop Loss','MANUAL':'Cierre manual','EXPIRE_WIN':'Liquidación oficial','EXPIRE_LOSS':'Liquidación oficial','TRAIL':'Protección de ganancias','REV':'Reversión','EXHAUST':'Agotamiento','MISTAKE':'Cambio de tendencia'};
       $('roundHistoryBody').innerHTML=roundHistoryData.slice(0,historyLimit).map(r=>`<article class="rounded-xl border border-[#26343d] bg-[#0b1014] px-3 py-2 flex items-center justify-between gap-2">
         <div class="min-w-0 flex-1"><div class="text-xs font-bold text-[#f1f5f9]">BTC · <span style="color:${r.senal==='UP'?'#00e5a0':'#ff4d5a'}">${r.senal}</span> · ${reasons[r.motivo]||r.motivo}</div>
-        <div class="text-[11px] text-[#94a3b8] mt-1">${cents(r.entry)} → ${cents(r.exit)} · ${r.fecha||''} ${r.cierre||r.hora} · Comisión $${r.comisiones.toFixed(3)}</div></div>
+        <div class="text-[11px] text-[#94a3b8] mt-1">${cents(r.entry)} → ${cents(r.exit)} · ${historyDate(r.cierreUTC,r.fecha)} ${historyTime(r.cierreUTC,r.cierre||r.hora)} · Comisión ${historyMoney(r.comisiones)}</div></div>
         <span class="text-sm font-bold whitespace-nowrap" style="color:${r.net>=0?'#00e5a0':'#ff4d5a'}">${r.pnl}</span></article>`).join('')||'<p class="text-[#94a3b8] text-xs">Sin operaciones cerradas.</p>';
       $('historyMore').classList.toggle('hidden',total<=historyLimit);$('historyMore').textContent=`Ver más (${Math.min(historyLimit,total)} de ${total})`;
-      $('histTotalCount').textContent=total;$('histWinCount').textContent=wins;$('histWinRate').textContent=(total?Math.round(wins/total*100):0)+'%';
+      $('histTotalCount').textContent=total;$('histWinCount').textContent=wins;$('histLossCount').textContent=losses;$('histWinRate').textContent=(total?Math.round(wins/total*100):0)+'%';
       renderStats();
     }
     // =========================================================
@@ -1030,15 +1050,15 @@ HTML_APP = r"""<!DOCTYPE html>
     function showMode(){
       const auto=$('cfgBrainEnabled').checked;
       $('customOrders').hidden=auto;
-      $('modeText').textContent=auto?'Salida por precio y tiempo · ignora cambios de señal':'Compras configuradas · tú eliges los límites';
+      $('modeText').textContent=auto?'Máximo 95¢ · Tras un stop, espera la próxima ronda':'Compras configuradas · tú eliges los límites';
     }
     function previewPurchase(){
       const pct=Number($('cfgStakePct').value);
       const cap=Number($('cfgCapital').value);
       const cents=Math.round(Math.round(cap*100)*Math.round(pct*100)/10000);
-      const sl=Number($('cfgStop').value);
-      $('slPreview').textContent=Number.isInteger(sl)&&sl>0&&sl<100&&cents>0?'Activación aprox. −$'+(cents*sl/10000).toFixed(2):'Usa un entero de 1 a 99';
       $('purchasePreview').textContent=cap>0 && cents>0?'$'+(cents/100).toFixed(2)+' por compra':'Revisa el importe';
+      const sl=Number($('cfgStopLoss').value);
+      $('stopPreview').textContent=Number.isInteger(sl)&&sl>=1&&sl<=99&&cents>0?'Activación del stop: -$'+(cents*sl/10000).toFixed(2)+' netos':'Revisa el porcentaje';
     }
     function saveConfig(){
       const stakePct=Number($('cfgStakePct').value);
@@ -1052,8 +1072,11 @@ HTML_APP = r"""<!DOCTYPE html>
         showToast('Indica el capital que quieres usar');
         return;
       }
-      const stopLossPct=Number($('cfgStop').value);
-      if(!Number.isInteger(stopLossPct)||stopLossPct<1||stopLossPct>99){showToast('Stop Loss de 1 a 99%');return;}
+      const stopLossPct=Number($('cfgStopLoss').value);
+      if(!Number.isInteger(stopLossPct)||stopLossPct<1||stopLossPct>99){
+        showToast('Stop Loss: indica un porcentaje entre 1 y 99');
+        return;
+      }
       const config={tradingCapital,stakePct,stopLossPct,brainEnabled:$('cfgBrainEnabled').checked};
       if(!config.brainEnabled){
         config.maxEntryPriceCents=Number($('cfgMaxPrice').value);
@@ -1396,7 +1419,7 @@ class OfficialFeed:
 def get_feed():
     return OfficialFeed()
 @st.cache_resource
-def get_net_component(version='radar_90_sl'):
+def get_net_component(version='94_control'):
     folder=pathlib.Path(tempfile.mkdtemp(prefix='jc_edge_'))
     (folder/'index.html').write_text(HTML_APP,encoding='utf-8')
     return components.declare_component('jc_edge_net',path=str(folder))
@@ -1410,75 +1433,163 @@ class PaperEngine:
         self.state=dict(history=[],accountCash=200.,assignedCapital=200.,metaBalance=300.,
             stakePct=5,test500=True,activePos=None,roundNumber=0,
             botRunning=False,entriesThisRound=0,pendingPositions=[],brainEnabled=True,
-            maxEntryPriceCents=55,takeProfitCents=80,maxEntriesPerRound=1,reentry={})
+            maxEntryPriceCents=55,takeProfitCents=80,maxEntriesPerRound=1,stopLossPct=50,reentry={})
         self.tape={'UP':deque(maxlen=60),'DOWN':deque(maxlen=60)}
         path=pathlib.Path(os.getenv('JC_DATA_DIR','data')) ; path.mkdir(parents=True,exist_ok=True)
         self.db=sqlite3.connect(path/'jc_paper_net_500_v1.sqlite3',check_same_thread=False); self.db.execute('CREATE TABLE IF NOT EXISTS state (id INTEGER PRIMARY KEY, payload TEXT NOT NULL)'); row=self.db.execute('SELECT payload FROM state WHERE id=1').fetchone()
         if row:self.state.update(json.loads(row[0]))
         self.state.setdefault('tradingCapital',self.state['assignedCapital'])
         self.state.setdefault('unallocated',0.)
+        self.state['maxEntryPriceCents']=min(95,self.state['maxEntryPriceCents'])
+        current=self.state['roundNumber']
+        if any(h.get('ronda')==f'btc-updown-5m-{current}' and h.get('motivo')=='SL'
+               for h in self.state['history']):
+            self.state['stoppedRound']=current
         self.state.pop('radarConfirmed',None)
         for key in ('multiEntry','minProfitUsd','brainMode','sensitivity','minScore','minEdgeCents','trailProfile',
                     'locked'):
             self.state.pop(key,None)
         sl=self.state.get('stopLossPct')
         if type(sl) not in (int,float) or not 1<=sl<=99 or not float(sl).is_integer():
-            self.state['stopLossPct']=10
+            self.state['stopLossPct']=50
         p=self.state['activePos']
         if p:
+            if p.get('mode')!='configured':
+                p.update(mode='auto',targetCents='AUTO')
             if not 1<=float(p.get('stopPct') or 0)<=99:
                 p['stopPct']=self.state['stopLossPct']
             p['stopCents']=self.stop_price(p)
-            if p.get('mode')!='configured':
-                p.update(mode='auto',targetCents='AUTO')
             p.pop('minProfitUsd',None)
             if (p.get('sell') or {}).get('reason') not in ('MANUAL','SL'):
                 p.pop('sell',None)
         self.intent=None
         self.bootToken=secrets.token_hex(16)
-        self.state["botRunning"]=False
+        # Restaurar solo la orden de iniciar que el usuario ya guardó.
+        # Una instalación nueva o pausada sigue pausada.
+        self.state["botRunning"]=self.state.get("botRunning") is True
         self.save()
+        self.cb_ws='Conectando'
+        self.cb_rest='En espera'
+        self.cb_book_source=self.cb_trade_source='Pendiente'
+        self.cb_events={}
+        self.cb_ws_at=0
+        threading.Thread(target=self.coinbase_http,daemon=True).start()
         threading.Thread(target=self.coinbase,daemon=True).start();threading.Thread(target=self.loop,daemon=True).start();threading.Thread(target=self.settlement_loop,daemon=True).start()
     def save(self):
         try:
             with self.db:self.db.execute('INSERT OR REPLACE INTO state VALUES(1,?)',(json.dumps(self.state,allow_nan=False),))
             self.storageError=''
         except Exception as e:self.storageError='Error guardando: '+str(e);self.state['botRunning']=False
+    @staticmethod
+    def cb_time(value):
+        return datetime.datetime.fromisoformat(value.replace('Z','+00:00')).timestamp()
+
+    def cb_trades(self,rows,now,source):
+        start=int(now)//300*300
+        cutoff=max(start,now-60)
+        events={i:e for i,e in self.cb_events.items() if e[0]>=cutoff}
+        for m in rows:
+            t=self.cb_time(m['time'])
+            if not cutoff<=t<=min(now+1,start+299.999999):continue
+            i=int(m['trade_id'])
+            price=float(m['price'])
+            qty=float(m['size'])
+            if i in events or m['side'] not in ('buy','sell') or not (0<price<1e7 and 0<qty<1e8):continue
+            events[i]=(t,price,price*qty*(1 if m['side']=='sell' else -1),source)
+        self.cb_events=events
+        if not events:return
+        ordered=[events[i] for i in sorted(events,key=lambda i:(events[i][0],i))]
+        self.tradeAt,self.btc,_,self.cb_trade_source=ordered[-1]
+        self.samples=deque((t,v) for t,v,_,_ in ordered)
+        self.trades=deque((t,x) for t,_,x,_ in ordered if t>=now-30)
+        for t,v,_,_ in ordered:self.candle[int(t)//10]=v
+
+    def coinbase_http(self):
+        # Mismos datos BTC-USD de Coinbase Exchange. Nunca sustituir por contratos.
+        def poll(kind):
+            url='https://api.exchange.coinbase.com/products/BTC-USD/'
+            session=requests.Session()
+            backoff=1
+            while True:
+                now=time.time()
+                if (kind=='book' and now-self.cb_ws_at<2) or (kind=='trades' and
+                    now-self.tradeAt<2 and len({int(t) for t,_ in self.samples if t>=now-25})>=3):
+                    time.sleep(.5)
+                    continue
+                try:
+                    r=session.get(url+('book?level=2' if kind=='book' else 'trades?limit=100'),timeout=(4,5))
+                    r.raise_for_status()
+                    data=r.json()
+                    if kind=='book':
+                        stamp=self.cb_time(data['time'])
+                        bids,asks=({float(p):float(q) for p,q,*_ in data[k][:32]} for k in ('bids','asks'))
+                        if not bids or not asks or max(bids)>=min(asks):raise ValueError('Libro inválido')
+                        with self.lock:
+                            now=time.time()
+                            if -1<=now-stamp<5 and stamp>self.bookAt:
+                                self.bids,self.asks,self.bookAt=bids,asks,min(now,stamp)
+                                self.cb_book_source='REST'
+                    else:
+                        with self.lock:self.cb_trades(data,time.time(),'REST')
+                    self.cb_rest='Disponible'
+                    backoff=1
+                except Exception as exc:
+                    self.cb_rest=kind+' · '+type(exc).__name__+' '+str(getattr(getattr(exc,'response',None),'status_code',''))
+                    backoff=min(16,backoff*2)
+                time.sleep(backoff)
+        threading.Thread(target=poll,args=('trades',),daemon=True).start()
+        poll('book')
+
     def coinbase(self):
-        import websocket
+        delay=1
         while True:
             ws=None
-            # Solo operaciones recibidas en esta ronda.
             try:
-                ws=websocket.create_connection('wss://ws-feed.exchange.coinbase.com',timeout=10);ws.send(json.dumps(dict(type='subscribe',product_ids=['BTC-USD'],channels=['level2_batch','matches'])))
-                with self.lock:self.bids={};self.asks={};self.bookAt=0
+                import websocket
+                ws=websocket.create_connection('wss://ws-feed.exchange.coinbase.com',timeout=10)
+                ws.send(json.dumps(dict(type='subscribe',product_ids=['BTC-USD'],
+                                        channels=['level2_batch','matches','heartbeat'])))
+                bids=asks=None
+                last_book=time.time()
+                last_trade=last_book
                 while True:
-                    m=json.loads(ws.recv());now=time.time()
+                    m=json.loads(ws.recv())
+                    now=time.time()
+                    kind=m.get('type')
+                    if kind=='error':raise ConnectionError('Suscripción rechazada')
+                    if now-last_book>12 or now-last_trade>45:raise TimeoutError('Canal inactivo')
+                    if m.get('product_id')!='BTC-USD':continue
+                    if kind=='snapshot':
+                        bids,asks=({float(p):float(q) for p,q in m[k]} for k in ('bids','asks'))
+                        continue
                     with self.lock:
-                        if m.get('type')=='snapshot':self.bids={float(p):float(q) for p,q in m['bids']};self.asks={float(p):float(q) for p,q in m['asks']};self.bookAt=now
-                        elif m.get('type')=='l2update':
+                        if kind=='l2update' and bids is not None:
                             for side,p,q in m['changes']:
-                                book=self.bids if side=='buy' else self.asks;p=float(p);q=float(q)
+                                book=bids if side=='buy' else asks
+                                p=float(p);q=float(q)
                                 if q:book[p]=q
                                 else:book.pop(p,None)
-                            self.bookAt=now
-                        elif m.get('type')=='match':
-                            t=datetime.datetime.fromisoformat(m['time'].replace('Z','+00:00')).timestamp()
-                            if int(t)//300!=int(now)//300 or t<self.tradeAt:continue
-                            self.btc=float(m['price']);self.tradeAt=t
-                            self.trades.append((t,self.btc*float(m['size'])*(1 if m['side']=='sell' else -1)))
-                            self.samples.append((t,self.btc))
-                            self.candle[int(t)//10]=self.btc
-                        while self.trades and self.trades[0][0]<now-30:self.trades.popleft()
-                        while self.samples and self.samples[0][0]<now-60:self.samples.popleft()
-                        self.candle=dict(sorted(self.candle.items())[-40:])
-            except Exception:
-                with self.lock:self.bookAt=0
+                            stamp=self.cb_time(m['time'])
+                            if -1<=now-stamp<5 and stamp>=self.bookAt:
+                                self.bids,self.asks=bids,asks
+                                self.cb_ws_at=self.bookAt=min(now,stamp)
+                                self.cb_book_source='WS'
+                                self.cb_ws='Conectado'
+                                last_book=now
+                                delay=1
+                        elif kind in ('match','last_match'):
+                            self.cb_trades([m],now,'WS')
+                            last_trade=now
+            except Exception as exc:
+                self.cb_ws=('Falta websocket-client' if isinstance(exc,(ImportError,AttributeError))
+                            else 'Reconectando · '+type(exc).__name__+' '+str(getattr(exc,'status_code','')))
+                self.cb_ws_at=0
             finally:
                 if ws:
                     try:ws.close()
                     except Exception:pass
-            time.sleep(2)
+            time.sleep(delay)
+            delay=min(20,delay*2)
     @staticmethod
     def get(url,**params):
         r=requests.get(url,params=params,timeout=5);r.raise_for_status();return r.json()
@@ -1499,7 +1610,7 @@ class PaperEngine:
                     ids=dict(zip([x.upper() for x in self.parse(m['outcomes'])],self.parse(m['clobTokenIds'])))
                     if m.get('slug')!=slug or set(ids)!={'UP','DOWN'}:raise ValueError('Mercado inválido')
                     rate=self.terms(m)
-                    with self.lock:self.market=dict(slug=slug,ids=ids,rate=rate,minimum=float(m['orderMinSize']));self.polyAt=0
+                    with self.lock:self.market=dict(slug=slug,ids=ids,rate=rate);self.polyAt=0
                 tasks={d:pool.submit(self.get,'https://clob.polymarket.com/book',token_id=t) for d,t in self.market['ids'].items()}
                 fetched={}
                 for d,task in tasks.items():
@@ -1614,6 +1725,7 @@ class PaperEngine:
         self.radar_side=self.turn_at=None
         self.side = self.candidate = None
         self.since = self.last_sample = self.supported_at = 0
+        self.last_oracle = None
         self.smoothed = 0.
         self.signal = self.intent = None
         self.pressure_ema = None
@@ -1622,8 +1734,10 @@ class PaperEngine:
         now=time.time()
         self.error=''
         p=self.state['activePos']
+        f={}
         try:
-            self.update_signal(start,now,self.feed.snapshot())
+            f=self.feed.snapshot()
+            self.update_signal(start,now,f)
         except (KeyError,TypeError,ValueError,ArithmeticError):
             self.reset_signal()
             self.entryStatus='Datos incompletos · sin nuevas compras'
@@ -1631,7 +1745,7 @@ class PaperEngine:
                 and 0<=now-self.polyAt<5):
             self.observe_books(now)
             if p:
-                self.handle_exit(p,now)
+                self.handle_exit(p,now,f)
         if not p:
             self.try_entry(start,now)
     def update_signal(self,start,now,f):
@@ -1641,26 +1755,29 @@ class PaperEngine:
         ts=o.get('timestamp',0)/1000
         left=start+300-now
         if not (f.get('start')==start and target and o.get('value') and
-                start<=ts<start+300 and -1<=now-ts<min(18,left/2) and
+                start<=ts<start+300 and -1<=now-ts<18 and
                 -1<=now-o.get('received_at',0)/1000<5 and not f.get('tick_stuck')
                 and start<=self.tradeAt<=now+1 and now-self.tradeAt<4
                 and start<=self.bookAt<=now and now-self.bookAt<5
                 and self.bids and self.asks and len(self.samples)>=3):
             self.reset_signal()
-            self.entryStatus=f.get('error') or 'Esperando datos vigentes de BTC y del libro'
+            self.entryStatus=(f.get('error') or
+                ('Esperando libro Coinbase' if not start<=self.bookAt<=now or now-self.bookAt>=5 or not self.bids or not self.asks
+                 else 'Esperando operaciones Coinbase' if self.tradeAt<start or now-self.tradeAt>=4
+                 else 'Midiendo variación de BTC' if len(self.samples)<3 else 'Esperando BTC oficial vigente'))
             return
         if getattr(self,'reference',None)!=float(target):
             self.reset_signal()
             self.reference=float(target)
         if self.last_sample and self.tradeAt-self.last_sample>4:
             self.reset_signal()
-        if self.tradeAt==self.last_sample:
-            # Un tick repetido no confirma un giro ni autoriza una compra.
-            if self.signal:
-                self.signal['ready']=False
-                self.signal['status']='Esperando otro movimiento de BTC'
+        oracle_tick=(ts,float(o['value']))
+        if self.tradeAt==self.last_sample and self.last_oracle==oracle_tick and self.signal:
+            # Una lectura vigente sigue siendo válida hasta recibir otra.
+            self.signal['oracleAge']=now-ts
             return
         self.last_sample=self.tradeAt
+        self.last_oracle=oracle_tick
         dist=float(o['value'])-float(target)
         # Comparar cambios del spot, nunca su nivel absoluto con el target.
         prices={int(t):v for t,v in self.samples if t>=max(start,now-25)}
@@ -1685,54 +1802,15 @@ class PaperEngine:
         strength=self.smoothed
         side='UP' if strength>0 else 'DOWN'
         score=min(99,round(50+50*abs(strength)))
-        reversing=self.side and self.side!=side
-        # Más exigente cuando los flujos se contradicen o el precio cruza el objetivo.
-        disagreement=abs(momentum-cvd)/2
-        # Umbral más bajo → más entradas (antes: 61 + 6*dis + 5*(1-dist) + 5 si giro)
-        threshold=52+round(4*disagreement+3*(1-abs(distance)))+(3 if reversing else 0)
-        aligned=dist*strength>0 and raw*strength>0
-        sign=1 if side=='UP' else -1
-        path=sum(steps[-8:])
-        recent=series[-1]-series[max(0,len(series)-4)]
-        # Continuidad menos exigente: menos ticks, menos subidas, CVD/OBI/distancia más blandos
-        rising=sum(sign*(b-a)>0 for a,b in list(zip(series,series[1:]))[-8:])
-        coherent=(len(series)>=4 and rising>=2 and sign*recent>0
-                  and sign*delta>max(scale*.7,.40*path) and sign*cvd>.05
-                  and sign*obi>-0.05 and sign*distance>.12)
-        # Score mínimo bajado de 70 → 58
-        strong=aligned and score>=max(58,threshold)
-        eligible=strong and coherent
-        if eligible and side!=self.side:
-            if self.candidate!=side or now-self.since>3:
-                self.candidate,self.since=side,now
-            # Confirmación más rápida (antes 2s giro / 1s normal)
-            elif now-self.since >= (1 if reversing else 0.6):
-                self.side=side
-                self.candidate=None
-        else:
-            self.candidate=None
-        ready=eligible and self.side==side
-        if ready:
-            self.supported_at=now
-        elif now-self.supported_at>5 and not self.candidate:
-            self.side=None
+        # Los indicadores aportan al resultado ponderado; ninguno tiene veto.
+        # No se exige unanimidad, continuidad adicional ni segundos de espera.
+        strong=score>=58
+        self.side=side if strong else None
+        self.candidate=None
+        ready=strong
+        if ready:self.supported_at=now
         radar=self.radar_reading(now,strength,ready)
-        if ready:
-            status=''
-        elif eligible:
-            status='Confirmando giro' if reversing else 'Confirmando dirección'
-        elif sign*distance<=.12:
-            status='BTC cerca del objetivo o en dirección contraria'
-        elif not aligned:
-            status='El impulso y la dirección aún no coinciden'
-        elif score<max(58,threshold):
-            status=f'Fuerza {score}/100 · entrada desde {max(58,threshold)}/100'
-        elif len(series)<4 or rising<2 or sign*recent<=0 or sign*delta<=max(scale*.7,.40*path):
-            status='Movimiento de BTC sin continuidad'
-        elif sign*cvd<=.05:
-            status='El volumen no confirma la dirección'
-        else:
-            status='El libro no confirma la dirección'
+        status='' if ready else f'Fuerza {score}/100 · entrada desde 58/100'
         self.signal=dict(direction=self.side,score=score if ready else None,ready=ready,
             status=status if ready else 'Sin compra · '+status,radar=radar,
             reference=float(target),oraclePrice=float(o['value']),oracleAge=now-ts,confirmed=bool(strong and self.side==side),
@@ -1834,31 +1912,25 @@ class PaperEngine:
             return wait('Prueba de 500 · esperando liquidaciones')
         if not s['test500'] and self.goal_progress()['reached']:
             return wait('Meta alcanzada')
+        auto=s['brainEnabled']
         if s.get('stoppedRound')==start:
             return wait('Stop Loss · esperando la próxima ronda')
-        auto=s['brainEnabled']
         if not auto and s['maxEntriesPerRound'] and s['entriesThisRound']>=s['maxEntriesPerRound']:
             return wait('Límite de compras de esta ronda alcanzado')
         if not sig.get('ready'):
             return wait(sig.get('status') or self.entryStatus)
-        if sig['oracleAge']>min(14,(start+300-now)/3):
-            return wait('Precio oficial atrasado para abrir posición')
-
         if start+300-now<=2:
             return wait('Ronda por finalizar')
+        if sig['oracleAge']>=start+300-now:
+            return wait('Precio oficial atrasado para abrir posición')
         if not self.market or self.market['slug']!=f'btc-updown-5m-{start}' or not 0<=now-self.polyAt<5:
             return wait('Esperando libro de la ronda')
-        q=self.quotes[d]
-        if not 0<=now-self.polyAt<2.5 or not 0<=now-q['at']<2.5:
-            return wait('Esperando cotizaciones recientes')
-        opposite=self.quotes['DOWN' if d=='UP' else 'UP']
-        if q['ask']<=0 or opposite['bid']<=0 or opposite['ask']>=100:
+        q=self.quotes.get(d)
+        if not q or not 0<=now-q['at']<5:
+            return wait('Esperando cotización vigente')
+        if not 0<q['ask']<100 or not 0<q['bid']<=q['ask']:
             return wait('Libro incompleto · sin compra')
-        if auto and opposite['bid']-q['ask']>35:
-            return wait('El contrato contrario domina el mercado')
-        if abs(q['at']-opposite['at'])>2.5:
-            return wait('Libros desincronizados')
-        limit=q['ask'] if auto else s['maxEntryPriceCents']
+        limit=95 if auto else min(95,s['maxEntryPriceCents'])
         if q['ask']>limit:
             return wait(f'{d} a {q["ask"]:.2f}¢ · límite {limit}¢')
         budget=self.purchase_amount(s['tradingCapital'],s['stakePct'])
@@ -1867,8 +1939,10 @@ class PaperEngine:
 
         rate=self.market['rate']
         buy=self.fill(q['asks'],rate,budget=budget,limit=limit)
-        if not buy or buy['qty']<self.market['minimum']:
-            return wait('Revisando liquidez y tamaño mínimo')
+        if not buy:
+            return wait('Liquidez insuficiente para la compra')
+        # PAPER: respetar el presupuesto configurado sin exigir una cantidad
+        # mínima de contratos ni elevar el importe de la compra.
         qty=buy['qty']
         cost=round(buy['gross']+buy['fee'],6)
         resale=self.fill(q['bids'],rate,quantity=qty)
@@ -1876,46 +1950,26 @@ class PaperEngine:
             return wait('Esperando profundidad para vender la posición completa')
         friction=max(0,100*(cost-resale['gross']+resale['fee'])/qty)
         room=100*(qty-cost)/qty
-        if auto:
-            noise,trend,last=self.movement(d)
-            tape=self.tape[d]
-            recent=list(tape)[-6:]
-            # Menos exigente con el tape del contrato
-            if (len(recent)<3 or recent[-1][0]-recent[0][0]<0.6 or recent[-1][0]!=q['at']
-                    or any(b[0]-a[0]>4 for a,b in zip(recent,recent[1:]))):
-                return wait('Leyendo el movimiento del contrato')
-            changes=[b[1]-a[1] for a,b in zip(recent,recent[1:])]
-            # Acepta menos avance y menos margen tras comisiones
-            if (sum(x>0 for x in changes)<1 or last<0 or trend<=.35*sum(map(abs,changes))
-                    or room<=1.2*friction+noise*0.7 or q['ask']-q['bid']>max(trend,0.3)):
-                return wait('Esperando avance con margen tras comisiones')
-            if trend<=friction*0.7+noise*.3:
-                return wait('El avance todavía no cubre el coste de operar')
-            gate=s['reentry'].get(d)
-            if gate:
-                # Reentrada más fácil tras un cierre
-                if gate['price']-gate['low']<gate['pullback']*0.6 or q['bid']<=gate['low']+noise*0.5 or last<=0:
-                    return wait('Sin nueva entrada · esperando retroceso y recuperación')
-            if start+300-now<max(2.5,friction/max(.15,trend)*(tape[-1][0]-tape[max(0,len(tape)-6)][0])*0.7):
-                return wait('Poco tiempo para recuperar costes al ritmo actual')
-            if self.intent and abs(buy['avg']-self.intent['ref'])>max(noise*3,friction*1.5,1.5):
-                return wait('Cambio brusco de precio · reevaluando')
+        # Usar el mismo cálculo de comisiones y profundidad que al cerrar.
+        immediate=self.proceeds(dict(principal=buy['gross'],buyFee=buy['fee']),resale)
+        stop_usd=round(cost*s['stopLossPct']/100,6)
+        if immediate<=-stop_usd:
+            return wait(f'Salida inmediata: -${-immediate:.2f} · stop ${stop_usd:.2f} · esperando mejor precio')
+        indicators={key:round(value,6) for key,_,value in sig.get('ind',[])}
+        if auto and room<=friction:
+            return wait('Margen insuficiente después de comisiones')
         margin=room-friction
-        # Intent más corto: confirma con el siguiente tick más rápido
-        if not self.intent or self.intent['direction']!=d or now-self.intent['at']>2.5:
-            self.intent=dict(direction=d,at=now,ref=q['ask'])
-            self.entryStatus='Verificando compra con el siguiente libro'
-            sig['status']=self.entryStatus
-            return
-        if q['at']<=self.intent['at']:
-            return
-        order=self.intent
+        # PAPER: ejecutar contra el libro actual si la señal sigue vigente.
+        # No cancelar por variación del precio ni esperar una segunda lectura.
+        order=dict(direction=d,at=now,ref=q['ask'])
         s['activePos']=dict(direction=d,slug=self.market['slug'],round=start,stopPct=s['stopLossPct'],
             mode='auto' if auto else 'configured',stopCents=0,entryCents=buy['avg'],
             targetCents='AUTO' if auto else s['takeProfitCents'],
-            stakeUsd=cost,contracts=qty,currentCents=q['bid'],openTime=self.clock('%H:%M:%S'),
+            stakeUsd=cost,contracts=qty,currentCents=q['bid'],openTime=datetime.datetime.fromtimestamp(now,ZoneInfo('America/New_York')).strftime('%H:%M:%S'),
             rate=rate,buyFee=buy['fee'],principal=buy['gross'],signalScore=sig['score'],
             ref=order['ref'],delayMs=round(1000*(now-order['at'])),opened=now,limit=limit,
+            netAtEntry=immediate,stopUsd=stop_usd,entryBid=resale['avg'],
+            entryIndicators=indicators,entryBookAgeMs=round(1000*(now-q['at'])),
             budget=budget,entryReason='SEÑAL CONFIRMADA',edgeMeta=round(margin,3),
             peakNet=None,decision='Evaluando impulso',targetBTC=sig.get('reference'),
             btcAtEntry=sig.get('oraclePrice'),lagAtEntry=sig['oracleAge'],entryCostCents=round(friction,4))
@@ -1943,11 +1997,40 @@ class PaperEngine:
             if p['contracts']*(mid-p['rate']*mid*(1-mid))<recovery:lo=mid
             else:hi=mid
         return round(100*hi,3)
-    def handle_exit(self,p,now):
+
+    def exit_btc_context(self,p,now,f):
+        # Usar el precio oficial de esta ronda, independientemente de la señal.
+        o=(f or {}).get('oracle') or {}
+        target=(f or {}).get('target')
+        ts=(o.get('timestamp') or 0)/1000
+        received=(o.get('received_at') or 0)/1000
+        left=p['round']+300-now
+        if (not f or f.get('start')!=p['round'] or f.get('tick_stuck')
+                or not target or not o.get('value') or not p['round']<=ts<p['round']+300
+                or not -1<=now-ts<18 or not -1<=now-received<5 or left<=0):
+            return None
+        sign=1 if p['direction']=='UP' else -1
+        margin=sign*(float(o['value'])-float(target))
+        if ts>p.get('exitBtcAt',0):
+            prev=p.get('exitBtcMargin')
+            p['exitBtcFalling']=prev is not None and margin<prev
+            p['exitBtcAt']=ts
+            p['exitBtcMargin']=margin
+        # Las variaciones recientes de BTC estiman cuánto puede cambiar antes
+        # del cierre. No se mezcla el nivel de Coinbase con el target oficial.
+        series=list({int(t):v for t,v in getattr(self,'samples',[]) if t>=max(p['round'],now-20)}.values())
+        steps=sorted(abs(b-a) for a,b in zip(series,series[1:]))
+        scale=max(1.,steps[len(steps)//2]) if steps else 1.
+        uncertainty=scale*math.sqrt(max(1.,left/5.))
+        return dict(margin=margin,weakening=(margin<=0 or
+                    (margin<=uncertainty and p.get('exitBtcFalling',False))))
+
+    def handle_exit(self,p,now,f=None):
         q=self.quotes[p['direction']]
         if not 0<=now-q['at']<5 or q['at']<p['opened']:
             return
         order=p.get('sell')
+        protect=False
         manual=bool(order and order['reason']=='MANUAL')
         configured=p.get('mode')=='configured'
         # El Stop Loss tiene prioridad sobre TP, señal y exigencia de beneficio.
@@ -1977,13 +2060,11 @@ class PaperEngine:
                     pullback=max(.1,self.movement(p['direction'])[0],q['ask']-q['bid']))
                 self.record_close(p,cur,'SL',market_sale)
                 self.state['activePos']=None
-                self.state['stoppedRound']=p['round']
-                self.entryStatus='Stop Loss · esperando la próxima ronda'
                 self.reset_signal()
                 self.save()
                 return
         floor=p['targetCents'] if configured and not manual else 0
-        sale=self.fill(q['bids'],p['rate'],quantity=p['contracts'],limit=floor)
+        sale=self.fill(q['bids'],p['rate'],quantity=p['contracts'],limit=floor) if floor else market_sale
         if not sale:
             if configured and not manual:
                 mark=self.fill(q['bids'],p['rate'],quantity=p['contracts'])
@@ -2008,40 +2089,57 @@ class PaperEngine:
             noise,trend,last=self.movement(direction)
             left=p['round']+300-now
             spread=max(0,q['ask']-q['bid'])
-            # Solo precio realizable y costes. La señal se registra para auditoría.
+            # La ganancia neta ya descuenta la entrada y la salida.
             draw=100*(p['peakNet']-net)/p['contracts']
-            tolerance=max(.1,2*spread,2*noise,35*p['peakNet']/p['contracts'])
+            peak_c=max(0.,100*p['peakNet']/p['contracts'])
+            tolerance=max(.1,spread,2*noise,.25*peak_c)
+            ctx=self.exit_btc_context(p,now,f)
+            # Si no hay BTC vigente, proteger una ganancia importante frente a
+            # una caída significativa del contrato, no frente a un tick aislado.
+            fees=p['buyFee']+sale['fee']
+            contract_risk=(p['peakNet']>fees and last<=0 and
+                           draw>=max(2*tolerance,.35*peak_c))
+            # Con profundidad suficiente, ejecutar en el libro que activa la protección.
+            protect=(not configured and p['peakNet']>=round(.10*p['stakeUsd'],6)
+                     and 0<net<=.75*p['peakNet'])
             reason=None
             if net<=0:
                 p['decision']='Mantener · la venta no cubre inversión y comisiones'
             elif configured:
                 reason='TP'
+            elif protect:
+                reason='TRAIL'
             elif left<=max(3,2*(now-q['at'])+1):
                 reason='TIME'
             elif 100-cur<=max(.1,min(2,2*spread),min(3,noise*.6)):
                 reason='ROOM'
-            elif draw>=tolerance:
+            elif ctx is not None and ctx['weakening'] and draw>=tolerance:
                 reason='TRAIL'
+            elif ctx is None and contract_risk:
+                reason='TRAIL'
+            elif ctx is not None and ctx['margin']>0 and not ctx['weakening']:
+                p['decision']='Mantener · BTC sigue a favor'
             else:
-                p['decision']='Mantener · retroceso por debajo del umbral'
+                p['decision']='Mantener · evaluando precio y tiempo'
             # Exigir que la causa siga vigente al simular el siguiente libro.
             if not reason:
                 if order:
                     p.pop('sell')
                     self.save()
                 return
-            p['decision']={'TP':'Objetivo configurado alcanzado','TIME':'Fin de ronda próximo','ROOM':'Escaso margen restante',
-                           'TRAIL':'Retroceso superior al ruido'}[reason]
-            if not order:
-                p['sell']=dict(reason=reason,at=now,ref=cur,peakNet=p['peakNet'],estNet=net,
+            p['decision']={'TP':'Objetivo configurado alcanzado','TIME':'Fin de ronda próximo','REV':'Giro confirmado','ROOM':'Escaso margen restante',
+                           'TRAIL':'Protección de ganancias','EXHAUST':'Impulso agotado'}[reason]
+            if not order or protect:
+                order=p['sell']=dict(reason=reason,at=now,ref=cur,peakNet=p['peakNet'],estNet=net,
                                sigDir=sig.get('direction'),sigScore=sig.get('score'),
                                volC=noise,velC=trend,noise=tolerance,givebackC=draw)
-                self.save()
-                return
+                if not protect:
+                    self.save()
+                    return
             order['reason']=reason
         else:
             p['decision']='Cierre manual solicitado'
-        if q['at']<=order['at']:
+        if (manual or not protect) and q['at']<=order['at']:
             return
         self.state['reentry'][p['direction']]=dict(at=now,price=cur,low=cur,
             pullback=max(.1,self.movement(p['direction'])[0],q['ask']-q['bid']))
@@ -2051,10 +2149,10 @@ class PaperEngine:
         self.save()
     def record_close(self,p,price,reason,fill=None):
         s=self.state
-        if reason=='SL' and (not fill or fill['qty']!=p['contracts']):
-            raise ValueError('Venta incompleta')
-        if reason not in ('MANUAL','SL','EXPIRE_WIN','EXPIRE_LOSS'):
-            if not fill or fill['qty']!=p['contracts'] or self.proceeds(p,fill)<=0:
+        if reason not in ('EXPIRE_WIN','EXPIRE_LOSS'):
+            if not fill or fill['qty']!=p['contracts']:
+                raise ValueError('La venta no cubre la posición completa')
+            if reason not in ('MANUAL','SL') and self.proceeds(p,fill)<=0:
                 raise ValueError('La venta no deja beneficio neto')
         gross=round((fill['gross'] if fill else p['contracts']*price/100)-p['principal'],6)
         sellfee=fill['fee'] if fill else 0.
@@ -2062,8 +2160,15 @@ class PaperEngine:
         net=round(gross-fees,6)
         s['accountCash']=round(s['accountCash']+net,6)
         order=p.get('sell') if fill else None
-        demora_ms = round((time.time()-order['at'])*1000) if order and order.get('at') else None
-        s['history'].insert(0,dict(hora=p['openTime'],fecha=self.clock('%Y-%m-%d'),cierre=self.clock('%H:%M:%S'),
+        closed_utc=datetime.datetime.now(datetime.timezone.utc)
+        opened_utc=datetime.datetime.fromtimestamp(p['opened'],datetime.timezone.utc)
+        closed_local=closed_utc.astimezone(ZoneInfo('America/New_York'))
+        opened_local=opened_utc.astimezone(ZoneInfo('America/New_York'))
+        demora_ms = round((closed_utc.timestamp()-order['at'])*1000) if order and order.get('at') else None
+        if reason=='SL':
+            s['stoppedRound']=p['round']
+            self.entryStatus='Stop Loss · esperando la próxima ronda'
+        s['history'].insert(0,dict(hora=opened_local.strftime('%H:%M:%S'),fecha=closed_local.strftime('%Y-%m-%d'),cierre=closed_local.strftime('%H:%M:%S'),
             ronda=p['slug'],motivo=reason,stop=round(p['stopCents'],3) if p['stopPct'] else 'OFF',
             objetivo=p['targetCents'],senal=p['direction'],entry=p['entryCents'],exit=price,net=net,
             resultado='GANADA' if net>0 else ('PERDIDA' if net<0 else 'EMPATE'),inversion=p['stakeUsd'],pnl=f"{net:+.2f} USD",
@@ -2077,14 +2182,16 @@ class PaperEngine:
             fuerzaAlCierre=order.get('sigScore') if order else None,
             modo=p.get('mode'),motivoEntrada=p.get('entryReason'),targetBTC=p.get('targetBTC'),
             btcEntrada=p.get('btcAtEntry'),retrasoBTC=p.get('lagAtEntry'),costeEntradaSalidaCentavos=p.get('entryCostCents'),
-            edgeEntrada=p.get('edgeMeta'),stopPct=p.get('stopPct'),stopUsd=round(p['stakeUsd']*p.get('stopPct',0)/100,6),
-            stopPendienteAlVencer=bool(reason.startswith('EXPIRE') and (p.get('sell') or {}).get('reason')=='SL'),
+            edgeEntrada=p.get('edgeMeta'),netoSalidaInmediata=p.get('netAtEntry'),
+            stopUSD=p.get('stopUsd'),ventaMediaAlEntrar=p.get('entryBid'),
+            edadLibroEntradaMs=p.get('entryBookAgeMs'),
+            indicadoresEntrada=p.get('entryIndicators'),
             volatilidadMark=order.get('volC') if order else None,
             velocidadMark=order.get('velC') if order else None,
             ruidoTolerado=order.get('noise') if order else None,
             givebackCents=order.get('givebackC') if order else None,
-            abiertaUTC=datetime.datetime.fromtimestamp(p['opened'],datetime.timezone.utc).isoformat(),
-            cierreUTC=datetime.datetime.now(datetime.timezone.utc).isoformat(),limite=p['limit'],presupuesto=p['budget']))
+            abiertaUTC=opened_utc.isoformat(),cierreUTC=closed_utc.isoformat(),limite=p['limit'],presupuesto=p['budget'],
+            fechaEntrada=opened_local.strftime('%Y-%m-%d'),zonaHoraria='America/New_York'))
         if (len(s['history'])>=500 if s['test500'] else self.goal_progress()['reached']):
             s['botRunning']=False
             self.intent=None
@@ -2115,24 +2222,21 @@ class PaperEngine:
                 cap=v.get('tradingCapital',s['tradingCapital'])
                 enabled=v.get('brainEnabled')
                 sl=v.get('stopLossPct',s['stopLossPct'])
-                if type(sl) not in (int,float) or not 1<=sl<=99 or not float(sl).is_integer():
-                    self.notice='Stop Loss de 1 a 99%'
-                    self.ack=c.get('id')
-                    return
                 settings={}
                 if enabled is False:
                     price=v.get('maxEntryPriceCents',s['maxEntryPriceCents'])
                     tp=v.get('takeProfitCents',s['takeProfitCents'])
                     count=v.get('maxEntriesPerRound',s['maxEntriesPerRound'])
                     if not (all(type(x) in (int,float) and float(x).is_integer() for x in (price,tp,count))
-                            and 1<=price<tp<=99 and 0<=count<=100):
+                            and 1<=price<=95 and price<tp<=99 and 0<=count<=100):
                         self.notice='Revisa precio máximo, objetivo y compras por ronda'
                         self.ack=c.get('id')
                         return
                     settings=dict(maxEntryPriceCents=int(price),takeProfitCents=int(tp),maxEntriesPerRound=int(count))
                 if (type(pct) in (int,float) and .01<=pct<=100 and round(pct,2)==pct
                         and type(cap) in (int,float) and 0<cap<=1e9 and round(cap,2)==cap
-                        and self.purchase_amount(cap,pct)>0 and type(enabled) is bool):
+                        and self.purchase_amount(cap,pct)>0 and type(enabled) is bool
+                        and type(sl) in (int,float) and 1<=sl<=99 and float(sl).is_integer()):
                     if cap!=s['tradingCapital']:
                         committed=round(s['accountCash']-self.available(),6)
                         if cap>s['accountCash'] or cap<committed:
@@ -2147,7 +2251,7 @@ class PaperEngine:
                     mode='Automático' if enabled else 'Compras configuradas'
                     self.notice=self.storageError or (mode+(' · para próximas compras' if s['botRunning'] else ' · pausado'))
                 else:
-                    self.notice='Revisa el capital y el porcentaje por compra'
+                    self.notice='Revisa el capital, el porcentaje por compra y el Stop Loss'
             else:self.notice='Orden no disponible'
             self.ack=c.get('id')
     def display_signal(self,now,f):
@@ -2167,7 +2271,7 @@ class PaperEngine:
             return dict(direction='UP' if dist>0 else 'DOWN' if dist<0 else None,
                         score=None,status='Solo frente al objetivo',delta=dist,
                         label=f'BTC {dist:+.2f} USD frente al objetivo',
-                        ind=[('Edge',f'${dist:+.2f}',math.tanh(dist/10))]),'Actualizando indicadores · sin compra'
+                        ind=[('Edge',f'${dist:+.2f}',math.tanh(dist/10))]),self.entryStatus if not sig else 'Actualizando indicadores · sin compra'
         radar=sig['radar']
         return dict(**radar,label=sig['label'],ind=sig['ind']),None
 
@@ -2200,7 +2304,7 @@ class PaperEngine:
             # Referencia visual independiente del oráculo, con hora original del trade.
             spot = None
             if (int(now_ts)//300*300 <= self.tradeAt <= now_ts + 1
-                    and now_ts-self.tradeAt < 3 and 1000 < self.btc < 10_000_000):
+                    and now_ts-self.tradeAt < 4 and 1000 < self.btc < 10_000_000):
                 spot = self.btc
             feed_alive = bool(f.get('feed_alive'))
             if btc_val is not None:
@@ -2222,10 +2326,11 @@ class PaperEngine:
                 purchaseUsd=self.purchase_amount(self.state['tradingCapital'],self.state['stakePct']),
                 botAvailable=self.bot_available(),
                 mark=mark, available=self.available(), spot=spot, goal=self.goal_progress(),
-                booksOk=books_ok, coinbaseOk=bool(0<=now_ts-self.bookAt<5 and 0<=now_ts-self.tradeAt<5),
+                booksOk=books_ok, coinbaseOk=bool(0<=now_ts-self.bookAt<5 and -1<=now_ts-self.tradeAt<4 and self.bids and self.asks),
+                cbDetail=f'Coinbase BTC-USD · Libro {self.cb_book_source} · Operaciones {self.cb_trade_source} · WebSocket {self.cb_ws} · REST {self.cb_rest}',
                 bootToken=self.bootToken, pressureUp=self.pressure_up(), ack=self.ack,
                 state=copy.deepcopy(self.state), signal=visible,
-                entryStatus=explanation or self.entryStatus,
+                entryStatus=('Stop Loss · esperando la próxima ronda' if self.state.get('stoppedRound')==int(now_ts)//300*300 else explanation or self.entryStatus),
                 error=motor_error, storageError=self.storageError, notice=self.notice,
                 btc=btc_val, btcFresh=fresh, feedAlive=feed_alive, source=source, btcLag=lag,
                 target=f['target'] if f['start']==int(now_ts)//300*300 else None,
@@ -2233,7 +2338,7 @@ class PaperEngine:
                 positionFresh=bool(p and books_ok and p['slug']==self.market['slug'])
             )
 @st.cache_resource
-def get_net_engine(version='radar_90_sl'):
+def get_net_engine(version='94_control'):
     return PaperEngine(get_feed())
 engine=get_net_engine()
 payload=engine.snapshot()
