@@ -650,7 +650,7 @@ HTML_APP = r"""<!DOCTYPE html>
           </label>
           <label for="cfgMaxEntries" class="flex items-center justify-between gap-3 py-4 border-t border-[#253039]">
             <span class="font-semibold">Compras por ronda</span>
-            <select id="cfgMaxEntries" class="hud-select" style="width:124px;font-size:16px;color-scheme:dark;appearance:auto"><option value="0">Sin límite</option><option value="1" selected>1</option><option value="2">2</option><option value="3">3</option><option value="4">4</option><option value="5">5</option><option value="6">6</option><option value="7">7</option><option value="8">8</option><option value="9">9</option><option value="10">10</option><option value="11">11</option><option value="12">12</option><option value="13">13</option><option value="14">14</option><option value="15">15</option><option value="16">16</option><option value="17">17</option><option value="18">18</option><option value="19">19</option><option value="20">20</option><option value="21">21</option><option value="22">22</option><option value="23">23</option><option value="24">24</option><option value="25">25</option><option value="26">26</option><option value="27">27</option><option value="28">28</option><option value="29">29</option><option value="30">30</option><option value="31">31</option><option value="32">32</option><option value="33">33</option><option value="34">34</option><option value="35">35</option><option value="36">36</option><option value="37">37</option><option value="38">38</option><option value="39">39</option><option value="40">40</option><option value="41">41</option><option value="42">42</option><option value="43">43</option><option value="44">44</option><option value="45">45</option><option value="46">46</option><option value="47">47</option><option value="48">48</option><option value="49">49</option><option value="50">50</option><option value="51">51</option><option value="52">52</option><option value="53">53</option><option value="54">54</option><option value="55">55</option><option value="56">56</option><option value="57">57</option><option value="58">58</option><option value="59">59</option><option value="60">60</option><option value="61">61</option><option value="62">62</option><option value="63">63</option><option value="64">64</option><option value="65">65</option><option value="66">66</option><option value="67">67</option><option value="68">68</option><option value="69">69</option><option value="70">70</option><option value="71">71</option><option value="72">72</option><option value="73">73</option><option value="74">74</option><option value="75">75</option><option value="76">76</option><option value="77">77</option><option value="78">78</option><option value="79">79</option><option value="80">80</option><option value="81">81</option><option value="82">82</option><option value="83">83</option><option value="84">84</option><option value="85">85</option><option value="86">86</option><option value="87">87</option><option value="88">88</option><option value="89">89</option><option value="90">90</option><option value="91">91</option><option value="92">92</option><option value="93">93</option><option value="94">94</option><option value="95">95</option><option value="96">96</option><option value="97">97</option><option value="98">98</option><option value="99">99</option><option value="100">100</option></select>
+            <select id="cfgMaxEntries" class="hud-select" style="width:124px;font-size:16px;color-scheme:dark;appearance:auto"><option value="0" selected>Sin límite</option></select>
           </label>
           <div class="text-xs text-[#94a3b8] py-2">Compra con señal confirmada hasta tu límite. Vende al alcanzar tu objetivo si queda ganancia neta.</div>
         </div>
@@ -1433,11 +1433,12 @@ class PaperEngine:
         self.state=dict(history=[],accountCash=200.,assignedCapital=200.,metaBalance=300.,
             stakePct=5,test500=True,activePos=None,roundNumber=0,
             botRunning=False,entriesThisRound=0,pendingPositions=[],brainEnabled=True,
-            maxEntryPriceCents=55,takeProfitCents=80,maxEntriesPerRound=1,stopLossPct=50,reentry={})
+            maxEntryPriceCents=55,takeProfitCents=80,maxEntriesPerRound=0,stopLossPct=50,reentry={})
         self.tape={'UP':deque(maxlen=60),'DOWN':deque(maxlen=60)}
         path=pathlib.Path(os.getenv('JC_DATA_DIR','data')) ; path.mkdir(parents=True,exist_ok=True)
         self.db=sqlite3.connect(path/'jc_paper_net_500_v1.sqlite3',check_same_thread=False); self.db.execute('CREATE TABLE IF NOT EXISTS state (id INTEGER PRIMARY KEY, payload TEXT NOT NULL)'); row=self.db.execute('SELECT payload FROM state WHERE id=1').fetchone()
         if row:self.state.update(json.loads(row[0]))
+        self.state['maxEntriesPerRound']=0
         self.state.setdefault('tradingCapital',self.state['assignedCapital'])
         self.state.setdefault('unallocated',0.)
         self.state['maxEntryPriceCents']=min(95,self.state['maxEntryPriceCents'])
@@ -1915,8 +1916,6 @@ class PaperEngine:
         auto=s['brainEnabled']
         if s.get('stoppedRound')==start:
             return wait('Stop Loss · esperando la próxima ronda')
-        if not auto and s['maxEntriesPerRound'] and s['entriesThisRound']>=s['maxEntriesPerRound']:
-            return wait('Límite de compras de esta ronda alcanzado')
         if not sig.get('ready'):
             return wait(sig.get('status') or self.entryStatus)
         if start+300-now<=2:
@@ -2145,7 +2144,7 @@ class PaperEngine:
             pullback=max(.1,self.movement(p['direction'])[0],q['ask']-q['bid']))
         self.record_close(p,cur,order['reason'],sale)
         self.state['activePos']=None
-        self.reset_signal()
+        self.intent=None
         self.save()
     def record_close(self,p,price,reason,fill=None):
         s=self.state
@@ -2232,7 +2231,7 @@ class PaperEngine:
                         self.notice='Revisa precio máximo, objetivo y compras por ronda'
                         self.ack=c.get('id')
                         return
-                    settings=dict(maxEntryPriceCents=int(price),takeProfitCents=int(tp),maxEntriesPerRound=int(count))
+                    settings=dict(maxEntryPriceCents=int(price),takeProfitCents=int(tp),maxEntriesPerRound=0)
                 if (type(pct) in (int,float) and .01<=pct<=100 and round(pct,2)==pct
                         and type(cap) in (int,float) and 0<cap<=1e9 and round(cap,2)==cap
                         and self.purchase_amount(cap,pct)>0 and type(enabled) is bool
