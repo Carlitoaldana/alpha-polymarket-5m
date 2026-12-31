@@ -545,47 +545,40 @@ HTML_APP = r"""<!DOCTYPE html>
           </div>
         </div>
 
-        <div class="grid grid-cols-2 lg:grid-cols-3 xl:grid-cols-6 gap-2.5 font-mono-tech text-xs">
+        <div class="grid grid-cols-2 lg:grid-cols-5 gap-2.5 font-mono-tech text-xs">
           <!-- 1. OBI -->
           <div class="p-3 rounded-lg bg-[#090d12] border border-[#1d2730]">
-            <div class="flex justify-between text-[10px] text-[#94a3b8]"><span>OBI</span><span id="indObiVal" class="text-[#00e5a0] font-bold">--</span></div>
+            <div class="flex justify-between text-[10px] text-[#94a3b8]"><span>OBI (5%)</span><span id="indObiVal" class="text-[#00e5a0] font-bold">--</span></div>
             <div class="w-full h-1.5 rounded-full bg-[#13191e] mt-2 overflow-hidden">
               <div id="indObiBar" class="h-full bg-[#00e5a0] transition-all duration-300" style="width: 62%;"></div>
             </div>
           </div>
           <!-- 2. CVD -->
           <div class="p-3 rounded-lg bg-[#090d12] border border-[#1d2730]">
-            <div class="flex justify-between text-[10px] text-[#94a3b8]"><span>CVD 30s</span><span id="indCvdVal" class="text-[#00e5a0] font-bold">--</span></div>
+            <div class="flex justify-between text-[10px] text-[#94a3b8]"><span>CVD 30s (30%)</span><span id="indCvdVal" class="text-[#00e5a0] font-bold">--</span></div>
             <div class="w-full h-1.5 rounded-full bg-[#13191e] mt-2 overflow-hidden">
               <div id="indCvdBar" class="h-full bg-[#00e5a0] transition-all duration-300" style="width: 68%;"></div>
             </div>
           </div>
           <!-- 3. Momentum -->
           <div class="p-3 rounded-lg bg-[#090d12] border border-[#1d2730]">
-            <div class="flex justify-between text-[10px] text-[#94a3b8]"><span>VELOCIDAD</span><span id="indMomVal" class="text-[#00e5a0] font-bold">--</span></div>
+            <div class="flex justify-between text-[10px] text-[#94a3b8]"><span>VELOCIDAD (25%)</span><span id="indMomVal" class="text-[#00e5a0] font-bold">--</span></div>
             <div class="w-full h-1.5 rounded-full bg-[#13191e] mt-2 overflow-hidden">
               <div id="indMomBar" class="h-full bg-[#00e5a0] transition-all duration-300" style="width: 64%;"></div>
             </div>
           </div>
           <!-- 4. Lag Polymarket -->
           <div class="p-3 rounded-lg bg-[#090d12] border border-[#1d2730]">
-            <div class="flex justify-between text-[10px] text-[#94a3b8]"><span>DISTANCIA AL TARGET</span><span id="indLagVal" class="text-[#ffb830] font-bold">--</span></div>
+            <div class="flex justify-between text-[10px] text-[#94a3b8]"><span>DISTANCIA AL TARGET (35%)</span><span id="indLagVal" class="text-[#ffb830] font-bold">--</span></div>
             <div class="w-full h-1.5 rounded-full bg-[#13191e] mt-2 overflow-hidden">
               <div id="indLagBar" class="h-full bg-[#ffb830] transition-all duration-300" style="width: 70%;"></div>
             </div>
           </div>
           <!-- 5. EMA 5/9 -->
-          <div class="p-3 rounded-lg bg-[#090d12] border border-[#1d2730] col-span-1">
-            <div class="flex justify-between text-[10px] text-[#94a3b8]"><span>EMA 5/9</span><span id="indEmaVal" class="text-[#00e5a0] font-bold">--</span></div>
+          <div class="p-3 rounded-lg bg-[#090d12] border border-[#1d2730] col-span-2 lg:col-span-1">
+            <div class="flex justify-between text-[10px] text-[#94a3b8]"><span>EMA 5/9 (5%)</span><span id="indEmaVal" class="text-[#00e5a0] font-bold">--</span></div>
             <div class="w-full h-1.5 rounded-full bg-[#13191e] mt-2 overflow-hidden">
               <div id="indEmaBar" class="h-full bg-[#00e5a0] transition-all duration-300" style="width: 75%;"></div>
-            </div>
-          </div>
-          <!-- 6. Fibonacci -->
-          <div class="p-3 rounded-lg bg-[#090d12] border border-[#1d2730] col-span-1">
-            <div class="flex flex-wrap gap-1 justify-between text-[10px] text-[#94a3b8]"><span>FIBONACCI</span><span id="indFibVal" class="text-[#00e5a0] font-bold">--</span></div>
-            <div class="w-full h-1.5 rounded-full bg-[#13191e] mt-2 overflow-hidden">
-              <div id="indFibBar" class="h-full bg-[#00e5a0] transition-all duration-300" style="width: 0%;"></div>
             </div>
           </div>
         </div>
@@ -936,7 +929,7 @@ HTML_APP = r"""<!DOCTYPE html>
         if(f.signal.direction && f.signal.score!=null)applySignalUI(f.signal.direction,f.signal.score);
         else{drawProgressArc(0,'UP');$('signalDir').textContent=f.signal.direction||'ESPERA';$('signalPercent').textContent='--';
         document.documentElement.style.setProperty('--sig-primary','#94a3b8');$('signalPill').style.color='#94a3b8';}
-        $('brainDecisionBadge').textContent=f.signal.label;for(const [id,val,num] of f.signal.ind){$('ind'+id+'Val').textContent=val;$('ind'+id+'Bar').style.width=Math.min(100,Math.abs(num)*100)+'%';$('ind'+id+'Bar').style.background=num>=0?'#00e5a0':'#ff4d5a';$('ind'+id+'Val').style.color=num===0?'#94a3b8':num>=0?'#00e5a0':'#ff4d5a';}}else{drawProgressArc(0,'UP');$('signalDir').textContent='ESPERA';$('signalPercent').textContent='--';$('brainDecisionBadge').textContent=f.error||'Esperando datos';for(const id of ['Obi','Cvd','Mom','Ema','Lag','Fib']){$('ind'+id+'Val').textContent='--';$('ind'+id+'Bar').style.width='0%';}}
+        $('brainDecisionBadge').textContent=f.signal.label;for(const [id,val,num] of f.signal.ind){$('ind'+id+'Val').textContent=val;$('ind'+id+'Bar').style.width=Math.min(100,Math.abs(num)*100)+'%';$('ind'+id+'Bar').style.background=num>=0?'#00e5a0':'#ff4d5a';$('ind'+id+'Val').style.color=num>=0?'#00e5a0':'#ff4d5a';}}else{drawProgressArc(0,'UP');$('signalDir').textContent='ESPERA';$('signalPercent').textContent='--';$('brainDecisionBadge').textContent=f.error||'Esperando datos';for(const id of ['Obi','Cvd','Mom','Ema','Lag']){$('ind'+id+'Val').textContent='--';$('ind'+id+'Bar').style.width='0%';}}
       if(activePos){if(f.positionFresh && f.mark)updateActivePosition(f.mark);else{resetPositionUI();$('posDistanceText').textContent='Esperando precio de venta';$('openPnlCardVal').textContent='--';$('openPnlCardSub').textContent='Sin cotización vigente';$('posTag').textContent='POSICIÓN ABIERTA · SIN COTIZACIÓN VIGENTE';$('livePriceDisplay').textContent='--¢';}}else{resetPositionUI();$('posTag').textContent='SIN POSICIÓN · ESCANEANDO';$('openPnlCardVal').textContent='$0.00';$('openPnlCardSub').textContent=(f.entryStatus||f.error||'Esperando señal del cerebro');$('livePriceDisplay').textContent='--¢';}
       if(f.notice&&f.notice!==window.lastNotice){window.lastNotice=f.notice;showToast(f.notice);}
     }
@@ -1496,66 +1489,9 @@ import os, copy, math, sqlite3, secrets
 from zoneinfo import ZoneInfo
 from collections import deque
 
-class RoundFibonacci:
-    """Extremos de Coinbase y últimos cierres por segundo de una sola ronda."""
-    def __init__(self):
-        self.start = None
-
-    def update(self, t, price):
-        start = int(t) // 300 * 300
-        if self.start is not None and t < self.last:
-            return
-        if start != self.start:
-            self.start = start
-            self.low = self.high = (price, t)
-            self.closes = deque(maxlen=3)
-        self.last = t
-        if price < self.low[0]:
-            self.low = (price, t)
-        if price > self.high[0]:
-            self.high = (price, t)
-        if self.closes and self.closes[-1][0] == int(t):
-            self.closes.pop()
-        self.closes.append((int(t), price))
-
-    def signal(self, start):
-        if start != self.start or len(self.closes) < 3:
-            return 'Esperando datos', 0
-        lo, tl = self.low
-        hi, th = self.high
-        span = hi - lo
-        if span < max(1, lo * 0.00015) or tl == th:
-            return 'Rango pequeño', 0
-        impulse = 1 if th > tl else -1
-        end = hi if impulse > 0 else lo
-        # El retroceso aumenta cuando el precio va contra el impulso.
-        (ta, a), (tb, b), (tc, c) = self.closes
-        x, y, z = [impulse * (end - p) / span for p in (a, b, c)]
-        levels = (.236, .382, .5, .618, .786)
-        level = min(levels, key=lambda r: abs(y-r))
-        vote = 0
-        event = 'Cerca'
-        if ta >= int(max(tl, th)) and tc-ta <= 4:
-            if abs(y-level) <= .025 and y-x >= .02 and y-z >= .02 and z < level:
-                vote = impulse
-                event = 'Rebote'
-            elif z > y:
-                crossed = [r for r in levels if y < r-.01 and r+.01 < z <= r+.06]
-                if crossed:
-                    level = crossed[-1]
-                    vote = -impulse
-                    event = 'Ruptura'
-        if not vote:
-            level = min(levels, key=lambda r: abs(z-r))
-            if abs(z-level) > .025:
-                return 'Sin reacción', 0
-        side = ' UP' if vote > 0 else ' DOWN' if vote < 0 else ''
-        return f'{event}{side} · {level:.1%} · ${end-impulse*level*span:,.2f}', vote
-
-
 class PaperEngine:
     def __init__(self, feed):
-        self.feed=feed; self.lock=threading.RLock(); self.trades=deque(); self.samples=deque();self.fibonacci=RoundFibonacci(); self.bids={}; self.asks={}; self.candle={}; self.bookAt=self.tradeAt=self.polyAt=0; self.btc=0; self.quotes={}; self.market=None; self.signal=None; self.entryStatus='Conectando'; self.error='Conectando'; self.notice=''; self.storageError=''; self.seen=deque(maxlen=1000); self.obi_filtered=None; self.obi_at=0; self.ack=None
+        self.feed=feed; self.lock=threading.RLock(); self.trades=deque(); self.samples=deque(); self.bids={}; self.asks={}; self.candle={}; self.bookAt=self.tradeAt=self.polyAt=0; self.btc=0; self.quotes={}; self.market=None; self.signal=None; self.entryStatus='Conectando'; self.error='Conectando'; self.notice=''; self.storageError=''; self.seen=deque(maxlen=1000); self.obi_filtered=None; self.obi_at=0; self.ack=None
         # Cerebro calmado: suavizado + confirmación de dirección + presión filtrada
         self.strength_ema=None; self.dir_confirm=0; self.last_candidate=None; self.pressure_ema=None
         self.state=dict(history=[],accountCash=200.,assignedCapital=200.,metaBalance=300.,stakePct=5,maxEntriesPerRound=1,maxEntryPriceCents=55,takeProfitCents=80,stopLossPct=0,test500=True,activePos=None,roundNumber=0,botRunning=False,entriesThisRound=0,locked=None,pendingPositions=[])
@@ -1595,7 +1531,7 @@ class PaperEngine:
                                 else:book.pop(p,None)
                             self.bookAt=now
                         elif m.get('type')=='match':
-                            t=datetime.datetime.fromisoformat(m['time'].replace('Z','+00:00')).timestamp();self.btc=float(m['price']);self.tradeAt=t;self.trades.append((t,self.btc*float(m['size'])*(1 if m['side']=='sell' else -1)));self.samples.append((t,self.btc));self.fibonacci.update(t,self.btc);self.candle[int(t)//60]=self.btc
+                            t=datetime.datetime.fromisoformat(m['time'].replace('Z','+00:00')).timestamp();self.btc=float(m['price']);self.tradeAt=t;self.trades.append((t,self.btc*float(m['size'])*(1 if m['side']=='sell' else -1)));self.samples.append((t,self.btc));self.candle[int(t)//60]=self.btc
                         while self.trades and self.trades[0][0]<now-30:self.trades.popleft()
                         while self.samples and self.samples[0][0]<now-60:self.samples.popleft()
                         self.candle=dict(sorted(self.candle.items())[-40:])
@@ -1761,9 +1697,6 @@ class PaperEngine:
             0.10*clamp(trend/28) +
             0.44*clamp(dist/(12+math.sqrt(remaining)*2.3))
         )
-        fib_label, fib_vote = self.fibonacci.signal(start)
-        # Aporte experimental menor que la zona muerta. Sin reacción se conserva el cálculo base.
-        directional = clamp(directional + .08 * fib_vote)
         # Suavizado lento y estable (alpha fijo bajo)
         if self.strength_ema is None:
             self.strength_ema=directional
@@ -1804,7 +1737,6 @@ class PaperEngine:
         else:
             label="BTC atrasado" if not btc_fresh else "ESPERA · Empate"
         self.signal=dict(direction=d,score=score,label=label,ind=[
-            ['Fib',fib_label,fib_vote],
             ['Obi',f'{50+50*obi:.1f}% BIDS',obi],
             ['Cvd',f'${cvd:.0f}',flow],
             ['Mom',f'{mom:.2f}$ / 18s',clamp(mom/28)],
